@@ -1,0 +1,23 @@
+[Unit]
+Description=RustVPN DNS and Riseup IPv6 routing
+After=NetworkManager.service systemd-resolved.service
+Wants=NetworkManager.service systemd-resolved.service
+
+[Service]
+ExecStart=/usr/local/libexec/rustvpn-service --dns-router
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+TasksMax=64
+LimitNOFILE=256
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectKernelTunables=true
+ProtectSystem=strict
+ReadWritePaths=/run
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

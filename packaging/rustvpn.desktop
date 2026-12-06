@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RustVPN
+Comment=VPN and encrypted DNS
+Exec=rustvpn
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+StartupNotify=true

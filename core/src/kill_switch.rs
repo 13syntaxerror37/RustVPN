@@ -1,0 +1,195 @@
+//! A runtime-only firewall controlled by the administrator-authorized desktop user.
+use crate::{checked, Runner, System};
+use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
+    os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}},
+    sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
+
+const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
+const SOCKET: &str = "/run/rustvpn-firewall.sock";
+const ARMED: &str = "/run/rustvpn-killswitch-armed";
+const TABLE: &str = "rustvpn_killswitch";
+const COMMENT: &str = "RustVPN kill switch";
+const MAX_REQUEST: u64 = 32_768;
+
+fn owner() -> Option<u32> {
+    let uid = fs::read_to_string(OWNER_FILE).ok()?.trim().parse().ok()?;
+    (uid != 0).then_some(uid)
+}
+
+pub(crate) fn available() -> bool {
+    owner() == Some(crate::user::uid()) && std::path::Path::new(SOCKET).exists()
+}
+
+pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
+
+fn request(message: &str) -> Result<(), String> {
+    let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(16))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+    stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
+    stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    stream.take(4096).read_to_string(&mut reply).map_err(|e| e.to_string())?;
+    match reply.as_str() {
+        "ok" => Ok(()),
+        "" => Err("No response from the RustVPN firewall service.".into()),
+        _ => Err(reply),
+    }
+}
+
+pub(crate) fn arm(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+    let mut message = format!("arm {device} {protocol}");
+    for endpoint in endpoints { message.push_str(&format!(" {endpoint}")); }
+    request(&message)
+}
+
+pub(crate) fn release() -> Result<(), String> {
+    if armed() { request("release") } else { Ok(()) }
+}
+
+fn exists<R: Runner>(r: &R) -> Result<bool, String> {
+    let reply = r.run("nft", &["list", "table", "inet", TABLE], 4)?;
+    if !reply.success && reply.err.contains("No such file or directory") { return Ok(false); }
+    let marker = format!("comment \"{COMMENT}\"");
+    if reply.success && reply.out.lines().any(|line| line.trim().trim_end_matches(';') == marker) {
+        return Ok(true);
+    }
+    if reply.success { Err("The firewall table name is already in use.".into()) }
+    else { Err(format!("Could not inspect the RustVPN firewall: {}", reply.err.trim())) }
+}
+
+fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
+    let mut script = format!(r#"table inet {TABLE} {{
+    comment "{COMMENT}";
+    chain outbound {{ type filter hook output priority filter; policy drop;
+        oifname "lo" accept;
+        oifname "{device}" accept;
+        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
+"#);
+    use std::fmt::Write as _;
+    if endpoints.iter().any(SocketAddr::is_ipv6) {
+        script.push_str("        ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept;\n");
+    }
+    for peer in endpoints {
+        let family = if peer.is_ipv4() { "ip" } else { "ip6" };
+        let _ = writeln!(script, "        {family} daddr {} {protocol} dport {} accept;", peer.ip(), peer.port());
+    }
+    let _ = write!(script, r#"    }}
+    chain transit {{ type filter hook forward priority filter; policy drop;
+        oifname "{device}" accept;
+        iifname "{device}" ct state {{ established, related }} accept;
+    }}
+}}"#);
+    script
+}
+
+fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
+    if message == "release" {
+        if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
+        return match fs::remove_file(ARMED) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    let mut args = message.split_ascii_whitespace();
+    let (Some("arm"), Some(device @ ("tunriseup" | "rustwarp" | "rustproton")), Some(protocol @ ("udp" | "tcp"))) =
+        (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
+    if device != "tunriseup" && protocol != "udp" { return Err("Invalid WireGuard transport.".into()); }
+    let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
+        .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
+    if endpoints.is_empty() || endpoints.len() > 1024 || endpoints.iter().any(|peer| {
+        let ip: IpAddr = peer.ip();
+        peer.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
+            || matches!(peer, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
+    }) { return Err("Invalid VPN endpoints for the kill switch.".into()); }
+    let mut script = rules(device, protocol, &endpoints);
+    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+    // Publish the marker before applying the rule so a lost reply can still be recovered.
+    let was_armed = armed();
+    fs::write(ARMED, device).map_err(|e| e.to_string())?;
+    if let Err(error) = checked(r, "nft", &[&script], 6) {
+        if !was_armed { let _ = fs::remove_file(ARMED); }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    // Linux SO_PEERCRED provides the UID assigned by the kernel.
+    #[repr(C)]
+    struct Credentials { pid: i32, uid: u32, gid: u32 }
+    extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
+        value: *mut Credentials, length: *mut u32) -> i32; }
+    let mut credentials = Credentials { pid: 0, uid: 0, gid: 0 };
+    let mut size = std::mem::size_of::<Credentials>() as u32;
+    let rc = unsafe { getsockopt(stream.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
+    (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then_some(credentials.uid)
+}
+
+pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
+    let Some(uid) = owner() else { return Ok(None); };
+    match fs::remove_file(SOCKET) {
+        Ok(()) => {},
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+        Err(e) => return Err(e.to_string()),
+    }
+    let listener = UnixListener::bind(SOCKET).map_err(|e| e.to_string())?;
+    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
+    Ok(Some(thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    if stop.load(Ordering::Relaxed) { break; }
+                    if peer_uid(&stream) != Some(uid) { continue; }
+                    if stream.set_read_timeout(Some(Duration::from_secs(2))).is_err() ||
+                        stream.set_write_timeout(Some(Duration::from_secs(2))).is_err() { continue; }
+                    let mut message = String::new();
+                    let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
+                        && message.len() as u64 <= MAX_REQUEST {
+                        apply(&System, &message).err().unwrap_or_else(|| "ok".into())
+                    } else { "Invalid firewall request.".into() };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => { eprintln!("RustVPN firewall listener: {e}"); break; }
+            }
+        }
+        let _ = fs::remove_file(SOCKET);
+    })))
+}
+
+pub(crate) fn stop(handle: thread::JoinHandle<()>) {
+    let _ = UnixStream::connect(SOCKET);
+    let _ = handle.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {
+        let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
+        let script = rules("rustwarp", "udp", &endpoints);
+        assert_eq!(script.matches("policy drop").count(), 2);
+        assert!(script.contains("ip daddr 192.0.2.4 udp dport 2408 accept"));
+        assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
+        assert!(script.contains("oifname \"rustwarp\" accept"));
+        assert!(!script.contains("oifname \"wlan0\" accept"));
+    }
+
+    #[test]
+    fn invalid_firewall_requests_are_rejected_before_nft() {
+        struct NoCommands;
+        impl Runner for NoCommands {
+            fn run(&self, _: &str, _: &[&str], _: u64) -> Result<crate::Reply, String> {
+                panic!("invalid request reached nft");
+            }
+        }
+        for request in ["arm wlan0 udp 192.0.2.4:2408", "arm rustwarp tcp 192.0.2.4:2408",
+            "arm rustproton udp peer.example:2408", "arm tunriseup udp 127.0.0.1:53",
+            "arm rustwarp udp [::ffff:192.0.2.4]:2408", "arm rustwarp udp 192.0.2.4:0"] {
+            assert!(apply(&NoCommands, request).is_err(), "{request}");
+        }
+    }
+}

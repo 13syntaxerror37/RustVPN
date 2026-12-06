@@ -1,0 +1,140 @@
+#include <curl/curl.h>
+#include <sys/socket.h>
+#include <cstdint>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+thread_local const char *rustvpnDnsInterface=nullptr;
+thread_local uint64_t rustvpnDnsGeneration=0;
+extern "C" void rustvpn_dns_scope(const char *device, uint64_t generation) noexcept {
+    rustvpnDnsInterface=device;
+    rustvpnDnsGeneration=generation;
+}
+
+namespace {
+std::once_flag curlOnce;
+void initialize() {
+    std::call_once(curlOnce, [] {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
+            throw std::runtime_error("Could not initialize libcurl");
+    });
+}
+struct Connection {
+    int mode;
+    uint64_t generation;
+    const char *url;
+    CURL *easy = nullptr;
+    curl_slist *headers = nullptr, *addresses = nullptr;
+    explicit Connection(int selection) : mode(selection), generation(rustvpnDnsGeneration),
+        url(selection >= 4 ? "https://dns.adguard-dns.com/dns-query" : "https://dns.quad9.net/dns-query") {
+        initialize();
+        easy = curl_easy_init();
+        headers = curl_slist_append(headers, "Content-Type: application/dns-message");
+        headers = curl_slist_append(headers, "Accept: application/dns-message");
+        addresses = curl_slist_append(nullptr, selection >= 4 ? "dns.adguard-dns.com:443:94.140.14.14,94.140.15.15" : "dns.quad9.net:443:9.9.9.9,149.112.112.112");
+        if (!easy || !headers || !addresses) throw std::runtime_error("Could not allocate DoH connection");
+    }
+    ~Connection() {
+        if (easy) curl_easy_cleanup(easy);
+        curl_slist_free_all(headers);
+        curl_slist_free_all(addresses);
+    }
+};
+int bind_tunnel(void *data, curl_socket_t socket, curlsocktype) {
+    auto *device = static_cast<const char *>(data);
+    return setsockopt(socket,SOL_SOCKET,SO_BINDTODEVICE,device,std::strlen(device)+1)==0 ?
+        CURL_SOCKOPT_OK : CURL_SOCKOPT_ERROR;
+}
+size_t receive(char *data, size_t size, size_t count, void *context) noexcept {
+    auto *output = static_cast<std::vector<unsigned char> *>(context);
+    if (size && count > 65535 / size) return 0;
+    const size_t bytes = size * count;
+    if (bytes > 65535 - output->size()) return 0;
+    try { output->insert(output->end(), data, data + bytes); }
+    catch (...) { return 0; }
+    return bytes;
+}
+void report(char *error, size_t capacity, const char *message) noexcept {
+    if (error && capacity) std::snprintf(error, capacity, "%s", message);
+}
+}
+extern "C" int rustvpn_doh_available() noexcept {
+    try {
+        initialize();
+        const auto *v = curl_version_info(CURLVERSION_NOW);
+        return v && (v->features & CURL_VERSION_HTTP3) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int selection,
+                                unsigned char *answer, size_t *capacity, int *version,
+                                char *error, size_t errorCapacity) noexcept {
+    try {
+        if (!query || length < 12 || length > 4096 || !answer || !capacity || !version)
+            throw std::runtime_error("Invalid DNS request buffer");
+        if (selection < 0 || selection > 6 || selection % 4 == 3 || selection % 4 == 1) throw std::runtime_error("Invalid DNS mode");
+        const int protocol=selection % 4;
+        if (protocol != 2 && !rustvpn_doh_available())
+            throw std::runtime_error("The system libcurl lacks HTTP/3 support. An HTTP/3-enabled libcurl is required.");
+        // One handle per bounded worker thread, retaining TLS/QUIC connections.
+        thread_local std::unique_ptr<Connection> connection;
+        if (!connection || connection->mode != selection || connection->generation != rustvpnDnsGeneration)
+            connection = std::make_unique<Connection>(selection);
+        auto *curl = connection->easy;
+        curl_easy_reset(curl); // Keeps the handle's connection cache.
+        std::vector<unsigned char> body;
+        char curlError[CURL_ERROR_SIZE] = {};
+        auto set = [curl](CURLoption option, auto value) {
+            const auto code = curl_easy_setopt(curl, option, value);
+            if (code != CURLE_OK) throw std::runtime_error(curl_easy_strerror(code));
+        };
+        if (const char *device=rustvpnDnsInterface) {
+            set(CURLOPT_SOCKOPTFUNCTION, bind_tunnel);
+            set(CURLOPT_SOCKOPTDATA, device);
+        }
+        set(CURLOPT_URL, connection->url);
+        set(CURLOPT_RESOLVE, connection->addresses);
+        set(CURLOPT_IPRESOLVE, static_cast<long>(CURL_IPRESOLVE_V4));
+        set(CURLOPT_HTTP_VERSION, static_cast<long>(protocol == 2 ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_3ONLY));
+        set(CURLOPT_PROXY, "");
+        set(CURLOPT_FOLLOWLOCATION, 0L);
+        set(CURLOPT_SSL_VERIFYPEER, 1L);
+        set(CURLOPT_SSL_VERIFYHOST, 2L);
+        set(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
+        set(CURLOPT_NOSIGNAL, 1L);
+        set(CURLOPT_CONNECTTIMEOUT_MS, 1800L);
+        set(CURLOPT_TIMEOUT_MS, 2400L);
+        set(CURLOPT_HTTPHEADER, connection->headers);
+        set(CURLOPT_POST, 1L);
+        set(CURLOPT_POSTFIELDS, reinterpret_cast<const char *>(query));
+        set(CURLOPT_POSTFIELDSIZE, static_cast<long>(length));
+        set(CURLOPT_WRITEFUNCTION, receive);
+        set(CURLOPT_WRITEDATA, &body);
+        set(CURLOPT_ERRORBUFFER, curlError);
+        const auto code = curl_easy_perform(curl);
+        if (code != CURLE_OK) throw std::runtime_error(curlError[0] ? curlError : curl_easy_strerror(code));
+        long status = 0, httpVersion = 0;
+        char *contentType = nullptr;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &httpVersion);
+        curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType);
+        if (status != 200 || !contentType || std::strncmp(contentType, "application/dns-message", 23))
+            throw std::runtime_error("Resolver did not return a successful DNS message");
+        if (httpVersion != (protocol == 2 ? CURL_HTTP_VERSION_2_0 : CURL_HTTP_VERSION_3))
+            throw std::runtime_error("The upstream did not negotiate an allowed HTTP version");
+        if (body.size() < 12 || body.size() > *capacity ||
+            body[0] != query[0] || body[1] != query[1] || !(body[2] & 0x80))
+            throw std::runtime_error("Resolver returned an invalid DNS response");
+        std::copy(body.begin(), body.end(), answer);
+        *capacity = body.size();
+        *version = httpVersion == CURL_HTTP_VERSION_3 ? 3 : 2;
+        return 0;
+    } catch (const std::exception &e) { report(error, errorCapacity, e.what()); }
+    catch (...) { report(error, errorCapacity, "Unexpected DoH transport error"); }
+    return 1;
+}

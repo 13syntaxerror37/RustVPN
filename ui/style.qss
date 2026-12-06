@@ -1,0 +1,30 @@
+QLabel { background:transparent; color:palette(window-text); }
+QStackedWidget {
+    background:transparent; border:0;
+}
+QLabel#title { font-size:23px; font-weight:700; }
+QLabel#muted { color:@muted@; }
+QLabel#state { font-size:25px; font-weight:600; }
+QLabel#providerTitle { color:@settingsText@; font-size:15px; font-weight:600; }
+QFrame#notice { background:palette(alternate-base); border:1px solid #a36679; border-radius:10px; }
+QPushButton#power { border-radius:54px; border:1px solid @cardBorder@; background:palette(button); padding:0; }
+QPushButton#power:hover { background:palette(alternate-base); border-color:@accent@; }
+QPushButton#power[phase="online"] { background:@accent@; border-color:@accent@; }
+QPushButton#power[phase="missing"]:enabled { background:#9b3e51; border-color:#e491a0; }
+QPushButton#power[phase="missing"]:enabled:hover { background:#b1485d; }
+QLabel#profileNotice { color:#df7588; }
+QPushButton#power[phase="connecting"] { background:#f3dda3; border-color:#f3dda3; }
+QPushButton#power[phase="connecting"]:hover { background:#f9e8bc; border-color:#f9e8bc; }
+QPushButton#providerChoice { background:transparent; border:1px solid transparent; border-radius:10px; padding:0; }
+QLabel#privacyLink { font-size:12px; }
+QFrame#headerPill { background:palette(alternate-base); border:0; border-radius:17px; }
+QTabBar#headerTabs { background:transparent; border:0; outline:0; }
+QTabBar#headerTabs::tab { background:transparent; color:@muted@; border:1px solid transparent; border-radius:15px; padding:5px 11px; margin:0 1px; }
+QTabBar#headerTabs::tab:hover { background:palette(alternate-base); color:palette(window-text); }
+QTabBar#headerTabs::tab:selected { background:@accent@; color:@accentInk@; border-color:@accent@; }
+QPushButton#power:disabled { background:palette(button); border-color:@cardBorder@; }
+QPushButton#power[phase="online"]:disabled { background:@accent@; border-color:@accent@; }
+QPushButton#power[phase="connecting"]:disabled { background:#f3dda3; border-color:#f3dda3; }
+QLabel#providerTags { color:@muted@; font-size:11px; }
+QLabel#settingsLabel { color:@settingsText@; }
+QLabel#providerTitle[dimmed="true"] { color:@muted@; }

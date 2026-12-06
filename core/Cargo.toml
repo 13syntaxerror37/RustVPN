@@ -1,0 +1,11 @@
+[package]
+name = "rustvpn-core"
+version = "0.8.7"
+edition = "2021"
+autobins = false
+rust-version = "1.70"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+

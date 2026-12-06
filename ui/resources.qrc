@@ -1,0 +1,10 @@
+<RCC>
+  <qresource prefix="/rustvpn">
+    <file>style.qss</file>
+    <file>assets/riseup.png</file>
+    <file>assets/warp.png</file>
+    <file>assets/proton.png</file>
+    <file>assets/quad9.png</file>
+    <file>assets/adguard.png</file>
+  </qresource>
+</RCC>
