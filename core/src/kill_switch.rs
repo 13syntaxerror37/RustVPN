@@ -25,7 +25,7 @@ pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
     let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(if message.starts_with("masque ") { 90 } else { 16 }))).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(if message.starts_with("masque ") || message.starts_with("bridge ") { 90 } else { 16 }))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
     stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;

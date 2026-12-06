@@ -1,5 +1,5 @@
 //! Cloudflare CONNECT-IP sessions run inside the existing routing service.
-use crate::{checked, dns, kill_switch, Runner, System};
+use crate::{checked, dns, kill_switch, System};
 use std::{fs, net::SocketAddr, path::Path};
 
 pub const DEVICE: &str = "rustmasque";

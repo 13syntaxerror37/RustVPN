@@ -277,7 +277,7 @@ public:
             if (card->choice->isEnabled()) return false;
         }
         if (dnsMode->isEnabled() || dnsFallback->isEnabled() ||
-                killSwitch->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
+                offlineLock->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
         dnsSetup=DnsSetup::Confirmed;
         render();
         if (stateLabel->text()!=QStringLiteral("Connected")) return false;
@@ -293,7 +293,7 @@ public:
         dnsProvider=QStringLiteral("quad9");
         render();
         if (dnsOptions->isHidden() || dnsMode->count()!=2 ||
-                !dnsMode->isEnabled() || !dnsFallback->isEnabled() || !killSwitch->isEnabled()) return false;
+                !dnsMode->isEnabled() || !dnsFallback->isEnabled() || !offlineLock->isEnabled()) return false;
         for (auto *card : dnsChoices) {
             if (!card->choice->isEnabled()) return false;
         }
@@ -375,7 +375,7 @@ private:
     QLabel *stateLabel=nullptr, *endpoint=nullptr, *profileNotice=nullptr;
     QLabel *noticeText=nullptr;
     QFrame *notice=nullptr;
-    Switch *dnsFallback=nullptr, *killSwitch=nullptr, *offlineLock=nullptr;
+    Switch *dnsFallback=nullptr, *offlineLock=nullptr;
     QWidget *dnsOptions=nullptr;
     QAction *trayAction=nullptr, *wireguardSetupAction=nullptr;
     QSystemTrayIcon *tray=nullptr;
@@ -447,14 +447,7 @@ private:
             rows->addLayout(row);
             return toggle;
         };
-        killSwitch=addToggle(QStringLiteral("Kill switch"),
-            QStringLiteral("Block traffic outside the VPN during activation and after a tunnel drop. Disconnect or turn this off to restore access."),
-            settings.value(QStringLiteral("killSwitch"),false).toBool());
-        connect(killSwitch,&QAbstractButton::clicked,this,[this](bool enabled){
-            killSwitch->setChecked(!enabled);
-            run(enabled?QStringLiteral("kill_setup"):QStringLiteral("kill_release"),{},{});
-        });
-        offlineLock=addToggle(QStringLiteral("Block without VPN"),
+        offlineLock=addToggle(QStringLiteral("Kill switch"),
             QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
         connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
             offlineLock->setChecked(!enabled);
@@ -687,7 +680,6 @@ private:
         profileNotice->setVisible(protonMissing);
         power->setEnabled(!operationBusy && ready && display!=QStringLiteral("disconnecting"));
         offlineLock->setEnabled(initialized && !operationBusy && !engaged);
-        killSwitch->setEnabled(offlineLock->isEnabled() && !offlineLock->isChecked());
         power->setAccessibleName(engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
         wireguardSetupAction->setVisible(selectedProvider==QStringLiteral("warp") && ready && !engaged);
@@ -735,7 +727,7 @@ private:
         const auto transport=usingMasque()?QStringLiteral("endpoint/masque"):usingWireGuard()?QStringLiteral("endpoint/wireguard"):
             region->currentData().toString()+QStringLiteral("/")+protocol->currentData().toString();
         return transport+QStringLiteral("/")+(defaultDns()?QStringLiteral("default"):dnsSelection())+
-            ((killSwitch->isChecked() || offlineLock->isChecked())?QStringLiteral("/guard"):QString());
+            ((offlineLock->isChecked())?QStringLiteral("/guard"):QString());
     }
     void commitDns(const QString &id) {
         if (!canEditDns()) return;
@@ -746,22 +738,7 @@ private:
     }
     void selectDns(const QString &id) {
         if (!canEditDns()) return;
-        if (id==QStringLiteral("default")) { if(id!=dnsProvider) commitDns(id); return; }
-        dnsChoices.value(dnsProvider)->choice->setChecked(true);
-        operationBusy=true;
-        render();
-        background([]{return invoke(QStringLiteral("dns_setup_status"));},[this,id](const QJsonObject &reply) {
-            operationBusy=false;
-            if (!canEditDns()) { render(); return; }
-            if (!reply.value(QStringLiteral("ok")).toBool()) {
-                error(reply.value(QStringLiteral("message")).toString());
-            } else if (reply.value(QStringLiteral("service_ready")).toBool()) {
-                if (id!=dnsProvider) commitDns(id);
-            } else {
-                error(QStringLiteral("Encrypted DNS requires the RustVPN service. Run install.sh to install it."));
-            }
-            render();
-        });
+        if (id!=dnsProvider) commitDns(id);
     }
     void openLogs() {
         if(logPath.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(logPath))) error(QStringLiteral("Unable to open log file."));
@@ -780,7 +757,7 @@ private:
             if(epoch!=generation) { QTimer::singleShot(0,this,[this]{poll();}); return; }
             if(!reply.value(QStringLiteral("ok")).toBool()) {error(reply.value(QStringLiteral("message")).toString());return;}
             latest=reply; dnsState=reply.value(QStringLiteral("dns")).toObject();
-            offlineLock->setChecked(reply.value(QStringLiteral("offline_lock")).toBool());
+            offlineLock->setChecked(reply.value(QStringLiteral("offline_lock")).toBool() || reply.value(QStringLiteral("firewall_armed")).toBool());
             firewallArmed=reply.value(QStringLiteral("firewall_armed")).toBool();
             if(!initialized) {
                 if (!active(latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString())) {
@@ -831,16 +808,10 @@ private:
                     return;
                 }
                 qInfo().noquote()<<action<<"succeeded in"<<elapsed.elapsed()<<"ms:"<<message;
-                if(action==QStringLiteral("kill_setup") || action==QStringLiteral("kill_release")) {
-                    const bool enabled=action==QStringLiteral("kill_setup");
-                    settings.setValue(QStringLiteral("killSwitch"),enabled);
-                    killSwitch->setChecked(enabled);
-                    if(!enabled) firewallArmed=false;
-                }
                 if(action==QStringLiteral("connect")) {
                     const auto dnsError=reply.value(QStringLiteral("dns_error")).toString();
                     dnsSetup=dnsError.isEmpty()?DnsSetup::Confirmed:DnsSetup::Failed;
-                    firewallArmed=killSwitch->isChecked() || offlineLock->isChecked();
+                    firewallArmed=offlineLock->isChecked();
                     intent=Intent::None;
                     vpnState=QStringLiteral("connected");
                     if(!dnsError.isEmpty()) error(dnsError);
@@ -863,11 +834,11 @@ private:
         choosingProfile=false;
         if(!path.isEmpty()) run(QStringLiteral("wireguard_import"),selectedProvider,path);
     }
-    void enrollWarp() {
-        if(choosingProfile) return;
+    bool acceptWarpTerms() {
+        if(settings.value(QStringLiteral("warpConsent"),settings.value(QStringLiteral("warpMasqueConsent"),false)).toBool()) return true;
         choosingProfile=true;
         QMessageBox consent(QMessageBox::Question,QStringLiteral("Enable Cloudflare WARP"),
-            QStringLiteral("RustVPN uses Cloudflare’s undocumented registration API to create a WireGuard profile. "
+            QStringLiteral("RustVPN uses Cloudflare’s undocumented registration API to enroll this device for WireGuard or MASQUE. "
                            "Cloudflare may change the API without notice. Continue under the "
                            "<a href='https://www.cloudflare.com/application/terms/'>Cloudflare WARP Terms of Service</a>?"),
             QMessageBox::Yes | QMessageBox::Cancel,this);
@@ -876,10 +847,8 @@ private:
         consent.setDefaultButton(QMessageBox::Cancel);
         const bool accepted=consent.exec()==QMessageBox::Yes;
         choosingProfile=false;
-        if(accepted) {
-            enrollingWarp=true;
-            run(QStringLiteral("warp_enroll"),{},{});
-        }
+        if(accepted) settings.setValue(QStringLiteral("warpConsent"),true);
+        return accepted;
     }
     void requestVpn(bool down) {
         if (!down && customDns() && !preferredDnsAvailable() && !dnsFallback->isChecked()) {
@@ -894,17 +863,13 @@ private:
         if(operationBusy || choosingProfile || (!profileSaved && !power->isEnabled())) return;
         autoConnectPending=false;
         const bool down=active(vpnState) || intent==Intent::Connect;
-        if(!down && usingMasque()) {
-            if(!settings.value(QStringLiteral("warpMasqueConsent"),false).toBool()) {
-                if(QMessageBox::question(this,QStringLiteral("Enable WARP MASQUE"),
-                    QStringLiteral("Register this device through Cloudflare’s unofficial API and accept the Cloudflare WARP Terms of Service?"),
-                    QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
-                settings.setValue(QStringLiteral("warpMasqueConsent"),true);
-            }
-            requestVpn(false);return;
-        }
+        if(!down && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
+        if(!down && usingMasque()) { requestVpn(false); return; }
         if (!down && usingWireGuard() && vpnState==QStringLiteral("needs_setup") && !profileSaved) {
-            if(selectedProvider==QStringLiteral("warp")) enrollWarp();
+            if(selectedProvider==QStringLiteral("warp")) {
+                enrollingWarp=true;
+                run(QStringLiteral("warp_enroll"),{},{});
+            }
             else tabs->setCurrentIndex(1);
             return;
         }

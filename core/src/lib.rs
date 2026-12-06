@@ -342,10 +342,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
     let result = match action {
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
-        "dns_setup_status" => dns_setup::status(runner),
-        "kill_setup" => if kill_switch::available() { Ok(success("Firewall service ready.")) } else { Err("Firewall protection requires the RustVPN service. Run install.sh.".into()) },
         "lock_on" | "lock_off" => kill_switch::set_lock(action=="lock_on").map(|_|success("Firewall updated.")),
-        "kill_release" => kill_switch::release().map(|_|success("Firewall block released.")),
         "snapshot" => return snapshot(runner),
         "warp_enroll" => wireguard::enroll_warp(runner).map(|s|success(&s)),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

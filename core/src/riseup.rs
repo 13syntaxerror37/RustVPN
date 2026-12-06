@@ -171,6 +171,9 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
                 if !ports.contains(&value) { ports.push(value); }
                 if ports.len() > 16 { return Err("Too many gateway ports".into()); }
             }
+            if bridge_mode && !ports.is_empty() {
+                out.push(Gateway {host:host.into(),ip,ports:std::mem::take(&mut ports),bridge:bridge.take()});
+            }
         }
         // Prefer the usual OpenVPN port, followed by the other advertised ports.
         ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
@@ -313,11 +316,18 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     impl Drop for BridgeLease {fn drop(&mut self){if self.0 {let _=crate::kill_switch::request("bridge-stop");}}}
     let mut lease=BridgeLease(false);
     let data=if protocol=="obfs4" {
-        let gateway=&ranked[0].0;
-        let (cert,iat)=gateway.bridge.as_ref().ok_or("Missing bridge credentials")?;
-        let remote=std::net::SocketAddr::from((gateway.ip,gateway.ports[0]));
-        if guard {crate::kill_switch::arm(IFACE,"tcp",&[remote])?;}
-        crate::kill_switch::request(&format!("bridge {remote} {cert} {iat}"))?;
+        let mut selected=None;
+        let mut last_error=String::from("No usable bridge advertised");
+        for (gateway,port) in ranked.iter().flat_map(|(g,_)|g.ports.iter().map(move |p|(g,*p))).take(6) {
+            let (cert,iat)=gateway.bridge.as_ref().ok_or("Missing bridge credentials")?;
+            let remote=std::net::SocketAddr::from((gateway.ip,port));
+            if guard {crate::kill_switch::arm(IFACE,"tcp",&[remote])?;}
+            match crate::kill_switch::request(&format!("bridge {remote} {cert} {iat}")) {
+                Ok(())=>{selected=Some(gateway);break;}
+                Err(error)=>{crate::diagnostic("WARN",&format!("Bridge {remote}: {error}"));last_error=error;}
+            }
+        }
+        let gateway=selected.ok_or(last_error)?;
         lease.0=true;
         let port=fs::read_to_string("/run/rustvpn-bridge").map_err(|e|e.to_string())?.parse::<u16>().map_err(|_|"Invalid bridge port")?;
         let mut local=gateway.clone();local.ip=Ipv4Addr::LOCALHOST;local.ports=vec![port];
