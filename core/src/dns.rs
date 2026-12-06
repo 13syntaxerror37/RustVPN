@@ -276,6 +276,7 @@ fn set_socket_scope(device: &str, generation: u64) {
         extern "C" {fn rustvpn_dns_scope(device: *const std::ffi::c_char,generation:u64);}
         let name=match device {
             "tunriseup"=>b"tunriseup\0".as_slice(),
+            "rustmasque"=>b"rustmasque\0".as_slice(),
             "rustwarp"=>b"rustwarp\0".as_slice(),
             "rustproton"=>b"rustproton\0".as_slice(),
             _=>unreachable!("unrecognized DNS interface"),

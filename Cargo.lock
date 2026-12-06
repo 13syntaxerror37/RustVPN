@@ -4,4 +4,4 @@ version = 3
 
 [[package]]
 name = "rustvpn-core"
-version = "0.8.7"
+version = "0.9.0"

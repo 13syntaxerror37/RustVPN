@@ -119,8 +119,8 @@ fn offload<R:Runner>(r:&R)->String {
     remember(cache,key,text.clone()); text
 }
 #[derive(Clone, Debug, PartialEq)]
-struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16> }
-fn public_ipv4(ip: Ipv4Addr) -> bool {
+struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, bridge: Option<(String,String)> }
+pub(crate) fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
     !(a == 0 || a == 10 || a == 127 || a >= 224 ||
       (a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254) ||
@@ -137,7 +137,10 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
     if list.len() > 64 { return Err("Unexpectedly large Riseup gateway list".into()); }
     for g in list {
         let host = g.get("host").and_then(Json::text).ok_or("Missing gateway host")?;
-        if host.len() > 100 || !host.ends_with(".riseup.net") || !host.starts_with("vpn") ||
+        let bridge_mode=protocol=="obfs4";
+        if bridge_mode && !g.get("capabilities").and_then(|c|c.get("transport")).and_then(Json::array)
+            .is_some_and(|ts|ts.iter().any(|t|t.get("type").and_then(Json::text)==Some("obfs4"))){continue;}
+        if host.len() > 100 || !host.ends_with(".riseup.net") || (!bridge_mode && !host.starts_with("vpn")) ||
             !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
             return Err("Unexpected Riseup gateway host".into());
         }
@@ -148,10 +151,17 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
         let transports = g.get("capabilities").and_then(|c| c.get("transport"))
             .and_then(Json::array).ok_or("Missing gateway transports")?;
         let mut ports = Vec::new();
+        let mut bridge=None;
         for t in transports {
-            if t.get("type").and_then(Json::text) != Some("openvpn") { continue; }
+            if t.get("type").and_then(Json::text) != Some(if bridge_mode {"obfs4"} else {"openvpn"}) { continue; }
             let protocols = t.get("protocols").and_then(Json::array).ok_or("Missing protocols")?;
-            if !protocols.iter().any(|p| p.text() == Some(protocol)) { continue; }
+            if !protocols.iter().any(|p| p.text() == Some(if bridge_mode {"tcp"} else {protocol})) { continue; }
+            if bridge_mode {
+                let opts=t.get("options").ok_or("Missing bridge options")?;
+                let cert=opts.get("cert").and_then(Json::text).ok_or("Missing bridge certificate")?;
+                if cert.is_empty() || cert.len()>128 || !cert.bytes().all(|b|b.is_ascii_alphanumeric() || b"+/=".contains(&b)){return Err("Invalid obfs4 certificate".into());}
+                bridge=Some((cert.into(),opts.get("iat-mode").and_then(Json::text).unwrap_or("0").into()));
+            }
             for p in t.get("ports").and_then(Json::array).ok_or("Missing UDP ports")? {
                 let value = match p {
                     Json::String(s) => s.parse::<u16>().ok(),
@@ -165,10 +175,10 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
         // Prefer the usual OpenVPN port, followed by the other advertised ports.
         ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
         if !ports.is_empty() && !out.iter().any(|g: &Gateway| g.ip == ip) {
-            out.push(Gateway { host: host.into(), ip, ports });
+            out.push(Gateway { host: host.into(), ip, ports, bridge });
         }
     }
-    if out.is_empty() { return Err("No OpenVPN gateways advertise this protocol in the selected region.".into()); }
+    if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
     Ok(out)
 }
 fn ping_ms(text: &str) -> Option<f64> {
@@ -227,7 +237,7 @@ fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
     // The provider CA is used for OpenVPN, not incorrectly substituted for the API's Web PKI.
     let fresh_ca=fs::metadata(&ca_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok())
         .map(|age|age<Duration::from_secs(86400)).unwrap_or(false);
-    if !fresh_ca || checked(r,"openssl", &["x509","-in",ca_file,"-noout","-checkend","604800"],5).is_err() {
+    if (!fresh_ca && !crate::kill_switch::armed()) || checked(r,"openssl", &["x509","-in",ca_file,"-noout","-checkend","604800"],5).is_err() {
         let ca=download(r,"https://black.riseup.net/ca.crt")?;
         let pending=dir.join("ca.pending"); let file=user::text(&pending)?;
         user::write_private(&pending,ca.as_bytes())?;
@@ -265,7 +275,15 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
     let network=network_key();
     let meta=METADATA.get_or_init(||Mutex::new(None));
     let metadata=if let Some(text)=cached(meta,&network,300) {text} else {
-        let text=download(r,"https://api.black.riseup.net/3/config/eip-service.json")?;
+        let file=user::data_dir()?.join("riseup").join("gateways.json");
+        let text=if crate::kill_switch::armed() {
+            fs::read_to_string(&file).map_err(|_|"Connect to Riseup once before enabling Block without VPN.")?
+        } else {
+            let text=download(r,"https://api.black.riseup.net/3/config/eip-service.json")?;
+            json::parse(&text)?;
+            user::write_private(&file,text.as_bytes())?;
+            text
+        };
         gateways(&text,region,protocol)?; // Cache only validated, HTTPS-authenticated provider data.
         remember(meta,network.clone(),text.clone()); text
     };
@@ -281,7 +299,7 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
 
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
-    if legacy_running(r) { return Err("Stop the previous prototype's VPN first using Stop previous VPN.".into()); }
+    if legacy_running(r) { return Err("Stop the previous tunnel-riseup service before connecting.".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let ranked=std::thread::scope(|scope| {
@@ -291,7 +309,20 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         list
     })?;
     let ca = dir.join("ca.pem"); let pem = dir.join("client.pem");
-    let data = vpn_data(&ranked, user::text(&ca)?, user::text(&pem)?,protocol);
+    struct BridgeLease(bool);
+    impl Drop for BridgeLease {fn drop(&mut self){if self.0 {let _=crate::kill_switch::request("bridge-stop");}}}
+    let mut lease=BridgeLease(false);
+    let data=if protocol=="obfs4" {
+        let gateway=&ranked[0].0;
+        let (cert,iat)=gateway.bridge.as_ref().ok_or("Missing bridge credentials")?;
+        let remote=std::net::SocketAddr::from((gateway.ip,gateway.ports[0]));
+        if guard {crate::kill_switch::arm(IFACE,"tcp",&[remote])?;}
+        crate::kill_switch::request(&format!("bridge {remote} {cert} {iat}"))?;
+        lease.0=true;
+        let port=fs::read_to_string("/run/rustvpn-bridge").map_err(|e|e.to_string())?.parse::<u16>().map_err(|_|"Invalid bridge port")?;
+        let mut local=gateway.clone();local.ip=Ipv4Addr::LOCALHOST;local.ports=vec![port];
+        vpn_data(&[(local,None)],user::text(&ca)?,user::text(&pem)?,"tcp")
+    } else {vpn_data(&ranked,user::text(&ca)?,user::text(&pem)?,protocol)};
     let existing = own_uuid().filter(|id| matches_identity(r, id));
     let uuid = if let Some(id) = existing.as_ref() { id.clone() }
         else { fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| e.to_string())?.trim().to_string() };
@@ -314,7 +345,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let activation=(|| {
         user::write_private(&profile_file()?, uuid.as_bytes())?;
         crate::ensure_nm_clear(r, Some(&uuid))?;
-        if guard {
+        if guard && protocol!="obfs4" {
             let endpoints: Vec<_> = ranked.iter().flat_map(|(gateway, _)| gateway.ports.iter().map(move |port|
                 std::net::SocketAddr::from((gateway.ip, *port)))).collect();
             crate::kill_switch::arm(IFACE, protocol, &endpoints)?;
@@ -337,12 +368,19 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         let _ = disconnect(r);
         return Err("The system IPv4 route did not switch to Riseup.".into());
     }
+    lease.0=false;
     Ok((format!("VPN activated. First ranked gateway: {} ({}).",ranked[0].0.host,ranked[0].0.ip), uuid))
 }
 pub fn disconnect<R: Runner>(r: &R) -> Result<String, String> {
     let uuid = own_uuid().ok_or("No app-managed NetworkManager connection exists yet")?;
     if !matches_identity(r, &uuid) { return Err("The cached profile is missing or is not this app's VPN. No connection was changed.".into()); }
     checked(r, "nmcli", &["--wait","15","connection","down","uuid",&uuid],20)?;
+    if std::path::Path::new("/run/rustvpn-bridge").exists(){crate::kill_switch::request("bridge-stop")?;}
+    let deadline=Instant::now()+Duration::from_secs(6);
+    while crate::ipv6::confirmed(&uuid) {
+        if Instant::now()>=deadline{return Err("Riseup disconnected but the service has not released its IPv6 block.".into());}
+        std::thread::sleep(Duration::from_millis(75));
+    }
     Ok("App-managed VPN disconnected.".into())
 }
 #[cfg(test)]

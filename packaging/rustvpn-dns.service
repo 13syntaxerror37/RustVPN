@@ -1,14 +1,17 @@
 [Unit]
 Description=RustVPN DNS and Riseup IPv6 routing
-After=NetworkManager.service systemd-resolved.service
-Wants=NetworkManager.service systemd-resolved.service
+After=nftables.service
+Before=network-pre.target NetworkManager.service
+Wants=network-pre.target
 
 [Service]
+StateDirectory=rustvpn
+ExecStartPre=/usr/local/libexec/rustvpn-service --restore-firewall
 ExecStart=/usr/local/libexec/rustvpn-service --dns-router
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
-TasksMax=64
+TasksMax=160
 LimitNOFILE=256
 NoNewPrivileges=true
 CapabilityBoundingSet=CAP_NET_ADMIN

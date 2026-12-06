@@ -175,7 +175,7 @@ class Window final : public QWidget {
 public:
     Window(const QString &path, bool smoke) : logPath(path) {
         setWindowTitle(QStringLiteral("RustVPN"));
-        setFixedSize(560,482); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
+        setFixedSize(560,512); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
         setAutoFillBackground(true);
         setPalette(QApplication::palette());
         const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
@@ -299,7 +299,7 @@ public:
         }
         dnsState.insert(QStringLiteral("global_route"),true);
         render();
-        if (!dnsLabel->isHidden() || endpoint->text()!=QStringLiteral("Proton VPN • Quad9") ||
+        if (endpoint->text()!=QStringLiteral("Proton VPN • Quad9") ||
                 endpoint->toolTip()!=QStringLiteral("Active resolver: System DNS")) return false;
         dnsState=QJsonObject{{"running",true},{"selected",true},{"mode",QStringLiteral("adguard-doq")}};
         dnsProvider=QStringLiteral("adguard");
@@ -365,17 +365,17 @@ private:
     QStackedWidget *pages=nullptr;
     QColor accent, accentInk, cardBorder;
     QMap<QString,ProviderCard *> vpnCards;
-    QPushButton *power=nullptr, *legacyStop=nullptr;
+    QPushButton *power=nullptr;
     QComboBox *region=nullptr, *protocol=nullptr;
     QComboBox *dnsMode=nullptr;
     QMap<QString,ProviderCard *> dnsChoices;
     QString dnsProvider;
     bool choosingProfile=false, enrollingWarp=false;
     QStackedWidget *vpnOptions=nullptr;
-    QLabel *stateLabel=nullptr, *endpoint=nullptr, *profileNotice=nullptr, *dnsLabel=nullptr;
+    QLabel *stateLabel=nullptr, *endpoint=nullptr, *profileNotice=nullptr;
     QLabel *noticeText=nullptr;
     QFrame *notice=nullptr;
-    Switch *dnsFallback=nullptr, *killSwitch=nullptr;
+    Switch *dnsFallback=nullptr, *killSwitch=nullptr, *offlineLock=nullptr;
     QWidget *dnsOptions=nullptr;
     QAction *trayAction=nullptr, *wireguardSetupAction=nullptr;
     QSystemTrayIcon *tray=nullptr;
@@ -454,6 +454,12 @@ private:
             killSwitch->setChecked(!enabled);
             run(enabled?QStringLiteral("kill_setup"):QStringLiteral("kill_release"),{},{});
         });
+        offlineLock=addToggle(QStringLiteral("Block without VPN"),
+            QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
+        connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
+            offlineLock->setChecked(!enabled);
+            run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),{},{});
+        });
         auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
             QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
         connect(autoConnect,&QAbstractButton::clicked,this,[this](bool enabled) {
@@ -468,9 +474,6 @@ private:
             error(QStringLiteral("Could not update the RustVPN autostart entry."));
         });
         box->addWidget(options);
-        auto *info=new QHBoxLayout; info->addStretch();
-        legacyStop=new QPushButton(QStringLiteral("Stop previous VPN")); legacyStop->hide(); info->addWidget(legacyStop);
-        connect(legacyStop,&QPushButton::clicked,this,[this]{run(QStringLiteral("legacy_stop"),{},{});}); box->addLayout(info);
         return page;
     }
     QWidget *providerPage() {
@@ -507,13 +510,13 @@ private:
         region=addOption(QStringLiteral("VPN region"));
         region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let RustVPN rank the available gateways."));
         protocol=addOption(QStringLiteral("VPN protocol"));
-        protocol->setToolTip(QStringLiteral("UDP is the default. Try TCP if your network blocks OpenVPN over UDP."));
+        protocol->setToolTip(QStringLiteral("Choose obfs4 to connect through a Riseup censorship bridge."));
         vpnOptions->addWidget(riseupOptions);
         const char *regions[][2]={{"Automatic","auto"},{"Montreal","mtl"},{"Miami","mia"},{"Paris","par"},{"Amsterdam","ams"}};
         for (const auto &choice : regions)
             region->addItem(QString::fromLatin1(choice[0]),QString::fromLatin1(choice[1]));
         protocol->addItem(QStringLiteral("OpenVPN UDP"),QStringLiteral("udp"));
-        protocol->addItem(QStringLiteral("OpenVPN TCP"),QStringLiteral("tcp"));
+        protocol->addItem(QStringLiteral("Censorship bridge (obfs4)"),QStringLiteral("obfs4"));
         region->setCurrentIndex(qMax(0,region->findData(settings.value(QStringLiteral("region")))));
         protocol->setCurrentIndex(qMax(0,protocol->findData(settings.value(QStringLiteral("riseupProtocol")))));
         connect(region,&QComboBox::currentIndexChanged,this,[this]{
@@ -522,7 +525,15 @@ private:
         connect(protocol,&QComboBox::currentIndexChanged,this,[this]{
             settings.setValue(QStringLiteral("riseupProtocol"),protocol->currentData()); render();
         });
-        vpnOptions->addWidget(new QWidget);
+        auto *warpOptions=new QWidget;
+        rows=settingsLayout(warpOptions);
+        warpProtocol=addOption(QStringLiteral("VPN protocol"));
+        warpProtocol->addItems({QStringLiteral("WireGuard"),QStringLiteral("MASQUE")});
+        warpProtocol->setCurrentIndex(settings.value(QStringLiteral("warpMasque"),false).toBool()?1:0);
+        connect(warpProtocol,&QComboBox::currentIndexChanged,this,[this](int index){
+            settings.setValue(QStringLiteral("warpMasque"),index==1); render();
+        });
+        vpnOptions->addWidget(warpOptions);
         auto *protonOptions=new QWidget;
         auto *protonRows=settingsLayout(protonOptions);
         protonInstructions=label(QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
@@ -589,11 +600,6 @@ private:
             settings.value(QStringLiteral("dnsMode")).toString()==QStringLiteral("auto")).toBool());
         fallback->addWidget(dnsFallback);
         rows->addLayout(fallback);
-        auto *state=new QHBoxLayout;
-        dnsLabel=label(QStringLiteral("Checking…"),"muted");
-        state->addWidget(dnsLabel);
-        state->addStretch();
-        rows->addLayout(state);
         box->addWidget(dnsOptions);
         box->addStretch();
         dnsMode->setCurrentIndex(qMax(0,dnsMode->findData(settings.value(QStringLiteral("dnsMode"),QStringLiteral("h3")))));
@@ -630,6 +636,8 @@ private:
         return dnsState.value(QStringLiteral("selected")).toBool() &&
             dnsState.value(QStringLiteral("mode")).toString()==dnsSelection();
     }
+    bool usingMasque() const {return selectedProvider==QStringLiteral("warp") && warpProtocol->currentIndex()==1;}
+    QComboBox *warpProtocol=nullptr;
     bool usingWireGuard() const { return selectedProvider!=QStringLiteral("riseup"); }
     QString providerTitle() const { return vpnCards.value(selectedProvider)->choice->accessibleName(); }
     void selectProvider(const QString &id) {
@@ -678,7 +686,8 @@ private:
         }
         profileNotice->setVisible(protonMissing);
         power->setEnabled(!operationBusy && ready && display!=QStringLiteral("disconnecting"));
-        killSwitch->setEnabled(initialized && !operationBusy && !engaged);
+        offlineLock->setEnabled(initialized && !operationBusy && !engaged);
+        killSwitch->setEnabled(offlineLock->isEnabled() && !offlineLock->isChecked());
         power->setAccessibleName(engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
         wireguardSetupAction->setVisible(selectedProvider==QStringLiteral("warp") && ready && !engaged);
@@ -689,12 +698,12 @@ private:
             QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
         protonImport->setText(protonReady?QStringLiteral("Replace profile…"):QStringLiteral("Import profile…"));
         wireguardSetupAction->setEnabled(!operationBusy && !choosingProfile);
+        warpProtocol->setEnabled(!operationBusy && !engaged);
         region->setEnabled(!operationBusy && !engaged); protocol->setEnabled(!operationBusy && !engaged);
         for (auto *card : vpnCards) {
             card->choice->setEnabled(!operationBusy && !engaged);
             card->setDimmed(engaged);
         }
-        legacyStop->setVisible(vpnState==QStringLiteral("legacy")); legacyStop->setEnabled(!operationBusy);
         const bool systemRoute=systemOwnsDns();
         const bool dnsOn=!systemRoute && dnsState.value(QStringLiteral("running")).toBool() && dnsState.value(QStringLiteral("selected")).toBool();
         const bool editable=canEditDns();
@@ -705,13 +714,6 @@ private:
             card->setDimmed(!editable);
         }
         dnsMode->setEnabled(editable && customDns());
-        if (online && dnsSetup==DnsSetup::Pending) dnsLabel->setText(QStringLiteral("Applying encrypted DNS…"));
-        else if(dnsState.isEmpty()) dnsLabel->setText(QStringLiteral("Checking DNS…"));
-        else dnsLabel->setText(dnsSetup==DnsSetup::Confirmed && dnsOn?QStringLiteral("Encrypted DNS active"):
-                systemRoute?QString():
-                !online?QStringLiteral("Applies when RustVPN is connected"):
-                dnsSetup==DnsSetup::Failed?QStringLiteral("Encrypted DNS could not be confirmed"):QString());
-        dnsLabel->setVisible(!dnsLabel->text().isEmpty());
         const auto mode=dnsState.value(QStringLiteral("mode")).toString();
         const auto activeDns=dnsOn?(mode.startsWith(QStringLiteral("adguard-"))?QStringLiteral("AdGuard DNS"):
             mode.startsWith(QStringLiteral("quad9-"))?QStringLiteral("Quad9"):QStringLiteral("Encrypted DNS")):
@@ -721,7 +723,6 @@ private:
         endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the NetworkManager VPN profile."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
-        dnsLabel->setToolTip(QStringLiteral("The RustVPN background service applies encrypted DNS while the VPN is active."));
         tray->setToolTip(QStringLiteral("RustVPN · ")+text); trayAction->setText(engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
         const int interval=intent!=Intent::None || (online && dnsSetup==DnsSetup::Pending) || activeTransition()?250:isVisible()?5000:30000;
         if(timer.interval()!=interval) timer.setInterval(interval);
@@ -731,10 +732,10 @@ private:
         qWarning().noquote()<<text; noticeText->setText(text.section('\n',0,0).left(150)); noticeText->setToolTip(text); notice->show();
     }
     QString connectionOptions() const {
-        const auto transport=usingWireGuard()?QStringLiteral("endpoint/wireguard"):
+        const auto transport=usingMasque()?QStringLiteral("endpoint/masque"):usingWireGuard()?QStringLiteral("endpoint/wireguard"):
             region->currentData().toString()+QStringLiteral("/")+protocol->currentData().toString();
         return transport+QStringLiteral("/")+(defaultDns()?QStringLiteral("default"):dnsSelection())+
-            (killSwitch->isChecked()?QStringLiteral("/guard"):QString());
+            ((killSwitch->isChecked() || offlineLock->isChecked())?QStringLiteral("/guard"):QString());
     }
     void commitDns(const QString &id) {
         if (!canEditDns()) return;
@@ -757,16 +758,7 @@ private:
             } else if (reply.value(QStringLiteral("service_ready")).toBool()) {
                 if (id!=dnsProvider) commitDns(id);
             } else {
-                QMessageBox prompt(QMessageBox::Information,QStringLiteral("Set up encrypted VPN DNS"),
-                    QStringLiteral("RustVPN needs a background service to set DNS."),
-                    QMessageBox::NoButton,this);
-                auto *approve=prompt.addButton(QStringLiteral("Set up DNS"),QMessageBox::AcceptRole);
-                auto *later=prompt.addButton(QStringLiteral("Cancel"),QMessageBox::RejectRole);
-                prompt.setDefaultButton(later);
-                operationBusy=true;
-                prompt.exec();
-                operationBusy=false;
-                if (prompt.clickedButton()==approve) run(QStringLiteral("dns_setup"),id,{});
+                error(QStringLiteral("Encrypted DNS requires the RustVPN service. Run install.sh to install it."));
             }
             render();
         });
@@ -788,6 +780,7 @@ private:
             if(epoch!=generation) { QTimer::singleShot(0,this,[this]{poll();}); return; }
             if(!reply.value(QStringLiteral("ok")).toBool()) {error(reply.value(QStringLiteral("message")).toString());return;}
             latest=reply; dnsState=reply.value(QStringLiteral("dns")).toObject();
+            offlineLock->setChecked(reply.value(QStringLiteral("offline_lock")).toBool());
             firewallArmed=reply.value(QStringLiteral("firewall_armed")).toBool();
             if(!initialized) {
                 if (!active(latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString())) {
@@ -838,8 +831,6 @@ private:
                     return;
                 }
                 qInfo().noquote()<<action<<"succeeded in"<<elapsed.elapsed()<<"ms:"<<message;
-                if(action==QStringLiteral("dns_setup")) { commitDns(a); poll(); return; }
-                if(action==QStringLiteral("riseup_setup")) { requestVpn(false); return; }
                 if(action==QStringLiteral("kill_setup") || action==QStringLiteral("kill_release")) {
                     const bool enabled=action==QStringLiteral("kill_setup");
                     settings.setValue(QStringLiteral("killSwitch"),enabled);
@@ -849,7 +840,7 @@ private:
                 if(action==QStringLiteral("connect")) {
                     const auto dnsError=reply.value(QStringLiteral("dns_error")).toString();
                     dnsSetup=dnsError.isEmpty()?DnsSetup::Confirmed:DnsSetup::Failed;
-                    firewallArmed=killSwitch->isChecked();
+                    firewallArmed=killSwitch->isChecked() || offlineLock->isChecked();
                     intent=Intent::None;
                     vpnState=QStringLiteral("connected");
                     if(!dnsError.isEmpty()) error(dnsError);
@@ -858,7 +849,7 @@ private:
                     intent=Intent::None;
                     vpnState=QStringLiteral("disconnected");
                     latest.insert(selectedProvider,QJsonObject{{"state",vpnState}});
-                    firewallArmed=false;
+                    firewallArmed=offlineLock->isChecked();
                 }
             }
             render(); poll();
@@ -903,33 +894,21 @@ private:
         if(operationBusy || choosingProfile || (!profileSaved && !power->isEnabled())) return;
         autoConnectPending=false;
         const bool down=active(vpnState) || intent==Intent::Connect;
+        if(!down && usingMasque()) {
+            if(!settings.value(QStringLiteral("warpMasqueConsent"),false).toBool()) {
+                if(QMessageBox::question(this,QStringLiteral("Enable WARP MASQUE"),
+                    QStringLiteral("Register this device through Cloudflare’s unofficial API and accept the Cloudflare WARP Terms of Service?"),
+                    QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
+                settings.setValue(QStringLiteral("warpMasqueConsent"),true);
+            }
+            requestVpn(false);return;
+        }
         if (!down && usingWireGuard() && vpnState==QStringLiteral("needs_setup") && !profileSaved) {
             if(selectedProvider==QStringLiteral("warp")) enrollWarp();
             else tabs->setCurrentIndex(1);
             return;
         }
-        if (down || usingWireGuard()) { requestVpn(down); return; }
-        operationBusy=true;
-        render();
-        background([]{return invoke(QStringLiteral("dns_setup_status"));},[this](const QJsonObject &reply) {
-            if (reply.value(QStringLiteral("service_ready")).toBool()) {
-                operationBusy=false;
-                requestVpn(false);
-                return;
-            }
-            if (!reply.value(QStringLiteral("ok")).toBool()) {
-                operationBusy=false;
-                error(reply.value(QStringLiteral("message")).toString());
-                render();
-                return;
-            }
-            const auto consent=QMessageBox::question(this,QStringLiteral("Set up Riseup"),
-                QStringLiteral("RustVPN needs its background service to block IPv6 while Riseup is connected."),
-                QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel);
-            operationBusy=false;
-            if (consent==QMessageBox::Yes) run(QStringLiteral("riseup_setup"),{},{});
-            else render();
-        });
+        requestVpn(down);
     }
 };
 static void importPreferences() {
@@ -942,11 +921,11 @@ static void importPreferences() {
     }
 }
 int main(int argc,char **argv) {
-    if(argc>1 && !std::strcmp(argv[1],"--dns-router")) return rustvpn_headless();
+    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall"))) return rustvpn_headless();
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.8.7"));
+    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.0"));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {

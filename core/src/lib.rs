@@ -6,6 +6,7 @@ mod dns_setup;
 mod routing_service;
 mod ipv6;
 mod kill_switch;
+mod masque;
 mod user;
 mod legacy;
 mod wireguard;
@@ -46,7 +47,7 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "pkexec", "sha256sum"].contains(&program) {
+        if !["nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         // Ignore writable PATH entries for network-control commands.
@@ -55,7 +56,7 @@ impl Runner for System {
             .find(|p| std::path::Path::new(p).is_file())
             .ok_or_else(|| format!("{program} is not installed"))?;
         let started=Instant::now();
-        let journal=program=="pkexec" ||
+        let journal=
             (program=="nmcli" && args.iter().any(|v| matches!(*v,"up"|"down"|"modify"|"add"|"delete"))) ||
             (program=="systemctl" && args.iter().any(|v| matches!(*v,"restart"|"stop"|"daemon-reload")));
         let mut child = Command::new(path).args(args)
@@ -195,6 +196,7 @@ impl State {
 }
 fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     let (state, detail) = match provider {
+        "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
@@ -269,14 +271,22 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         }
         if provider == "riseup" { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
-            return Err("Select Quad9 or AdGuard again to install or update the DNS service.".into());
+            return Err("Encrypted DNS requires the RustVPN service. Run install.sh.".into());
         }
         if guard && !kill_switch::available() { return Err("Set up the RustVPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
+        if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
         let (message, uuid) = match provider {
+            "warp" if region=="endpoint" && protocol=="masque" => {
+                ensure_other_vpn_idle()?;
+                if !kill_switch::available(){return Err("MASQUE requires the RustVPN system service. Run install.sh.".into());}
+                kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"}))?;
+                let (uuid,_)=masque::active().ok_or("MASQUE disconnected during activation.")?;
+                ("MASQUE tunnel egress verified.".into(),uuid)
+            }
             "riseup" => {
-                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp") {
+                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "obfs4") {
                     return Err("Choose a supported Riseup region and protocol.".into());
                 }
                 ensure_nm_clear(runner, riseup::own_uuid().as_deref())?;
@@ -301,12 +311,14 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
     } else {
         let wireguard = wireguard::Provider::from_id(provider);
         if provider != "riseup" && wireguard.is_none() { return Err("Unknown provider".into()); }
-        let message = if let Some(provider) = wireguard {
+        let message = if provider=="warp" && masque::active().is_some() {
+            kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
+        } else if let Some(provider) = wireguard {
             wireguard::disconnect(runner, provider)?
         } else {
             riseup::disconnect(runner)?
         };
-        kill_switch::release()?;
+        kill_switch::after_disconnect()?;
         Ok(success(&message))
     }
 }
@@ -322,7 +334,7 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("riseup",riseup.join().unwrap_or_else(|_|failure("Riseup status unavailable"))),
             ("warp",warp.join().unwrap_or_else(|_|failure("WARP status unavailable"))),
             ("proton",proton.join().unwrap_or_else(|_|failure("Proton VPN status unavailable"))),
-            ("firewall_armed",kill_switch::armed().to_string()),
+            ("firewall_armed",kill_switch::armed().to_string()), ("offline_lock",kill_switch::locked().to_string()),
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
@@ -331,9 +343,8 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
         "dns_setup_status" => dns_setup::status(runner),
-        "dns_setup" => dns_setup::install(runner,false).map(|s|success(&s)),
-        "riseup_setup" => ipv6::nft_available(runner).and_then(|_|dns_setup::install(runner,false)).map(|s|success(&s)),
-        "kill_setup" => ipv6::nft_available(runner).and_then(|_|dns_setup::install(runner,true)).map(|s|success(&s)),
+        "kill_setup" => if kill_switch::available() { Ok(success("Firewall service ready.")) } else { Err("Firewall protection requires the RustVPN service. Run install.sh.".into()) },
+        "lock_on" | "lock_off" => kill_switch::set_lock(action=="lock_on").map(|_|success("Firewall updated.")),
         "kill_release" => kill_switch::release().map(|_|success("Firewall block released.")),
         "snapshot" => return snapshot(runner),
         "warp_enroll" => wireguard::enroll_warp(runner).map(|s|success(&s)),
@@ -341,7 +352,6 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => change(runner, true, arg1, arg2),
         "disconnect" => change(runner, false, arg1, arg2),
-        "legacy_stop" => checked(runner, "systemctl", &["stop", legacy::ROOT_VPN_UNIT], 45).map(|_|success("Previous VPN stopped through the existing service manager.")),
         _ => Err("Unsupported operation".into()),
     };
     result.unwrap_or_else(|e| failure(&e))
@@ -353,6 +363,7 @@ pub extern "C" fn rustvpn_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let result = (|| match args.first().map(String::as_str) {
+            Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
             Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         })();
