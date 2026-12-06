@@ -99,11 +99,11 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
             fs::rename(temporary, STATUS).map_err(|e| e.to_string())?;
         }
     } else {
-        clear_confirmation()?;
         if present {
             checked(r, "nft", &["delete", "table", "ip6", TABLE], 5)?;
             eprintln!("RustVPN removed its IPv6 firewall block");
         }
+        clear_confirmation()?;
     }
     Ok(())
 }

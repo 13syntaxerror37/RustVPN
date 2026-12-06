@@ -17,6 +17,9 @@ extern "C" void rustvpn_dns_scope(const char *device, uint64_t generation) noexc
     rustvpnDnsGeneration=generation;
 }
 
+bool rustvpnDualStackDns() noexcept {
+    return rustvpnDnsInterface && std::strcmp(rustvpnDnsInterface, "tunriseup") != 0;
+}
 namespace {
 std::once_flag curlOnce;
 void initialize() {
@@ -37,7 +40,9 @@ struct Connection {
         easy = curl_easy_init();
         headers = curl_slist_append(headers, "Content-Type: application/dns-message");
         headers = curl_slist_append(headers, "Accept: application/dns-message");
-        addresses = curl_slist_append(nullptr, selection >= 4 ? "dns.adguard-dns.com:443:94.140.14.14,94.140.15.15" : "dns.quad9.net:443:9.9.9.9,149.112.112.112");
+        addresses = curl_slist_append(nullptr, rustvpnDualStackDns() ?
+            (selection >= 4 ? "dns.adguard-dns.com:443:[2a10:50c0::ad1:ff],[2a10:50c0::ad2:ff],94.140.14.14,94.140.15.15" :
+             "dns.quad9.net:443:[2620:fe::fe],[2620:fe::9],9.9.9.9,149.112.112.112") : selection >= 4 ? "dns.adguard-dns.com:443:94.140.14.14,94.140.15.15" : "dns.quad9.net:443:9.9.9.9,149.112.112.112");
         if (!easy || !headers || !addresses) throw std::runtime_error("Could not allocate DoH connection");
     }
     ~Connection() {
@@ -99,7 +104,7 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
         }
         set(CURLOPT_URL, connection->url);
         set(CURLOPT_RESOLVE, connection->addresses);
-        set(CURLOPT_IPRESOLVE, static_cast<long>(CURL_IPRESOLVE_V4));
+        set(CURLOPT_IPRESOLVE, static_cast<long>(rustvpnDualStackDns() ? CURL_IPRESOLVE_WHATEVER : CURL_IPRESOLVE_V4));
         set(CURLOPT_HTTP_VERSION, static_cast<long>(protocol == 2 ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_3ONLY));
         set(CURLOPT_PROXY, "");
         set(CURLOPT_FOLLOWLOCATION, 0L);

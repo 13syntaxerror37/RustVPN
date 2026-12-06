@@ -85,7 +85,8 @@ fn validate(config: &str) -> Result<String, String> {
     let mut peer = false;
     let mut fields = std::collections::HashSet::new();
     let mut default_route = false;
-    let invalid = "Expected one WireGuard interface and peer with keys, endpoint, address and a full IPv4 route. Hooks and custom routing are unsupported.";
+    let mut ipv6_address=false;
+    let invalid = "Expected one WireGuard interface and peer with keys, endpoint, an IPv6 address and full IPv4 and IPv6 routes. Hooks and custom routing are unsupported.";
     for raw in config.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() { continue; }
@@ -103,13 +104,15 @@ fn validate(config: &str) -> Result<String, String> {
                 if !accepted || value.is_empty() || value.chars().any(char::is_control) || !fields.insert(key) {
                     return Err(invalid.into());
                 }
-                if key == "AllowedIPs" { default_route = value.split(',').any(|ip| ip.trim() == "0.0.0.0/0"); }
+                if key=="Address" {ipv6_address=value.split(',').filter_map(|ip|ip.trim().split('/').next())
+                    .any(|ip|ip.parse::<std::net::Ipv6Addr>().is_ok());}
+                if key=="AllowedIPs" {default_route=["0.0.0.0/0","::/0"].iter().all(|route|value.split(',').any(|ip|ip.trim()==*route));}
             }
         }
         result.push_str(line);
         result.push('\n');
     }
-    if !peer || !default_route || !["PrivateKey", "PublicKey", "Address", "Endpoint"].iter().all(|key| fields.contains(*key)) {
+    if !peer || !ipv6_address || !default_route || !["PrivateKey", "PublicKey", "Address", "Endpoint"].iter().all(|key| fields.contains(*key)) {
         return Err(invalid.into());
     }
     Ok(result)
@@ -163,6 +166,10 @@ fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String> {
     if !crate::tunnel_has_ipv4_route(r,provider.interface()) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
+    let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
+    if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",provider.interface())){
+        return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
+    }
     let interface = format!("if!{}", provider.interface());
     let trace = checked(r, "curl", &["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error",
         "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96",
@@ -196,7 +203,7 @@ impl Drop for GuardProfile {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
-fn guarded_profile(path: &std::path::Path, provider: Provider) -> Result<GuardProfile, String> {
+fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Result<GuardProfile, String> {
     use std::net::{SocketAddr, ToSocketAddrs};
     let config = validate(&fs::read_to_string(path).map_err(|_| "Could not read the WireGuard profile.")?)?;
     let directory = path.parent().ok_or("Missing profile directory")?.join("guarded");
@@ -225,7 +232,7 @@ fn guarded_profile(path: &std::path::Path, provider: Provider) -> Result<GuardPr
     let endpoint = endpoint.ok_or("Missing WireGuard endpoint")?;
     let file = GuardProfile(directory.join(path.file_name().ok_or("Missing profile name")?));
     user::write_private(&file.0, pinned.as_bytes())?;
-    crate::kill_switch::arm(provider.interface(), "udp", &[endpoint])?;
+    if guard {crate::kill_switch::arm(provider.interface(), "udp", &[endpoint])?;}
     Ok(file)
 }
 
@@ -243,8 +250,8 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     if !path.is_file() { return Err("Choose a WireGuard profile first.".into()); }
     let username = checked(r, "id", &["-un"], 5)?;
     riseup::nm_permissions(&username)?;
-    let pinned = if guard { Some(guarded_profile(&path, provider)?) } else { None };
-    let import_path = pinned.as_ref().map_or(path.as_path(), |profile| profile.0.as_path());
+    let pinned = pinned_profile(&path,provider,guard)?;
+    let import_path = &pinned.0;
     let name=crate::routing_service::profile_name(provider.name(),mode);
     let uuid = retry_warp(provider, |retry| {
         let uuid = crate::nm_wireguard::add(import_path,&name,&username,mode.is_some())
@@ -322,7 +329,7 @@ mod tests {
     }
     #[test]
     fn import_rejects_hooks_and_split_ipv4() {
-        let base="[Interface]\nPrivateKey = dummy\nAddress = 192.0.2.4/32\n[Peer]\nPublicKey = dummy\nEndpoint = example.com:2408\nAllowedIPs = 0.0.0.0/0, ::/0\n";
+        let base="[Interface]\nPrivateKey = dummy\nAddress = 192.0.2.4/32, 2001:db8::4/128\n[Peer]\nPublicKey = dummy\nEndpoint = example.com:2408\nAllowedIPs = 0.0.0.0/0, ::/0\n";
         assert!(validate(base).is_ok());
         assert!(validate(&base.replace("0.0.0.0/0","192.0.2.0/24")).is_err());
         assert!(validate(&base.replace("[Peer]","PostUp = unwanted\n[Peer]")).is_err());

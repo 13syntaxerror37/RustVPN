@@ -15,6 +15,7 @@
 #include <memory>
 #include <vector>
 
+extern bool rustvpnDualStackDns() noexcept;
 extern thread_local const char *rustvpnDnsInterface;
 extern thread_local uint64_t rustvpnDnsGeneration;
 namespace {
@@ -51,7 +52,8 @@ struct Connection {
         }
         ssl.reset(SSL_new(context.get()));
         if (!ssl) return false;
-        socket = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        const int family = std::strchr(ip, ':') ? AF_INET6 : AF_INET;
+        socket = ::socket(family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (socket < 0) return false;
         if (const char *device=rustvpnDnsInterface) {
             if (setsockopt(socket,SOL_SOCKET,SO_BINDTODEVICE,device,std::strlen(device)+1)!=0) return false;
@@ -60,10 +62,10 @@ struct Connection {
         if (!bio) return false;
         SSL_set_bio(ssl.get(), bio, bio);
         std::unique_ptr<BIO_ADDR, decltype(&BIO_ADDR_free)> peer(BIO_ADDR_new(), BIO_ADDR_free);
-        in_addr address{};
+        std::array<unsigned char,16> address{};
         constexpr unsigned char alpn[] = {3,'d','o','q'};
-        if (!peer || inet_pton(AF_INET, ip, &address) != 1 ||
-            BIO_ADDR_rawmake(peer.get(), AF_INET, &address, sizeof(address), htons(port)) != 1 ||
+        if (!peer || inet_pton(family, ip, address.data()) != 1 ||
+            BIO_ADDR_rawmake(peer.get(), family, address.data(), family==AF_INET6 ? 16 : 4, htons(port)) != 1 ||
             SSL_set1_initial_peer_addr(ssl.get(), peer.get()) != 1 ||
             SSL_set_tlsext_host_name(ssl.get(), host) != 1 ||
             X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl.get()), host, 0) != 1 ||
@@ -129,9 +131,9 @@ extern "C" int rustvpn_doq_query(const unsigned char *query, size_t size, int pr
     try {
         if (!query || size < 12 || size > 4096 || !answer || !capacity || provider < 0 || provider > 1) return 1;
         const char *host = provider ? "dns.adguard-dns.com" : "dns.quad9.net";
-        const std::array<const char *, 2> ips = provider ?
-            std::array<const char *, 2>{"94.140.14.14","94.140.15.15"} :
-            std::array<const char *, 2>{"9.9.9.9","149.112.112.112"};
+        const std::array<const char *, 4> ips = provider ?
+            std::array<const char *, 4>{"2a10:50c0::ad1:ff","94.140.14.14","2a10:50c0::ad2:ff","94.140.15.15"} :
+            std::array<const char *, 4>{"2620:fe::fe","9.9.9.9","2620:fe::9","149.112.112.112"};
         thread_local Connection connections[2];
         thread_local uint64_t generation=0;
         if (generation!=rustvpnDnsGeneration) {
@@ -144,6 +146,7 @@ extern "C" int rustvpn_doq_query(const unsigned char *query, size_t size, int pr
             connection.reset();
         }
         for (const auto *ip : ips) {
+            if (std::strchr(ip, ':') && !rustvpnDualStackDns()) continue;
             const auto deadline = Clock::now() + std::chrono::milliseconds(750);
             if (connection.connect(host, ip, deadline) && connection.query(query, size, answer, capacity, deadline)) return 0;
             connection.reset();

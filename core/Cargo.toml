@@ -1,6 +1,6 @@
 [package]
 name = "rustvpn-core"
-version = "0.8.7"
+version = "0.9.0"
 edition = "2021"
 autobins = false
 rust-version = "1.70"

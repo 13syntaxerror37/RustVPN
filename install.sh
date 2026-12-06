@@ -3,6 +3,7 @@ set -eu
 cd -- "$(dirname -- "$0")"
 [ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
 sh build.sh
+sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn-dns.service "$(id -u)"
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 install -d "$bindir" "$apps"

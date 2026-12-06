@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(RustVPN VERSION 0.8.7 LANGUAGES CXX)
+project(RustVPN VERSION 0.9.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -20,7 +20,6 @@ add_custom_command(
             --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"
     DEPENDS ${RUST_SOURCES} "${CMAKE_SOURCE_DIR}/Cargo.toml"
-            "${CMAKE_SOURCE_DIR}/packaging/dns-routing-install.sh" "${CMAKE_SOURCE_DIR}/packaging/rustvpn-dns.service"
             "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${CMAKE_SOURCE_DIR}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM
@@ -32,10 +31,23 @@ add_dependencies(rustvpn_core rust_core)
 add_library(doh_native STATIC ui/doh.cpp ui/doq.cpp)
 target_compile_options(doh_native PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(doh_native PUBLIC PkgConfig::CURL OpenSSL::SSL OpenSSL::Crypto)
+find_program(GO_EXECUTABLE go REQUIRED)
+set(MASQUE_DIR "${CMAKE_BINARY_DIR}/masque")
+file(MAKE_DIRECTORY "${MASQUE_DIR}")
+configure_file(transport/go.mod "${MASQUE_DIR}/go.mod" COPYONLY)
+configure_file(transport/go.sum "${MASQUE_DIR}/go.sum" COPYONLY)
+configure_file(transport/bridge.go "${MASQUE_DIR}/bridge.go" COPYONLY)
+configure_file(transport/masque.go "${MASQUE_DIR}/masque.go" COPYONLY)
+add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
+    COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -mod=mod -trimpath -buildmode=c-archive -o libmasque.a .
+    DEPENDS "${MASQUE_DIR}/masque.go" "${MASQUE_DIR}/bridge.go" "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
+    WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
+add_custom_target(masque_archive DEPENDS "${MASQUE_DIR}/libmasque.a")
 add_executable(rustvpn ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
 set_target_properties(rustvpn PROPERTIES AUTORCC ON)
 target_compile_options(rustvpn PRIVATE -Wall -Wextra -Wpedantic)
-target_link_libraries(rustvpn PRIVATE rustvpn_core doh_native PkgConfig::NM Qt6::Widgets
+add_dependencies(rustvpn masque_archive)
+target_link_libraries(rustvpn PRIVATE rustvpn_core "${MASQUE_DIR}/libmasque.a" doh_native PkgConfig::NM Qt6::Widgets
     pthread dl m rt util)
 include(GNUInstallDirs)
 install(TARGETS rustvpn RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

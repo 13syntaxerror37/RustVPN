@@ -6,6 +6,7 @@ use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
 
 const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
 const SOCKET: &str = "/run/rustvpn-firewall.sock";
+const LOCK: &str = "/var/lib/rustvpn/block-offline";
 const ARMED: &str = "/run/rustvpn-killswitch-armed";
 const TABLE: &str = "rustvpn_killswitch";
 const COMMENT: &str = "RustVPN kill switch";
@@ -22,9 +23,9 @@ pub(crate) fn available() -> bool {
 
 pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
 
-fn request(message: &str) -> Result<(), String> {
+pub(crate) fn request(message: &str) -> Result<(), String> {
     let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(16))).map_err(|e| e.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(if message.starts_with("masque ") { 90 } else { 16 }))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
     stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
@@ -45,6 +46,34 @@ pub(crate) fn arm(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Res
 
 pub(crate) fn release() -> Result<(), String> {
     if armed() { request("release") } else { Ok(()) }
+}
+
+pub(crate) fn locked() -> bool { std::path::Path::new(LOCK).is_file() }
+
+pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
+    request(if enable { "lock" } else { "unlock" })
+}
+
+pub(crate) fn after_disconnect() -> Result<(), String> {
+    if locked() { request("idle") } else { release() }
+}
+
+pub(crate) fn restore() -> Result<(), String> {
+    if locked() { idle(&System) } else { Ok(()) }
+}
+
+fn idle<R: Runner>(r: &R) -> Result<(), String> {
+    let mut script = format!(r#"table inet {TABLE} {{
+    comment "{COMMENT}";
+    chain outbound {{ type filter hook output priority filter; policy drop;
+        oifname "lo" accept;
+        meta skuid 0 udp sport 68 udp dport 67 accept;
+    }}
+    chain transit {{ type filter hook forward priority filter; policy drop; }}
+}}"#);
+    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+    checked(r, "nft", &[&script], 6)?;
+    fs::write(ARMED, "offline").map_err(|e| e.to_string())
 }
 
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
@@ -83,8 +112,31 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     script
 }
 
+pub(crate) fn service_arm(device:&str,endpoint:SocketAddr) -> Result<(),String> {
+    apply(&System,&format!("arm {device} udp {endpoint}"))
+}
+
 fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
-    if message == "release" {
+    if message=="bridge-stop"{crate::masque::close_bridge();return Ok(());}
+    if let Some(args)=message.strip_prefix("bridge ") {
+        let fields:Vec<_>=args.split_ascii_whitespace().collect();
+        if let [endpoint,cert,iat]=fields.as_slice(){return crate::masque::open_bridge(endpoint,cert,iat);}
+        return Err("Invalid bridge request".into());
+    }
+    if message=="masque-stop" {return crate::masque::stop();}
+    if let Some(args)=message.strip_prefix("masque ") {
+        let (mode,guard)=args.split_once(' ').ok_or("Invalid MASQUE request")?;
+        if !matches!(guard,"guard"|"open"){return Err("Invalid guard mode".into());}
+        return crate::masque::start(mode,guard=="guard");
+    }
+    if message == "lock" {
+        fs::write(LOCK, "1").map_err(|e| e.to_string())?;
+        return idle(r);
+    }
+    if message == "idle" && locked() { return idle(r); }
+    if message == "release" && locked() { return Err("Turn off Block without VPN first.".into()); }
+    if message == "release" || message == "unlock" {
+        if message == "unlock" && locked() { fs::remove_file(LOCK).map_err(|e| e.to_string())?; }
         if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
         return match fs::remove_file(ARMED) {
             Ok(()) => Ok(()),
@@ -93,7 +145,7 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         };
     }
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ ("tunriseup" | "rustwarp" | "rustproton")), Some(protocol @ ("udp" | "tcp"))) =
+    let (Some("arm"), Some(device @ ("tunriseup" | "rustwarp" | "rustproton" | "rustmasque")), Some(protocol @ ("udp" | "tcp"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     if device != "tunriseup" && protocol != "udp" { return Err("Invalid WireGuard transport.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()

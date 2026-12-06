@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd -- "$(dirname -- "$0")"
-for tool in cargo cmake c++; do
+for tool in cargo cmake c++ go; do
     command -v "$tool" >/dev/null 2>&1 || {
         printf 'Missing build tool: %s\n' "$tool" >&2
         exit 1

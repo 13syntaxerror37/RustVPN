@@ -4,7 +4,8 @@ use std::{fs, sync::atomic::{AtomicBool,Ordering}, thread, time::Duration};
 
 pub const STATUS: &str = "/run/rustvpn-dns-status";
 const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf";
-const CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\n";
+const LEGACY_CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\n";
+const CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/rustvpn-dns-version";
 const SUFFIX: &str = " / DNS ";
 const PROVIDERS: [(&str,&str,&str);3] = [
@@ -29,7 +30,8 @@ pub(crate) fn matches_name(name:&str,base:&str) -> bool {
         profile_mode(name,base).is_some()
 }
 fn selected(r: &System, profiles: &[Profile]) -> Result<Option<Selection>,String> {
-    let mut selected=None;
+    let mut selected=crate::masque::active().filter(|(_,mode)|mode!="default")
+        .map(|(uuid,mode)|Selection{uuid,mode,device:crate::masque::DEVICE});
     for profile in profiles {
         let Some((device,kind,mode))=PROVIDERS.iter().find_map(|&(base,device,kind)|
             profile_mode(&profile.name,base).map(|mode|(device,kind,mode))) else {continue;};
@@ -65,7 +67,7 @@ fn reload(r:&System) -> Result<(),String> {
 pub fn cleanup() -> Result<(),String> {
     let _=fs::remove_file(STATUS);
     match fs::read_to_string(OVERRIDE) {
-        Ok(config) if config==CONFIG => {
+        Ok(config) if config==CONFIG || config==LEGACY_CONFIG => {
             fs::remove_file(OVERRIDE).map_err(|e|e.to_string())?;
             reload(&System)?;
         }
@@ -117,6 +119,8 @@ pub fn serve() -> Result<(),String> {
     extern "C" {fn signal(signum:i32, handler:extern "C" fn(i32))->usize;}
     if unsafe {signal(15,stop)}==usize::MAX {return Err("Could not install the DNS service shutdown handler.".into());}
     let r=System;
+    crate::masque::close_bridge();
+    crate::masque::stop()?;
     ipv6::clear_confirmation()?;
     cleanup()?;
     let resolver=dns::Forwarder::start()?;
@@ -168,6 +172,8 @@ pub fn serve() -> Result<(),String> {
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { kill_switch::stop(handle); }
+    crate::masque::close_bridge();
+    crate::masque::stop()?;
     resolver.clear();
     let _=fs::remove_file(VERSION);
     let restored=cleanup();
