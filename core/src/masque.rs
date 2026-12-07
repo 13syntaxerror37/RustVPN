@@ -61,13 +61,18 @@ pub fn stop() -> Result<(),String> {
     }
 }
 
+pub fn endpoint()->Result<SocketAddr,String>{
+    let peer=native::endpoint()?;
+    if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
+    peer.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
+}
+
 pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     if mode!="default" && !dns::valid_mode(mode) {return Err("Invalid DNS mode.".into());}
     if !guard && kill_switch::armed() {return Err("Firewall protection is active.".into());}
     crate::ensure_nm_clear(&System,None)?;
     if Path::new("/sys/class/net/rustmasque").exists(){return Err("MASQUE interface already exists.".into());}
-    let peer=native::endpoint()?;
-    let addr:SocketAddr=peer.parse().map_err(|_|"Could not obtain a MASQUE endpoint. Enroll before enabling Block without VPN.")?;
+    let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
     native::start()?;
     let result=(|| {

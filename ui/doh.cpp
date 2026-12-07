@@ -33,7 +33,8 @@ struct Connection {
     uint64_t generation;
     const char *url;
     CURL *easy = nullptr;
-    curl_slist *headers = nullptr, *addresses = nullptr;
+    curl_slist *headers = nullptr, *addresses = nullptr, *alternate = nullptr;
+    bool alternateFirst = false;
     explicit Connection(int selection) : mode(selection), generation(rustvpnDnsGeneration),
         url(selection >= 4 ? "https://dns.adguard-dns.com/dns-query" : "https://dns.quad9.net/dns-query") {
         initialize();
@@ -43,12 +44,15 @@ struct Connection {
         addresses = curl_slist_append(nullptr, rustvpnDualStackDns() ?
             (selection >= 4 ? "dns.adguard-dns.com:443:[2a10:50c0::ad1:ff],[2a10:50c0::ad2:ff],94.140.14.14,94.140.15.15" :
              "dns.quad9.net:443:[2620:fe::fe],[2620:fe::9],9.9.9.9,149.112.112.112") : selection >= 4 ? "dns.adguard-dns.com:443:94.140.14.14,94.140.15.15" : "dns.quad9.net:443:9.9.9.9,149.112.112.112");
-        if (!easy || !headers || !addresses) throw std::runtime_error("Could not allocate DoH connection");
+        alternate = curl_slist_append(nullptr, selection >= 4 ?
+            "dns.adguard-dns.com:443:94.140.15.15" : "dns.quad9.net:443:149.112.112.112");
+        if (!easy || !headers || !addresses || !alternate) throw std::runtime_error("Could not allocate DoH connection");
     }
     ~Connection() {
         if (easy) curl_easy_cleanup(easy);
         curl_slist_free_all(headers);
         curl_slist_free_all(addresses);
+        curl_slist_free_all(alternate);
     }
 };
 int bind_tunnel(void *data, curl_socket_t socket, curlsocktype) {
@@ -103,7 +107,7 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
             set(CURLOPT_SOCKOPTDATA, device);
         }
         set(CURLOPT_URL, connection->url);
-        set(CURLOPT_RESOLVE, connection->addresses);
+        set(CURLOPT_RESOLVE, connection->alternateFirst ? connection->alternate : connection->addresses);
         set(CURLOPT_IPRESOLVE, static_cast<long>(rustvpnDualStackDns() ? CURL_IPRESOLVE_WHATEVER : CURL_IPRESOLVE_V4));
         set(CURLOPT_HTTP_VERSION, static_cast<long>(protocol == 2 ? CURL_HTTP_VERSION_2TLS : CURL_HTTP_VERSION_3ONLY));
         set(CURLOPT_PROXY, "");
@@ -121,7 +125,15 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
         set(CURLOPT_WRITEFUNCTION, receive);
         set(CURLOPT_WRITEDATA, &body);
         set(CURLOPT_ERRORBUFFER, curlError);
-        const auto code = curl_easy_perform(curl);
+        auto code = curl_easy_perform(curl);
+        if (code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT || code == CURLE_QUIC_CONNECT_ERROR) {
+            connection->alternateFirst = !connection->alternateFirst;
+            set(CURLOPT_RESOLVE, connection->alternateFirst ? connection->alternate : connection->addresses);
+            set(CURLOPT_FRESH_CONNECT, 1L);
+            body.clear();
+            curlError[0] = 0;
+            code = curl_easy_perform(curl);
+        }
         if (code != CURLE_OK) throw std::runtime_error(curlError[0] ? curlError : curl_easy_strerror(code));
         long status = 0, httpVersion = 0;
         char *contentType = nullptr;

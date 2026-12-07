@@ -38,10 +38,11 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     }
 }
 
-pub(crate) fn arm(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+pub(crate) fn prepare(device: &str, protocol: &str, endpoints: &[SocketAddr], guard: bool) -> Result<(), String> {
     let mut message = format!("arm {device} {protocol}");
     for endpoint in endpoints { message.push_str(&format!(" {endpoint}")); }
-    request(&message)
+    crate::user::write_private(&crate::user::data_dir()?.join(format!("{device}.firewall")),message.as_bytes())?;
+    if guard {request(&message)} else {Ok(())}
 }
 
 pub(crate) fn release() -> Result<(), String> {
@@ -123,11 +124,22 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         if let [endpoint,cert,iat]=fields.as_slice(){return crate::masque::open_bridge(endpoint,cert,iat);}
         return Err("Invalid bridge request".into());
     }
+    if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message=="masque-stop" {return crate::masque::stop();}
     if let Some(args)=message.strip_prefix("masque ") {
         let (mode,guard)=args.split_once(' ').ok_or("Invalid MASQUE request")?;
         if !matches!(guard,"guard"|"open"){return Err("Invalid guard mode".into());}
         return crate::masque::start(mode,guard=="guard");
+    }
+    if let Some(device)=message.strip_prefix("live-masque ") {
+        if device!=crate::masque::DEVICE || crate::masque::active().is_none(){return Err("No active MASQUE tunnel".into());}
+        return apply(r,&format!("live arm {device} udp {}",crate::masque::endpoint()?));
+    }
+    if let Some(rule)=message.strip_prefix("live ") {
+        let device=rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
+        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r,device){return Err("VPN route changed while enabling the kill switch".into());}
+        apply(r,rule)?;
+        return fs::write(LOCK,"1").map_err(|e|e.to_string());
     }
     if message == "lock" {
         fs::write(LOCK, "1").map_err(|e| e.to_string())?;

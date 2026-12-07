@@ -33,8 +33,14 @@ fn selected(r: &System, profiles: &[Profile]) -> Result<Option<Selection>,String
     let mut selected=crate::masque::active().filter(|(_,mode)|mode!="default")
         .map(|(uuid,mode)|Selection{uuid,mode,device:crate::masque::DEVICE});
     for profile in profiles {
+        // NetworkManager can retain the activation-time ID after a temporary profile is renamed.
+        let current;
+        let name=if profile.name.starts_with(crate::riseup::NAME) {
+            current=checked(r,"nmcli",&["--escape","no","-g","connection.id","connection","show","uuid",&profile.uuid],5)?;
+            current.trim()
+        } else {&profile.name};
         let Some((device,kind,mode))=PROVIDERS.iter().find_map(|&(base,device,kind)|
-            profile_mode(&profile.name,base).map(|mode|(device,kind,mode))) else {continue;};
+            profile_mode(name,base).map(|mode|(device,kind,mode))) else {continue;};
         let fields=if kind=="wireguard" {
             "connection.type,connection.permissions,connection.interface-name,GENERAL.STATE"
         } else { "connection.type,connection.permissions,vpn.service-type,GENERAL.STATE" };
@@ -79,9 +85,16 @@ pub fn cleanup() -> Result<(),String> {
 }
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
     let domains=checked(r,"resolvectl",&["domain"],5)?;
-    if domains.lines().any(|line|line.starts_with("Link ") &&
-        line.split_whitespace().any(|word|word=="~.")) {
-        return Err("Another interface owns a catch-all DNS domain (~.).".into());
+    for line in domains.lines().filter(|line|line.starts_with("Link ")) {
+        let Some((link,domains))=line.split_once(": ") else {continue;};
+        if !domains.split_whitespace().any(|word|word=="~.") {continue;}
+        if !link.ends_with(&format!("({})",choice.device)) {
+            return Err(format!("{link} owns a competing catch-all DNS domain (~.)."));
+        }
+        // This transient VPN profile is configured to ignore provider DNS.
+        // Direct its auto-generated default DNS scope to the same encrypted forwarder.
+        checked(r,"resolvectl",&["dns",choice.device,dns::ADDRESS],5)?;
+        checked(r,"resolvectl",&["dnsovertls",choice.device,"no"],5)?;
     }
     resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
@@ -159,6 +172,7 @@ pub fn serve() -> Result<(),String> {
                             active=Some(choice);
                         }
                         Err(error) => {
+                            fs::write("/run/rustvpn-dns-error",format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             cleanup()?;
                             if error!=previous_error {eprintln!("RustVPN DNS setup failed: {error}"); previous_error=error;}
                             thread::sleep(Duration::from_secs(2));

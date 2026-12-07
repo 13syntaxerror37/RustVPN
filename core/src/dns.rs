@@ -195,7 +195,9 @@ impl Forwarder {
         let (sender, receiver) = mpsc::sync_channel::<Job>(32);
         let receiver = Arc::new(Mutex::new(receiver));
         let stats = Arc::new(Stats::default());
+        let last_error=Arc::new(Mutex::new(None::<Instant>));
         for _ in 0..4 {
+            let last_error=Arc::clone(&last_error);
             let receiver = Arc::clone(&receiver);
             let stats = Arc::clone(&stats);
             let selection=Arc::clone(&selection);
@@ -216,7 +218,12 @@ impl Forwarder {
                         else { stats.h2.fetch_add(1, Ordering::Relaxed); }
                         reply
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        let mut last=last_error.lock().unwrap();
+                        if last.map_or(true,|time|time.elapsed()>=Duration::from_secs(5)){
+                            eprintln!("RustVPN upstream DNS on {}: {error}",chosen.device);
+                            *last=Some(Instant::now());
+                        }
                         stats.errors.fetch_add(1, Ordering::Relaxed);
                         error_reply(&job.query, false)
                     }

@@ -145,7 +145,7 @@ if command -v nft >/dev/null; then
 fi
 rm -f -- /etc/rustvpn-firewall-owner /run/rustvpn-firewall.sock /run/rustvpn-killswitch-armed /run/rustvpn-riseup-ipv6{,.tmp} /run/rustvpn-masque /run/rustvpn-bridge
 rm -rf -- /var/lib/rustvpn /var/lib/tunnel-riseup /run/rustvpn-dns-selector /run/tunnel-dns-selector
-rm -f -- /run/rustvpn-dns-status /run/rustvpn-dns-version /run/rustvpn-dns-install.lock /run/rustvpn-dns-setup.lock
+rm -f -- /run/rustvpn-dns-status /run/rustvpn-dns-error /run/rustvpn-dns-version /run/rustvpn-dns-install.lock /run/rustvpn-dns-setup.lock
 remove_dropin() {
     local path=$1 expected=$2
     [[ -e $path || -L $path ]] || return 1

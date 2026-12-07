@@ -300,6 +300,12 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
     Ok(ranked)
 }
 
+pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),String>{
+    let dir=user::data_dir()?.join("riseup");
+    user::private_dir(&dir)?;
+    credentials(r,&dir)?;
+    prepare_gateways(r,region,protocol).map(drop)
+}
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     if legacy_running(r) { return Err("Stop the previous tunnel-riseup service before connecting.".into()); }
@@ -321,7 +327,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         for (gateway,port) in ranked.iter().flat_map(|(g,_)|g.ports.iter().map(move |p|(g,*p))).take(6) {
             let (cert,iat)=gateway.bridge.as_ref().ok_or("Missing bridge credentials")?;
             let remote=std::net::SocketAddr::from((gateway.ip,port));
-            if guard {crate::kill_switch::arm(IFACE,"tcp",&[remote])?;}
+            crate::kill_switch::prepare(IFACE,"tcp",&[remote],guard)?;
             match crate::kill_switch::request(&format!("bridge {remote} {cert} {iat}")) {
                 Ok(())=>{selected=Some(gateway);break;}
                 Err(error)=>{crate::diagnostic("WARN",&format!("Bridge {remote}: {error}"));last_error=error;}
@@ -355,10 +361,10 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let activation=(|| {
         user::write_private(&profile_file()?, uuid.as_bytes())?;
         crate::ensure_nm_clear(r, Some(&uuid))?;
-        if guard && protocol!="obfs4" {
+        if protocol!="obfs4" {
             let endpoints: Vec<_> = ranked.iter().flat_map(|(gateway, _)| gateway.ports.iter().map(move |port|
                 std::net::SocketAddr::from((gateway.ip, *port)))).collect();
-            crate::kill_switch::arm(IFACE, protocol, &endpoints)?;
+            crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
         }
         crate::ipv6::wait(&uuid)?;
         crate::activate_nm(r,&uuid)?;

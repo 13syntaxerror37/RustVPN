@@ -277,7 +277,7 @@ public:
             if (card->choice->isEnabled()) return false;
         }
         if (dnsMode->isEnabled() || dnsFallback->isEnabled() ||
-                offlineLock->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
+                !offlineLock->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
         dnsSetup=DnsSetup::Confirmed;
         render();
         if (stateLabel->text()!=QStringLiteral("Connected")) return false;
@@ -451,7 +451,8 @@ private:
             QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
         connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
             offlineLock->setChecked(!enabled);
-            run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),{},{});
+            if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
+            run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
         });
         auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
             QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
@@ -679,7 +680,7 @@ private:
         }
         profileNotice->setVisible(protonMissing);
         power->setEnabled(!operationBusy && ready && display!=QStringLiteral("disconnecting"));
-        offlineLock->setEnabled(initialized && !operationBusy && !engaged);
+        offlineLock->setEnabled(initialized && !operationBusy && intent==Intent::None && (online || !engaged));
         power->setAccessibleName(engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
         wireguardSetupAction->setVisible(selectedProvider==QStringLiteral("warp") && ready && !engaged);

@@ -29,7 +29,7 @@ Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo, Go 1.25.5+ with cgo,
 
 **Kill switch** blocks internet access while disconnected, during activation, and after a tunnel failure. The service restores this policy at boot. Turn the switch off to restore ordinary internet access. Loopback and DHCP remain available. During connection, the selected provider endpoint is allowed through the firewall. The switch applies to the entire machine, including LAN and Tailscale traffic.
 
-Connect once to each provider and protocol before enabling offline blocking so RustVPN can enroll and cache the necessary connection details. Expired credentials and changes to provider endpoints can require temporarily turning blocking off.
+You can toggle the kill switch on a connected tunnel. When you enable it offline, RustVPN prepares the selected provider before applying the block. The switch takes effect after preparation succeeds. Expired credentials and changes to provider endpoints can require temporarily turning blocking off.
 
 ### Troubleshooting
 

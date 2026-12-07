@@ -232,10 +232,14 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
     let endpoint = endpoint.ok_or("Missing WireGuard endpoint")?;
     let file = GuardProfile(directory.join(path.file_name().ok_or("Missing profile name")?));
     user::write_private(&file.0, pinned.as_bytes())?;
-    if guard {crate::kill_switch::arm(provider.interface(), "udp", &[endpoint])?;}
+    crate::kill_switch::prepare(provider.interface(), "udp", &[endpoint],guard)?;
     Ok(file)
 }
 
+pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
+    if matches!(provider,Provider::Warp){enroll_warp(r)?;}
+    pinned_profile(&provider.config_path()?,provider,false).map(drop)
+}
 pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     let _lock = user::lock()?;
     let old_uuid = provider.own_uuid().filter(|id| profile_state(r, provider, id).is_some());

@@ -338,11 +338,38 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
+fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
+    let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
+    let protocol=tail.split('/').next().unwrap_or("");
+    let device=match provider {
+        "warp" if masque::active().is_some()=>masque::DEVICE,
+        "warp"=>"rustwarp","proton"=>"rustproton","riseup"=>riseup::IFACE,
+        _=>return Err("Unknown VPN provider".into())
+    };
+    if tunnel_has_ipv4_route(r,device) {
+        if device==masque::DEVICE {kill_switch::request("live-masque rustmasque")?;}
+        else {
+            let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
+                .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;
+            kill_switch::request(&format!("live {rule}"))?;
+        }
+    } else {
+        ensure_nm_clear(r,None)?;
+        match provider {
+            "riseup"=>riseup::prime(r,region,protocol)?,
+            "warp" if protocol=="masque"=>kill_switch::request("masque-prepare")?,
+            _=>wireguard::prime(r,wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?)?
+        }
+        kill_switch::set_lock(true)?;
+    }
+    Ok(success("Kill switch enabled."))
+}
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
-        "lock_on" | "lock_off" => kill_switch::set_lock(action=="lock_on").map(|_|success("Firewall updated.")),
+        "lock_on" => enable_lock(runner,arg1,arg2),
+        "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "warp_enroll" => wireguard::enroll_warp(runner).map(|s|success(&s)),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

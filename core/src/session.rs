@@ -30,6 +30,12 @@ pub(crate) fn wait_for_service<R: Runner>(r: &R, uuid: &str, mode: &str) -> Resu
         if Instant::now() >= deadline { break; }
         thread::sleep(Duration::from_millis(50));
     }
+    if let Ok(detail)=fs::read_to_string("/run/rustvpn-dns-error"){
+        let mut lines=detail.lines();
+        if lines.next()==Some(uuid) && lines.next()==Some(mode){
+            if let Some(message)=lines.next(){return Err(format!("Encrypted DNS setup failed: {message}"));}
+        }
+    }
     Err("RustVPN DNS service did not confirm this profile. See journalctl -u rustvpn-dns.service.".into())
 }
 pub(crate) fn retire_old_workers<R: Runner>(r: &R) -> Result<(),String> {
