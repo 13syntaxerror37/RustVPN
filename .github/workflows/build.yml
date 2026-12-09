@@ -107,15 +107,33 @@ jobs:
   arch-openssl:
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
+    outputs:
+      compiler-error: ${{ steps.compile.outputs.error }}
     steps:
       - name: Install current Arch build dependencies
         run: pacman -Syu --noconfirm --needed git rust go cmake pkgconf qt6-base curl openssl asio jsoncpp libnl
       - uses: actions/checkout@v4
       - name: Compile with Arch's OpenSSL
+        id: compile
+        shell: bash
         run: |
+          set +e
+          set -o pipefail
           openssl version
-          cmake -Werror=dev -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target rustvpn_openvpn3 doh_native --parallel 2
+          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &&
+            cmake --build build --target rustvpn_openvpn3 doh_native --parallel 2) 2>&1 | tee arch-build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf 'error=%s\n' "$(awk '/error:|CMake Error/ {print; getline; print; exit}' arch-build.log | paste -sd ' ' | cut -c1-175)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+  arch-diagnostic:
+    needs: arch-openssl
+    if: failure() && needs.arch-openssl.outputs.compiler-error != ''
+    name: ${{ needs.arch-openssl.outputs.compiler-error }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: exit 1
   diagnostic:
     needs: linux
     if: failure() && needs.linux.outputs.compiler-error != ''

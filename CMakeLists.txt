@@ -104,7 +104,7 @@ add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
     COMMAND ${CMAKE_COMMAND} -E copy source.go.mod go.mod
     COMMAND ${CMAKE_COMMAND} -E copy source.go.sum go.sum
     COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${RUSTVPN_USQUE_REV}"
-    COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -mod=mod -trimpath -buildmode=c-archive -o libmasque.a .
+    COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -mod=mod -trimpath -ldflags=-w -buildmode=c-archive -o libmasque.a .
     DEPENDS "${MASQUE_DIR}/masque.go" "${MASQUE_DIR}/bridge.go" "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
 add_custom_target(masque_archive DEPENDS "${MASQUE_DIR}/libmasque.a")
