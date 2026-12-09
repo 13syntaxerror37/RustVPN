@@ -19,6 +19,7 @@ const MANAGEMENT: &str = "/run/rustvpn-openvpn/management";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn active() -> Option<(String, String)> {
+    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
     let state = fs::read_to_string(STATUS).ok()?;
     let (id, mode) = state.split_once(' ')?;
     (crate::valid_uuid(id) && (mode == "default" || dns::valid_mode(mode)))
@@ -173,11 +174,13 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
         }
     }
     let _ = fs::remove_file(STATUS);
-    if Path::new(DIRECTORY).exists() {
-        fs::remove_dir_all(DIRECTORY).map_err(|e| e.to_string())?;
-    }
+    let links = if Path::new(DIRECTORY).exists() {
+        let removed = crate::routing_service::remove_orphan_link(DEVICE);
+        let runtime = fs::remove_dir_all(DIRECTORY).map_err(|error| error.to_string());
+        removed.and(runtime)
+    } else { Ok(()) };
     crate::masque::close_bridge();
-    ipv6::sync(&System, &[])
+    links.and(ipv6::sync(&System, &[]))
 }
 
 pub fn stop() -> Result<(), String> {

@@ -41,9 +41,11 @@ if [ -e "$old_worker" ]; then
         die "Existing worker unit does not belong to RustVPN: $old_worker"
 fi
 if [ -f "$unit" ]; then
-    [ ! -e /run/rustvpn-riseup-ipv6 ] || die 'Disconnect Riseup before updating the RustVPN service.'
-    [ ! -e /run/rustvpn-wireguard-status ] && [ ! -e /run/rustvpn-masque ] || die 'Disconnect the VPN before updating the RustVPN service.'
-    [ ! -e /run/rustvpn-killswitch-armed ] || die 'Release the kill switch before updating the RustVPN service.'
+    if systemctl is-active --quiet rustvpn-dns.service; then
+        [ ! -e /run/rustvpn-riseup-ipv6 ] || die 'Disconnect Riseup before updating the RustVPN service.'
+        [ ! -e /run/rustvpn-wireguard-status ] && [ ! -e /run/rustvpn-masque ] || die 'Disconnect the VPN before updating the RustVPN service.'
+        [ ! -e /run/rustvpn-killswitch-armed ] || die 'Release the kill switch before updating the RustVPN service.'
+    fi
     systemctl stop rustvpn-dns.service
 fi
 install -o root -g root -m 0755 "$temp/service" "$binary"

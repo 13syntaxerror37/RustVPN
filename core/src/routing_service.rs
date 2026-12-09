@@ -125,23 +125,22 @@ fn stop_tunnels() -> Result<(), String> {
     wireguard.and(openvpn).and(masque)
 }
 
-fn remove_orphan_links() -> Result<(), String> {
-    let mut errors = Vec::new();
-    for name in ["tunriseup", "rustwarp", "rustproton", "rustmasque"] {
-        if !std::path::Path::new("/sys/class/net").join(name).exists() { continue; }
-        let result = (|| {
-            let info = checked(&System, "ip", &["-details", "-json", "link", "show", "dev", name], 4)?;
-            let link = crate::json::parse(&info)?;
-            let kind = link.array().and_then(|links| links.first())
-                .and_then(|link| link.get("linkinfo")).and_then(|detail| detail.get("info_kind"))
-                .and_then(crate::json::Json::text);
-            if !matches!(kind, Some("tun" | "ovpn" | "ovpn-dco")) {
-                return Err(format!("Interface {name} has an unrecognized link type."));
-            }
-            checked(&System, "ip", &["link", "delete", "dev", name], 4).map(|_| ())
-        })();
-        if let Err(error) = result { errors.push(error); }
+pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
+    if !std::path::Path::new("/sys/class/net").join(name).exists() { return Ok(()); }
+    let info = checked(&System, "ip", &["-details", "-json", "link", "show", "dev", name], 4)?;
+    let link = crate::json::parse(&info)?;
+    let kind = link.array().and_then(|links| links.first())
+        .and_then(|link| link.get("linkinfo")).and_then(|detail| detail.get("info_kind"))
+        .and_then(crate::json::Json::text);
+    if !matches!(kind, Some("tun" | "ovpn" | "ovpn-dco")) {
+        return Err(format!("Interface {name} has an unrecognized link type."));
     }
+    checked(&System, "ip", &["link", "delete", "dev", name], 4).map(|_| ())
+}
+
+fn remove_orphan_links() -> Result<(), String> {
+    let errors: Vec<_> = ["tunriseup", "rustwarp", "rustproton", "rustmasque"].into_iter()
+        .filter_map(|name| remove_orphan_link(name).err()).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join(". ")) }
 }
 
