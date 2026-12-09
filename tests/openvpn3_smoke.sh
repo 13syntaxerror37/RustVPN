@@ -18,9 +18,14 @@ cleanup() {
 }
 trap cleanup EXIT
 failure() {
-    echo 'OpenVPN 3 smoke test diagnostics'
+    printf 'OpenVPN 3 smoke failed at %s\n' "$stage"
+    if [[ -f /run/rustvpn-openvpn/core-ready ]]; then
+        printf 'Ready DNS: '; tr '\n' ' ' </run/rustvpn-openvpn/core-ready; printf '\n'
+    fi
+    ip route get 198.51.100.1 2>/dev/null || :
     cat "$work/client.log" "$work/server.log" 2>/dev/null || :
 }
+stage=setup
 trap failure ERR
 
 ip netns add rustvpn-smoke
@@ -68,18 +73,22 @@ for _ in $(seq 1 100); do
     fi
     sleep .1
 done
+stage=provider-DNS
 grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready
+stage=full-tunnel-route
 ip route get 198.51.100.1 | grep -F 'dev rustvpn0'
+stage=graceful-stop
 kill -TERM "$client"
 for _ in $(seq 1 30); do
     if ! kill -0 "$client" 2>/dev/null; then break; fi
     sleep .1
 done
 if kill -0 "$client" 2>/dev/null; then
-    echo 'OpenVPN 3 did not stop after SIGTERM' >&2
+    failure
     exit 1
 fi
 wait "$client"
 client=
+stage=normal-route-restored
 test ! -e /sys/class/net/rustvpn0
 ip route get 198.51.100.1 | grep -F 'dev smoke-in'
