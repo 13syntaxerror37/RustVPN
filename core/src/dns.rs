@@ -77,18 +77,6 @@ fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]
 }
-pub fn local_probe() -> Result<(), String> {
-    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    socket.connect(ADDRESS).map_err(|e| e.to_string())?;
-    socket.set_read_timeout(Some(Duration::from_secs(6))).map_err(|e| e.to_string())?;
-    socket.send(&example_query()).map_err(|e| e.to_string())?;
-    let mut response = [0u8; 4096];
-    let n = socket.recv(&mut response).map_err(|e| format!("Local DNS worker did not reply: {e}"))?;
-    if n < 12 || response[..2] != [0x54,0x51] || response[2] & 0x80 == 0 || response[3] & 15 != 0 {
-        return Err("Local DNS worker did not return a successful DNS reply.".into());
-    }
-    Ok(())
-}
 fn u16_at(data: &[u8], p: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*data.get(p)?, *data.get(p+1)?]) as usize)
 }
@@ -185,6 +173,18 @@ impl Forwarder {
         if !transport.fallback && transport.protocol==3 && !doq_available() {return Err("DoQ is unavailable.".into());}
         let generation=self.generation.fetch_add(1,Ordering::Relaxed)+1;
         *self.selection.write().unwrap()=Some(Selection {transport,device,generation});
+        Ok(())
+    }
+    pub fn probe(&self) -> Result<(), String> {
+        let chosen = (*self.selection.read().unwrap()).ok_or("No encrypted DNS upstream is configured.")?;
+        let query = example_query();
+        set_socket_scope(chosen.device, chosen.generation);
+        let (reply, _) = upstream(&query, chosen.transport)
+            .map_err(|error| format!("Encrypted upstream on {} failed: {error}", chosen.device))?;
+        if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 || reply[3] & 15 != 0 {
+            return Err(format!("Encrypted upstream on {} returned an unsuccessful DNS response (rcode {}).",
+                chosen.device, reply.get(3).map_or(0, |byte| byte & 15)));
+        }
         Ok(())
     }
     pub fn clear(&self) { *self.selection.write().unwrap()=None; }

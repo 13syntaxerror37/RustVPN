@@ -358,12 +358,16 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
             kill_switch::request(&format!("live {rule}"))?;
         }
     } else {
-        ensure_nm_clear(r,None)?;
-        match provider {
-            "riseup"=>riseup::prime(r,region,protocol)?,
-            "warp" if protocol=="masque"=>kill_switch::request("masque-prepare")?,
-            _=>wireguard::prime(r,wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?)?
+        if kill_switch::locked() && kill_switch::armed() {
+            return Ok(success("Kill switch is already enabled."));
         }
+        ensure_nm_clear(r,None)?;
+        let prepared = match provider {
+            "riseup" => riseup::prime(r, region, protocol),
+            "warp" if protocol == "masque" => kill_switch::request("masque-prepare"),
+            _ => wireguard::prime(r, wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?),
+        };
+        prepared.map_err(|error| format!("Could not prepare {provider} before enabling the kill switch: {error}"))?;
         kill_switch::set_lock(true)?;
     }
     Ok(success("Kill switch enabled."))
@@ -398,6 +402,7 @@ pub extern "C" fn rustvpn_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let result = (|| match args.first().map(String::as_str) {
+            Some("--recover-network") if args.len()==1 && crate::user::uid()==0 => routing_service::recover_network().map(|_|String::new()),
             Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
             Some("--openvpn-dns") if crate::user::uid()==0 => openvpn::configure_dns().map(|_|String::new()),
             Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),

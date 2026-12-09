@@ -917,7 +917,7 @@ static void importPreferences() {
     }
 }
 int main(int argc,char **argv) {
-    if(argc>1 && (!std::strcmp(argv[1],"--openvpn-dns") || !std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall"))) return rustvpn_headless();
+    if(argc>1 && (!std::strcmp(argv[1],"--openvpn-dns") || !std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return rustvpn_headless();
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));

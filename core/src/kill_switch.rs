@@ -10,6 +10,7 @@ const LOCK: &str = "/var/lib/rustvpn/block-offline";
 const ARMED: &str = "/run/rustvpn-killswitch-armed";
 const TABLE: &str = "rustvpn_killswitch";
 const COMMENT: &str = "RustVPN kill switch";
+static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REQUEST: u64 = 32_768;
 
 fn owner() -> Option<u32> {
@@ -46,7 +47,7 @@ pub(crate) fn prepare(device: &str, protocol: &str, endpoints: &[SocketAddr], gu
 }
 
 pub(crate) fn release() -> Result<(), String> {
-    if armed() { request("release") } else { Ok(()) }
+    if available() { request("release") } else { Ok(()) }
 }
 
 pub(crate) fn locked() -> bool { std::path::Path::new(LOCK).is_file() }
@@ -60,7 +61,7 @@ pub(crate) fn after_disconnect() -> Result<(), String> {
 }
 
 pub(crate) fn restore() -> Result<(), String> {
-    if locked() { idle(&System) } else { Ok(()) }
+    after_disconnect_service()
 }
 
 fn idle<R: Runner>(r: &R) -> Result<(), String> {
@@ -118,22 +119,22 @@ pub(crate) fn service_arm(device:&str,endpoint:SocketAddr) -> Result<(),String> 
 }
 
 pub(crate) fn after_disconnect_service() -> Result<(), String> {
-    if locked() { idle(&System) }
-    else if armed() { apply(&System, "release") }
-    else { Ok(()) }
+    apply(&System, "idle")
 }
 
 fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "wireguard-stop" {
         crate::gota::stop()?;
-        return after_disconnect_service();
+        let firewall = after_disconnect_service();
+        return firewall.and(crate::routing_service::cleanup());
     }
     if let Some(args) = message.strip_prefix("wireguard ") {
         return crate::gota::start(args);
     }
     if message == "openvpn-stop" {
         crate::openvpn::stop()?;
-        return after_disconnect_service();
+        let firewall = after_disconnect_service();
+        return firewall.and(crate::routing_service::cleanup());
     }
     if let Some(args) = message.strip_prefix("openvpn ") {
         return crate::openvpn::start(args);
@@ -145,7 +146,11 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         return Err("Invalid bridge request".into());
     }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
-    if message=="masque-stop" {return crate::masque::stop();}
+    if message == "masque-stop" {
+        let tunnel = crate::masque::stop();
+        let firewall = after_disconnect_service();
+        return tunnel.and(firewall).and(crate::routing_service::cleanup());
+    }
     if let Some(args)=message.strip_prefix("masque ") {
         let (mode,guard)=args.split_once(' ').ok_or("Invalid MASQUE request")?;
         if !matches!(guard,"guard"|"open"){return Err("Invalid guard mode".into());}
@@ -155,27 +160,54 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         if device!=crate::masque::DEVICE || crate::masque::active().is_none(){return Err("No active MASQUE tunnel".into());}
         return apply(r,&format!("live arm {device} udp {}",crate::masque::endpoint()?));
     }
-    if let Some(rule)=message.strip_prefix("live ") {
-        let device=rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
-        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r,device){return Err("VPN route changed while enabling the kill switch".into());}
-        apply(r,rule)?;
-        return fs::write(LOCK,"1").map_err(|e|e.to_string());
+    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
+    if let Some(rule) = message.strip_prefix("live ") {
+        let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
+        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
+            return Err("VPN route changed while enabling the kill switch".into());
+        }
+        return enable(r, || arm(r, rule));
     }
-    if message == "lock" {
-        fs::write(LOCK, "1").map_err(|e| e.to_string())?;
-        return idle(r);
+    match message {
+        "lock" => enable(r, || idle(r)),
+        "idle" if locked() => idle(r),
+        "release" if locked() => Err("Turn off the kill switch first.".into()),
+        "idle" | "release" => clear(r),
+        "unlock" => {
+            remove_marker(LOCK)?;
+            clear(r)
+        }
+        _ => arm(r, message),
     }
-    if message == "idle" && locked() { return idle(r); }
-    if message == "release" && locked() { return Err("Turn off Block without VPN first.".into()); }
-    if message == "release" || message == "unlock" {
-        if message == "unlock" && locked() { fs::remove_file(LOCK).map_err(|e| e.to_string())?; }
-        if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
-        return match fs::remove_file(ARMED) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        };
+}
+
+fn enable<R: Runner>(r: &R, configure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let previous = locked();
+    fs::write(LOCK, "1").map_err(|error| error.to_string())?;
+    if let Err(error) = configure() {
+        if !previous {
+            remove_marker(LOCK)?;
+            clear(r)?;
+        }
+        return Err(error);
     }
+    Ok(())
+}
+
+fn remove_marker(path: &str) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn clear<R: Runner>(r: &R) -> Result<(), String> {
+    if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
+    remove_marker(ARMED)
+}
+
+fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
     let (Some("arm"), Some(device @ ("tunriseup" | "rustwarp" | "rustproton" | "rustmasque")), Some(protocol @ ("udp" | "tcp"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
@@ -231,7 +263,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     let mut message = String::new();
                     let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
                         && message.len() as u64 <= MAX_REQUEST {
-                        apply(&System, &message).err().unwrap_or_else(|| "ok".into())
+                        let result = apply(&System, &message);
+                        let result = result.and_then(|()| {
+                            if message == "unlock" && crate::openvpn::active().is_none()
+                                && crate::gota::active().is_none() && crate::masque::active().is_none() {
+                                crate::routing_service::cleanup()?;
+                            }
+                            Ok(())
+                        });
+                        result.err().unwrap_or_else(|| "ok".into())
                     } else { "Invalid firewall request.".into() };
                     let _ = stream.write_all(response.as_bytes());
                 }

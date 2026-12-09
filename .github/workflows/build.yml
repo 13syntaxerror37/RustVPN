@@ -34,6 +34,13 @@ jobs:
             printf 'error=%s\n' "$(awk '/error:|undefined reference|cannot use|^\.\/|CMake Error|^go:.*(error|requires|invalid)/ {print; exit}' build-output.log | cut -c1-150)" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
+      - name: Verify reconfigure preserves the MASQUE build
+        run: |
+          archive=build/masque/libmasque.a
+          before=$(stat -c '%y' "$archive")
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target masque_archive
+          test "$before" = "$(stat -c '%y' "$archive")"
       - name: Headless UI smoke test
         env:
           QT_QPA_PLATFORM: offscreen

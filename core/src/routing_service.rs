@@ -7,13 +7,11 @@ const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf";
 const LEGACY_CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\n";
 const CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/rustvpn-dns-version";
+static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const SUFFIX: &str = " / DNS ";
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection { uuid: String, device: &'static str, mode: String }
 
-pub(crate) fn profile_name(base: &str, mode: Option<&str>) -> String {
-    mode.map(|mode|format!("{base}{SUFFIX}{mode}")).unwrap_or_else(||base.into())
-}
 fn profile_mode<'a>(name: &'a str, base: &str) -> Option<&'a str> {
     let name=if base==crate::riseup::NAME {ipv6::base_name(name)} else {name};
     let mode=name.strip_prefix(base)?.strip_prefix(SUFFIX)?;
@@ -46,34 +44,53 @@ fn reload(r:&System) -> Result<(),String> {
     Ok(())
 }
 pub fn cleanup() -> Result<(),String> {
-    let _=fs::remove_file(STATUS);
-    match fs::read_to_string(OVERRIDE) {
-        Ok(config) if config==CONFIG || config==LEGACY_CONFIG => {
-            fs::remove_file(OVERRIDE).map_err(|e|e.to_string())?;
-            reload(&System)?;
+    let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
+    let _ = fs::remove_file(STATUS);
+    let removed = match fs::read_to_string(OVERRIDE) {
+        Ok(config) if config == CONFIG || config == LEGACY_CONFIG => {
+            fs::remove_file(OVERRIDE).map_err(|error| error.to_string())?;
+            true
         }
         Ok(_) => return Err("The RustVPN runtime DNS override differs from the service configuration.".into()),
-        Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    // Wait for the asynchronous HUP to reach resolved before shutting down
+    // the local listener or starting a provider registration.
+    let restored = || -> Result<bool, String> {
+        let servers = checked(&System, "resolvectl", &["dns"], 4)?;
+        Ok(!servers.lines().any(|line| line.strip_prefix("Global:")
+            .is_some_and(|value| value.split_whitespace().any(|server| server == dns::ADDRESS))))
+    };
+    if !removed {
+        // The file may be gone after a crash but still applied in resolved.
+        if restored().unwrap_or(true) { return Ok(()); }
     }
-    Ok(())
+    if reload(&System).is_ok() {
+        for _ in 0..12 {
+            match restored() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {},
+                Err(_) => break,
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+    checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
+    if restored()? { Ok(()) }
+    else { Err("systemd-resolved still points to the RustVPN listener after cleanup.".into()) }
 }
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
     let domains=checked(r,"resolvectl",&["domain"],5)?;
     for line in domains.lines().filter(|line|line.starts_with("Link ")) {
         let Some((link,domains))=line.split_once(": ") else {continue;};
         if !domains.split_whitespace().any(|word|word=="~.") {continue;}
-        if !link.ends_with(&format!("({})",choice.device)) {
-            return Err(format!("{link} owns a competing catch-all DNS domain (~.)."));
-        }
-        // This transient VPN profile is configured to ignore provider DNS.
-        // Direct its auto-generated default DNS scope to the same encrypted forwarder.
-        checked(r,"resolvectl",&["dns",choice.device,dns::ADDRESS],5)?;
-        checked(r,"resolvectl",&["dnsovertls",choice.device,"no"],5)?;
+        return Err(format!("{link} owns a competing catch-all DNS domain (~.)."));
     }
     resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
-        dns::local_probe()?;
+        resolver.probe()?;
+        let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
@@ -100,6 +117,43 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
     result
 }
 
+fn stop_tunnels() -> Result<(), String> {
+    let wireguard = crate::gota::stop();
+    let openvpn = crate::openvpn::stop();
+    crate::masque::close_bridge();
+    let masque = crate::masque::stop();
+    wireguard.and(openvpn).and(masque)
+}
+
+fn remove_orphan_links() -> Result<(), String> {
+    let mut errors = Vec::new();
+    for name in ["tunriseup", "rustwarp", "rustproton", "rustmasque"] {
+        if !std::path::Path::new("/sys/class/net").join(name).exists() { continue; }
+        let result = (|| {
+            let info = checked(&System, "ip", &["-details", "-json", "link", "show", "dev", name], 4)?;
+            let link = crate::json::parse(&info)?;
+            let kind = link.array().and_then(|links| links.first())
+                .and_then(|link| link.get("linkinfo")).and_then(|detail| detail.get("info_kind"))
+                .and_then(crate::json::Json::text);
+            if !matches!(kind, Some("tun" | "ovpn" | "ovpn-dco")) {
+                return Err(format!("Interface {name} has an unrecognized link type."));
+            }
+            checked(&System, "ip", &["link", "delete", "dev", name], 4).map(|_| ())
+        })();
+        if let Err(error) = result { errors.push(error); }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join(". ")) }
+}
+
+pub fn recover_network() -> Result<(), String> {
+    crate::gota::recover();
+    let links = remove_orphan_links();
+    let tunnels = stop_tunnels();
+    let dns = cleanup();
+    let firewall = kill_switch::restore();
+    links.and(tunnels).and(dns).and(firewall)
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_:i32) {STOP.store(true,Ordering::Relaxed);}
 
@@ -107,12 +161,7 @@ pub fn serve() -> Result<(),String> {
     extern "C" {fn signal(signum:i32, handler:extern "C" fn(i32))->usize;}
     if unsafe {signal(15,stop)}==usize::MAX {return Err("Could not install the DNS service shutdown handler.".into());}
     let r=System;
-    crate::masque::close_bridge();
-    crate::masque::stop()?;
-    crate::gota::recover();
-    crate::openvpn::stop()?;
-    ipv6::clear_confirmation()?;
-    cleanup()?;
+    recover_network()?;
     let resolver=dns::Forwarder::start()?;
     let firewall=kill_switch::start(&STOP)?;
     fs::write(VERSION,env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
@@ -123,8 +172,8 @@ pub fn serve() -> Result<(),String> {
             crate::openvpn::reap()?;
             let requested=selected(&r);
             if active!=requested {
-                resolver.clear();
                 cleanup()?;
+                resolver.clear();
                 active=None;
                 if let Some(choice)=requested {
                     match activate(&r,&choice,&resolver) {
@@ -148,16 +197,12 @@ pub fn serve() -> Result<(),String> {
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { kill_switch::stop(handle); }
-    crate::gota::stop()?;
-    crate::openvpn::stop()?;
-    crate::masque::close_bridge();
-    crate::masque::stop()?;
+    let restored = cleanup();
     resolver.clear();
-    let _=fs::remove_file(VERSION);
-    let restored=cleanup();
-    let unblocked=if stopping {ipv6::sync(&r,&[])}
-        else {ipv6::clear_confirmation()};
-    result.and(restored).and(unblocked)
+    let _ = fs::remove_file(VERSION);
+    let tunnels = stop_tunnels();
+    let unblocked = if stopping { ipv6::sync(&r, &[]) } else { ipv6::clear_confirmation() };
+    result.and(restored).and(tunnels).and(unblocked)
 }
 
 #[cfg(test)]

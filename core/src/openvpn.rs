@@ -156,10 +156,11 @@ pub fn configure_dns() -> Result<(), String> {
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     if let Some(mut child) = process.take() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            // Terminate through management so OpenVPN removes the endpoint and default routes.
-            if let Ok(mut stream) = UnixStream::connect(MANAGEMENT) {
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-                let _ = stream.write_all(b"signal SIGTERM\n");
+            // The child is still unreaped, so its PID is ours even if it exits
+            // immediately after try_wait. SIGTERM also works before management starts.
+            extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+            if unsafe { kill(child.id() as i32, 15) } != 0 {
+                eprintln!("RustVPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
             }
             for _ in 0..30 {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }

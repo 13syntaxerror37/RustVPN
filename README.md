@@ -19,7 +19,7 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl o
 
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install its system service, and adds RustVPN to your application menu. The service authorizes firewall and transport requests from the installing account. Run the same installer to update after disconnecting and releasing the firewall.
 
-Other Linux distributions need OpenVPN 2.6+ for Riseup and Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3, and systemd 252+. The first build downloads Rust crates and Go modules. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
+Other Linux distributions need OpenVPN 2.6+ for Riseup and Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3, and systemd 252+. The first build downloads Rust crates and Go modules. Later installs reuse the build output. Run `./build.sh --test` to run Rust tests alongside a local build. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
 
 ### DNS and IPv6
 

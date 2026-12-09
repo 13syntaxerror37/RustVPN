@@ -25,6 +25,7 @@ user_paths+=("$HOME/.local/bin/rustvpn" "$config/autostart/rustvpn-login.desktop
 
 profiles() {
     local ids uuid props name kind plugin
+    command -v nmcli >/dev/null || return 0
     ids=$(nmcli -t -f UUID connection show) || return
     while IFS= read -r uuid; do
         [[ $uuid =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || continue
@@ -64,7 +65,7 @@ list_existing() {
 }
 audit() {
     printf '%s\n' 'RustVPN NetworkManager profiles'
-    profiles
+    profiles || :
     printf '\n%s\n' 'Known app files visible to this account'
     list_existing "${user_paths[@]}" "${system_paths[@]}" \
         "$config/systemd/user/rustvpn-dns-user.service" "$config/systemd/user/tunnel-dns-user.service"
@@ -79,12 +80,11 @@ audit() {
 }
 
 cleanup() {
-    command -v nmcli >/dev/null || die 'nmcli is required to remove the app VPN profiles.'
     if pgrep -u "$EUID" -x 'rustvpn|rust-qt-vpn' >/dev/null; then
         die 'Quit RustVPN from its tray menu before cleanup.'
     fi
     local unit saved uuid name path
-    saved=$(profiles) || die 'Could not read NetworkManager profiles.'
+    saved=$(profiles) || { printf 'Could not read legacy NetworkManager profiles. Continuing system cleanup.\n' >&2; saved=; }
     for unit in rustvpn-dns-user.service tunnel-dns-user.service; do
         if systemctl --user is-active --quiet "$unit"; then systemctl --user stop "$unit"; fi
         if [[ -e "$config/systemd/user/$unit" || -L "$config/systemd/user/$unit" ]]; then
@@ -92,11 +92,11 @@ cleanup() {
             rm -- "$config/systemd/user/$unit"
         fi
     done
-    systemctl --user daemon-reload
+    systemctl --user daemon-reload || :
     while IFS=$'\t' read -r uuid name; do
         [[ -n $uuid ]] || continue
         printf 'Removing NetworkManager profile %s (%s)\n' "$name" "$uuid"
-        nmcli --wait 15 connection delete uuid "$uuid"
+        nmcli --wait 15 connection delete uuid "$uuid" || printf 'Could not delete legacy profile %s.\n' "$uuid" >&2
     done <<< "$saved"
     sudo /bin/bash -s -- "$EUID" <<'SYSTEM_CLEANUP'
 set -euo pipefail
@@ -105,7 +105,7 @@ uid=$1
 [[ $uid =~ ^[0-9]+$ && $uid != 0 ]] || exit 1
 for unit in rustvpn-dns.service tunnel-riseup.service; do
     if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
-        systemctl disable --now "$unit"
+        systemctl disable --now "$unit" || printf 'Could not disable %s cleanly. Continuing network cleanup.\n' "$unit" >&2
     fi
 done
 mapfile -t workers < <(systemctl list-units --all --plain --no-legend 'rustvpn-dns-worker@*.service' | awk '{print $1}')
@@ -131,6 +131,22 @@ for file in /usr/local/libexec/tunnel-dns-select /usr/local/libexec/rustvpn-dns-
         rm -f -- "$file"
     fi
 done
+# A crashed service can leave kernel routes even when no profile exists.
+# Remove only RustVPN's reserved interface names with a VPN link type.
+if command -v ip >/dev/null; then
+    for family in -4 -6; do
+        ip "$family" rule del priority 11027 not fwmark 42427 lookup 42427 protocol 187 2>/dev/null || :
+    done
+    for device in tunriseup rustwarp rustproton rustmasque; do
+        [[ -e /sys/class/net/$device ]] || continue
+        detail=$(ip -details -json link show dev "$device") || continue
+        if grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"(tun|ovpn|ovpn-dco)"' <<< "$detail"; then
+            ip link delete dev "$device" || printf 'Could not delete interface %s.\n' "$device" >&2
+        else
+            printf 'Kept interface %s with an unrecognized link type.\n' "$device" >&2
+        fi
+    done
+fi
 if command -v nft >/dev/null; then
     tables=$(nft list tables)
     for spec in 'inet rustvpn_killswitch' 'ip6 rustvpn_ipv6'; do
@@ -144,7 +160,7 @@ if command -v nft >/dev/null; then
     done
 fi
 rm -f -- /etc/rustvpn-firewall-owner /run/rustvpn-firewall.sock /run/rustvpn-killswitch-armed /run/rustvpn-riseup-ipv6{,.tmp} /run/rustvpn-masque /run/rustvpn-bridge /run/rustvpn-openvpn-status /run/rustvpn-wireguard-status
-rm -rf -- /var/lib/rustvpn /var/lib/tunnel-riseup /run/rustvpn-dns-selector /run/tunnel-dns-selector
+rm -rf -- /var/lib/rustvpn /var/lib/tunnel-riseup /run/rustvpn-dns-selector /run/tunnel-dns-selector /run/rustvpn-openvpn
 rm -f -- /run/rustvpn-dns-status /run/rustvpn-dns-error /run/rustvpn-dns-version /run/rustvpn-dns-install.lock /run/rustvpn-dns-setup.lock
 remove_dropin() {
     local path=$1 expected=$2
@@ -160,7 +176,7 @@ for name in zzzz-rustvpn-service.conf zzzz-rustvpn-dns-runtime.conf zzzz-tunnel-
 done
 if remove_dropin /etc/systemd/resolved.conf.d/95-rustvpn-routing.conf $'[Resolve]\nDomains=\n'; then changed=yes; fi
 if remove_dropin /etc/NetworkManager/conf.d/95-rustvpn-resolved.conf $'[main]\nsystemd-resolved=true\n'; then
-    nmcli general reload conf
+    if command -v nmcli >/dev/null; then nmcli general reload conf || :; fi
 fi
 systemctl daemon-reload
 if [[ $changed == yes ]] && systemctl is-active --quiet systemd-resolved; then

@@ -7,7 +7,15 @@ for tool in cargo cmake c++ go; do
         exit 1
     }
 done
-cargo test --lib
+case ${1-} in
+    --test) cargo test --lib ;;
+    "") ;;
+    *) printf 'Usage: %s [--test]\n' "$0" >&2; exit 2 ;;
+esac
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel 2
+if [ -n "${RUSTVPN_BUILD_JOBS:-}" ]; then
+    cmake --build build --parallel "$RUSTVPN_BUILD_JOBS"
+else
+    cmake --build build --parallel
+fi
 printf '\nRun: ./build/rustvpn 2>&1 | tee rustvpn-run.log\n'

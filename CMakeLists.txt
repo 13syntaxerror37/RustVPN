@@ -33,16 +33,18 @@ target_link_libraries(doh_native PUBLIC PkgConfig::CURL OpenSSL::SSL OpenSSL::Cr
 find_program(GO_EXECUTABLE go REQUIRED)
 set(MASQUE_DIR "${CMAKE_BINARY_DIR}/masque")
 file(MAKE_DIRECTORY "${MASQUE_DIR}")
-configure_file(transport/go.mod "${MASQUE_DIR}/go.mod" COPYONLY)
-configure_file(transport/go.sum "${MASQUE_DIR}/go.sum" COPYONLY)
+configure_file(transport/go.mod "${MASQUE_DIR}/source.go.mod" COPYONLY)
+configure_file(transport/go.sum "${MASQUE_DIR}/source.go.sum" COPYONLY)
 configure_file(transport/bridge.go "${MASQUE_DIR}/bridge.go" COPYONLY)
 configure_file(transport/masque.go "${MASQUE_DIR}/masque.go" COPYONLY)
 file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_REV REGEX "^// usque revision ")
 string(REPLACE "// usque revision " "" USQUE_REV "${USQUE_REV}")
 add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
+    COMMAND ${CMAKE_COMMAND} -E copy source.go.mod go.mod
+    COMMAND ${CMAKE_COMMAND} -E copy source.go.sum go.sum
     COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${USQUE_REV}"
     COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -mod=mod -trimpath -buildmode=c-archive -o libmasque.a .
-    DEPENDS "${MASQUE_DIR}/masque.go" "${MASQUE_DIR}/bridge.go" "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
+    DEPENDS "${MASQUE_DIR}/masque.go" "${MASQUE_DIR}/bridge.go" "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
 add_custom_target(masque_archive DEPENDS "${MASQUE_DIR}/libmasque.a")
 add_executable(rustvpn ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
