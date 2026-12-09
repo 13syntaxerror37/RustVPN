@@ -7,13 +7,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: transport/go.sum
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev libnm-dev libglib2.0-dev
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev
           cargo --version
+      - name: Resolve dependencies for build verification
+        run: |
+          cargo generate-lockfile
+          cd transport
+          go get github.com/Diniboy1123/usque@6aa03fc97d12848dce34eedbd187fb1077b5d1ea
+          go mod tidy
       - name: Test Rust controller
-        run: cargo test --lib --locked --offline
+        run: cargo test --lib --locked
       - name: Build Qt application
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -26,3 +40,12 @@ jobs:
         run: |
           cmake --build build --target doh-native-smoke diagnostics-smoke
           ctest --test-dir build --output-on-failure
+      - name: Save resolved dependency files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: transport-locks
+          path: |
+            Cargo.lock
+            transport/go.mod
+            transport/go.sum

@@ -65,7 +65,7 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if process.is_some() || Path::new("/sys/class/net/tunriseup").exists() ||
+    if crate::gota::active().is_some() || process.is_some() || Path::new("/sys/class/net/tunriseup").exists() ||
         crate::masque::active().is_some() {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }

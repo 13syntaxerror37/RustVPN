@@ -43,7 +43,7 @@ func loadIdentity() (identity,error) {
     if err != nil { return id,err }
     account,err := api.Register("PC","en_US","",true)
     if err != nil { return id,errors.New("Cloudflare MASQUE registration failed") }
-    record,_,err := api.EnrollKey(account,pub,"RustVPN")
+    record,err := api.EnrollKey(account.ID,account.Token,pub,"RustVPN")
     if err != nil || len(record.Config.Peers)==0 { return id,errors.New("Cloudflare MASQUE key enrollment failed") }
     peer := record.Config.Peers[0]
     host,_,err := net.SplitHostPort(peer.Endpoint.V4)
@@ -104,14 +104,14 @@ func start() error {
     now:=time.Now()
     template:=&x509.Certificate{SerialNumber:big.NewInt(now.UnixNano()),NotBefore:now.Add(-time.Minute),NotAfter:now.Add(24*time.Hour)}
     der,err:=x509.CreateCertificate(rand.Reader,template,template,&key.PublicKey,key);if err!=nil{return err}
-    tlsConfig,err:=api.PrepareTlsConfig(key,pin,[][]byte{der},"consumer-masque.cloudflareclient.com");if err!=nil{return err}
+    tlsConfig,err:=api.PrepareTlsConfig(key,pin,[][]byte{der},"consumer-masque.cloudflareclient.com",false);if err!=nil{return err}
     peer:=net.ParseIP(id.Endpoint).To4()
     if peer==nil{return errors.New("invalid transport address")}
     routes,err:=netlink.RouteGet(peer);if err!=nil || len(routes)==0{return errors.New("no route to WARP")}
     physical,err:=netlink.LinkByIndex(routes[0].LinkIndex);if err!=nil{return err}
     ctx,cancel:=context.WithCancel(context.Background())
     handshakeTimer:=time.AfterFunc(12*time.Second,cancel)
-    udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443})
+    udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443},false)
     handshakeTimer.Stop()
     keep:=false
     defer func(){if !keep {cancel();if udp!=nil{udp.Close()};if tunnel!=nil{tunnel.Close()};if tr!=nil{tr.Close()}}}()

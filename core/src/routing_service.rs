@@ -37,6 +37,11 @@ fn selected(r: &System, profiles: &[Profile]) -> Result<Option<Selection>,String
             (mode != "default" && crate::tunnel_has_ipv4_route(r, device))
                 .then_some(Selection { uuid, mode, device })
         });
+    if let Some((provider, uuid, mode)) = crate::gota::active() {
+        if mode != "default" && crate::tunnel_has_ipv4_route(r, provider.interface()) {
+            selected = Some(Selection { uuid, mode, device: provider.interface() });
+        }
+    }
     for profile in profiles {
         // NetworkManager can retain the activation-time ID after a temporary profile is renamed.
         let current;
@@ -139,6 +144,7 @@ pub fn serve() -> Result<(),String> {
     let r=System;
     crate::masque::close_bridge();
     crate::masque::stop()?;
+    crate::gota::recover();
     crate::openvpn::stop()?;
     ipv6::clear_confirmation()?;
     cleanup()?;
@@ -193,6 +199,7 @@ pub fn serve() -> Result<(),String> {
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { kill_switch::stop(handle); }
+    crate::gota::stop()?;
     crate::openvpn::stop()?;
     crate::masque::close_bridge();
     crate::masque::stop()?;

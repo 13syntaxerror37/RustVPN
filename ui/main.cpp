@@ -4,6 +4,7 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QFormLayout>
 #include <QButtonGroup>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -234,8 +235,13 @@ public:
         addPage(connectionPage(),QStringLiteral("Connection"));
         addPage(providerPage(),QStringLiteral("VPN"));
         addPage(dnsPage(),QStringLiteral("DNS"));
+        addPage(aboutPage(),QStringLiteral("About"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
             pages->setCurrentIndex(index);
+            if (index==3) background([]{return invoke(QStringLiteral("versions"),{},{});},
+                [this](const QJsonObject &reply){
+                    openVpnVersion->setText(reply.value(QStringLiteral("openvpn")).toString(QStringLiteral("Unavailable")));
+                });
             pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):QStringLiteral("RustVPN"));
         });
@@ -550,6 +556,22 @@ private:
         box->addStretch();
         return page;
     }
+    QLabel *openVpnVersion=nullptr;
+
+    QWidget *aboutPage() {
+        auto *page=new QWidget;
+        auto *layout=providerLayout(page);
+        auto *form=new QFormLayout;
+        form->setVerticalSpacing(12);
+        form->addRow(QStringLiteral("RustVPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
+        form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " RUSTVPN_GOTATUN_VERSION),"settingsLabel"));
+        form->addRow(QStringLiteral("OpenVPN (system)"),openVpnVersion=label(QStringLiteral("Checking…"),"settingsLabel"));
+        form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " RUSTVPN_USQUE_VERSION),"settingsLabel"));
+        layout->addLayout(form);
+        layout->addStretch();
+        return page;
+    }
+
     QWidget *dnsPage() {
         auto *page=new QWidget;
         auto *box=providerLayout(page);

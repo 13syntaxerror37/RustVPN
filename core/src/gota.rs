@@ -1,0 +1,187 @@
+//! GotaTun devices and their Linux policy routes live in the system service.
+use crate::{checked, dns, wireguard::Provider, System};
+use base64::Engine as _;
+use gotatun::{device::{DefaultDeviceTransports, Device, Peer}, tun::tun_async_device::TunDevice,
+    x25519::{PublicKey, StaticSecret}};
+use ipnetwork::IpNetwork;
+use std::{fs, net::{IpAddr, SocketAddr}, path::Path, sync::Mutex, time::Duration};
+
+const STATUS: &str = "/run/rustvpn-wireguard-status";
+const TABLE: &str = "42427";
+const MARK: &str = "42427";
+const PRIORITY: &str = "11027";
+const PROTOCOL: &str = "187";
+static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
+
+struct Session {
+    runtime: tokio::runtime::Runtime,
+    device: Device<DefaultDeviceTransports>,
+    routes: Routes,
+}
+
+pub fn active() -> Option<(Provider, String, String)> {
+    let status = fs::read_to_string(STATUS).ok()?;
+    let mut fields = status.split_ascii_whitespace();
+    let provider = Provider::from_id(fields.next()?)?;
+    let uuid = fields.next()?;
+    let mode = fields.next()?;
+    if !crate::valid_uuid(uuid) || (mode != "default" && !dns::valid_mode(mode)) || fields.next().is_some() {
+        return None;
+    }
+    Some((provider, uuid.into(), mode.into()))
+}
+
+#[derive(Default)]
+struct Routes { families: Vec<&'static str> }
+
+impl Routes {
+    fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
+        let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
+        if rules.lines().any(|line| line.split(':').next() == Some(PRIORITY)) {
+            return Err(format!("WireGuard routing priority {PRIORITY} is in use ({family})."));
+        }
+        let existing = checked(&System, "ip", &[family, "route", "show", "table", "all"], 4)?;
+        if existing.lines().any(|line| line.split_whitespace().zip(line.split_whitespace().skip(1))
+            .any(|pair| pair == ("table", TABLE))) {
+            return Err(format!("WireGuard routing table {TABLE} is in use ({family})."));
+        }
+        // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
+        // socket, so its own transport always follows the physical network.
+        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", TABLE], 4)?;
+        checked(&System, "ip", &[family, "rule", "add", "priority", PRIORITY, "not", "fwmark",
+            MARK, "lookup", TABLE, "protocol", PROTOCOL], 4)?;
+        self.families.push(family);
+        Ok(())
+    }
+}
+
+impl Drop for Routes {
+    fn drop(&mut self) {
+        for family in self.families.drain(..) { remove_rule(family); }
+    }
+}
+
+fn remove_rule(family: &str) {
+    if let Err(error) = checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY,
+        "not", "fwmark", MARK, "lookup", TABLE, "protocol", PROTOCOL], 4) {
+        if !error.contains("No such file") {
+            eprintln!("RustVPN WireGuard route cleanup ({family}): {error}");
+        }
+    }
+}
+
+pub fn recover() {
+    for family in ["-4", "-6"] { remove_rule(family); }
+    let _ = fs::remove_file(STATUS);
+}
+
+fn key(encoded: &str) -> Result<[u8; 32], String> {
+    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+        .and_then(|bytes| bytes.try_into().ok()).ok_or("Invalid WireGuard key".into())
+}
+
+fn profile_value<'a>(profile: &'a str, field: &str) -> Option<&'a str> {
+    profile.lines().filter_map(|line| line.split_once('='))
+        .find_map(|(name, value)| (name.trim() == field).then(|| value.trim()))
+}
+
+pub fn start(request: &str) -> Result<(), String> {
+    let mut fields = request.splitn(3, ' ');
+    let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
+    let mode = fields.next().ok_or("Missing WireGuard DNS mode")?;
+    if mode != "default" && !dns::valid_mode(mode) { return Err("Invalid WireGuard DNS mode".into()); }
+    let profile = crate::wireguard::validate(fields.next().ok_or("Missing WireGuard profile")?)?;
+    let get = |field| profile_value(&profile, field);
+    let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
+    let public_key = PublicKey::from(key(get("PublicKey").ok_or("Missing peer key")?)?);
+    let endpoint: SocketAddr = get("Endpoint").ok_or("Missing endpoint")?.parse()
+        .map_err(|_| "WireGuard requires a numeric endpoint.")?;
+    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() ||
+        endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0) {
+        return Err("Invalid WireGuard endpoint.".into());
+    }
+    let mut peer = Peer::new(public_key).with_endpoint(endpoint)
+        .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
+    if let Some(psk) = get("PresharedKey") { peer = peer.with_preshared_key(key(psk)?); }
+    if let Some(seconds) = get("PersistentKeepalive") {
+        peer.keepalive = Some(seconds.parse().map_err(|_| "Invalid keepalive interval")?);
+    }
+    let addresses: Vec<IpNetwork> = get("Address").ok_or("Missing tunnel addresses")?.split(',')
+        .map(|value| value.trim().parse().map_err(|_| "Invalid WireGuard interface address"))
+        .collect::<Result<_, _>>()?;
+    if !addresses.iter().any(IpNetwork::is_ipv4) || !addresses.iter().any(IpNetwork::is_ipv6) {
+        return Err("WireGuard requires IPv4 and IPv6 tunnel addresses.".into());
+    }
+    let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
+    if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    let iface = provider.interface();
+    let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
+    if active.is_some() || Path::new("/sys/class/net").join(iface).exists()
+        || crate::openvpn::active().is_some() || crate::masque::active().is_some() {
+        return Err("Disconnect the existing tunnel first.".into());
+    }
+    crate::ensure_nm_clear(&System, None)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
+        .build().map_err(|error| error.to_string())?;
+    let device = runtime.block_on(async {
+        let tun = TunDevice::from_name(iface).map_err(|error| format!("Could not open {iface}: {error}"))?;
+        if tun.name().map_err(|error| error.to_string())? != iface {
+            return Err("GotaTun returned an unexpected interface name".into());
+        }
+        gotatun::device::build()
+            .with_default_udp().with_ip(tun).with_private_key(private_key)
+            .with_peer(peer).with_fwmark(MARK.parse().unwrap())
+            .build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
+    })?;
+    let mut routes = Routes::default();
+    let setup = (|| {
+        checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &mtu.to_string(), "up"], 4)?;
+        for addr in addresses {
+            let ipv6 = addr.is_ipv6();
+            let text = addr.to_string();
+            let mut args = vec![if ipv6 { "-6" } else { "-4" }, "address", "add", &text, "dev", iface];
+            if ipv6 { args.push("nodad"); }
+            checked(&System, "ip", &args, 4)?;
+        }
+        routes.add("-4", iface)?;
+        routes.add("-6", iface)?;
+        if mode == "default" {
+            if let Some(servers) = get("DNS") {
+                let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
+                let ips: Vec<_> = ips.into_iter().map(|ip| ip.to_string()).collect();
+                let mut args = vec!["dns", iface];
+                args.extend(ips.iter().map(String::as_str));
+                checked(&System, "resolvectl", &args, 4)?;
+                checked(&System, "resolvectl", &["domain", iface, "~."], 4)?;
+            }
+        }
+        crate::wireguard::verify(&System, provider).or_else(|error| {
+            if !crate::is_timeout(&error) { return Err(error); }
+            eprintln!("RustVPN WireGuard {iface}: first egress probe timed out, retrying");
+            crate::wireguard::verify(&System, provider)
+        })?;
+        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|error| error.to_string())?;
+        fs::write(STATUS, format!("{} {} {mode}", provider.id(), uuid.trim())).map_err(|error| error.to_string())
+    })();
+    if let Err(error) = setup {
+        drop(routes);
+        runtime.block_on(device.stop());
+        return Err(error);
+    }
+    *active = Some(Session {runtime, device, routes});
+    eprintln!("RustVPN WireGuard tunnel {iface} verified via GotaTun");
+    Ok(())
+}
+
+pub fn stop() -> Result<(), String> {
+    let _ = fs::remove_file(STATUS);
+    if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
+        drop(session.routes);
+        session.runtime.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.device.stop()).await;
+        });
+        session.runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+    Ok(())
+}

@@ -9,14 +9,13 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL 3 REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.88)
-pkg_check_modules(NM REQUIRED IMPORTED_TARGET libnm>=1.40 gio-2.0 gobject-2.0)
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
 set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"
-    COMMAND "${CARGO_EXECUTABLE}" build --lib --release --locked --offline
+    COMMAND "${CARGO_EXECUTABLE}" build --lib --release --locked
             --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"
     DEPENDS ${RUST_SOURCES} "${CMAKE_SOURCE_DIR}/Cargo.toml"
@@ -45,9 +44,14 @@ add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
 add_custom_target(masque_archive DEPENDS "${MASQUE_DIR}/libmasque.a")
 add_executable(rustvpn ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
 set_target_properties(rustvpn PROPERTIES AUTORCC ON)
+file(STRINGS "${CMAKE_SOURCE_DIR}/core/Cargo.toml" GOTATUN_PIN REGEX "^gotatun =")
+string(REGEX MATCH "[0-9]+\\.[0-9]+\\.[0-9]+" GOTATUN_VERSION "${GOTATUN_PIN}")
+file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usque release ")
+string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
+target_compile_definitions(rustvpn PRIVATE RUSTVPN_GOTATUN_VERSION="${GOTATUN_VERSION}" RUSTVPN_USQUE_VERSION="${USQUE_VERSION}")
 target_compile_options(rustvpn PRIVATE -Wall -Wextra -Wpedantic)
 add_dependencies(rustvpn masque_archive)
-target_link_libraries(rustvpn PRIVATE rustvpn_core "${MASQUE_DIR}/libmasque.a" doh_native PkgConfig::NM Qt6::Widgets
+target_link_libraries(rustvpn PRIVATE rustvpn_core "${MASQUE_DIR}/libmasque.a" doh_native Qt6::Widgets
     pthread dl m rt util)
 include(GNUInstallDirs)
 install(TARGETS rustvpn RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

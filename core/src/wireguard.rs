@@ -5,7 +5,7 @@ use std::io::Read;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Provider {
     Warp,
     Proton,
@@ -22,6 +22,10 @@ impl Provider {
 
     pub(crate) fn interface(self) -> &'static str {
         match self { Self::Warp => "rustwarp", Self::Proton => "rustproton" }
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        match self { Self::Warp => "warp", Self::Proton => "proton" }
     }
 
     fn name(self) -> &'static str {
@@ -82,7 +86,7 @@ pub(crate) fn enroll_warp_on_route<R:Runner>(r:&R)->Result<String,String>{
     Ok("Cloudflare WARP profile generated and saved privately.".into())
 }
 
-fn validate(config: &str) -> Result<String, String> {
+pub(crate) fn validate(config: &str) -> Result<String, String> {
     if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
     let mut section = "";
     let mut result = String::new();
@@ -137,6 +141,13 @@ fn profile_state<R: Runner>(r: &R, provider: Provider, uuid: &str) -> Option<Str
 }
 
 pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
+    if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
+        return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
+            (State::Connected, "WireGuard · GotaTun".into())
+        } else {
+            (State::Connecting, "Waiting for the WireGuard route.".into())
+        };
+    }
     if let Some(uuid) = provider.own_uuid() {
         if let Some(state) = profile_state(r, provider, &uuid) {
             if state == "activated" {
@@ -167,7 +178,7 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
     }
 }
 
-fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String> {
+pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String> {
     if !crate::tunnel_has_ipv4_route(r,provider.interface()) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
@@ -191,24 +202,7 @@ fn confirms_egress(provider: Provider, trace: &str) -> bool {
     }
 }
 
-fn retry_warp<T>(provider: Provider, mut attempt: impl FnMut(bool) -> Result<T, (String, bool)>) -> Result<T, String> {
-    match attempt(false) {
-        Err((error, true)) if matches!(provider, Provider::Warp) && crate::is_timeout(&error) => {
-            crate::diagnostic("WARN", &format!("WARP activation timed out. Recreating the temporary connection: {error}"));
-            std::thread::sleep(Duration::from_millis(150));
-            attempt(true).map_err(|(retry, _)| format!("WARP timed out on its first activation. A fresh activation also failed: {retry}"))
-        }
-        result => result.map_err(|(error, _)| error),
-    }
-}
-
-// NetworkManager derives the interface name from the basename of the import.
-struct GuardProfile(std::path::PathBuf);
-impl Drop for GuardProfile {
-    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
-}
-
-fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Result<GuardProfile, String> {
+fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Result<String, String> {
     use std::net::{SocketAddr, ToSocketAddrs};
     let config = validate(&fs::read_to_string(path).map_err(|_| "Could not read the WireGuard profile.")?)?;
     let directory = path.parent().ok_or("Missing profile directory")?.join("guarded");
@@ -235,10 +229,8 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
         } else { pinned.push_str(line); pinned.push('\n'); }
     }
     let endpoint = endpoint.ok_or("Missing WireGuard endpoint")?;
-    let file = GuardProfile(directory.join(path.file_name().ok_or("Missing profile name")?));
-    user::write_private(&file.0, pinned.as_bytes())?;
-    crate::kill_switch::prepare(provider.interface(), "udp", &[endpoint],guard)?;
-    Ok(file)
+    crate::kill_switch::prepare(provider.interface(), "udp", &[endpoint], guard)?;
+    Ok(pinned)
 }
 
 pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
@@ -247,52 +239,27 @@ pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
 }
 pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     let _lock = user::lock()?;
-    let old_uuid = provider.own_uuid().filter(|id| profile_state(r, provider, id).is_some());
     crate::ensure_nm_clear(r, None)?;
-    if std::path::Path::new("/sys/class/net").join(provider.interface()).exists() {
-        return Err("The RustVPN WireGuard interface already exists. Disconnect its owner first.".into());
-    }
     if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
-    if let Some(uuid) = old_uuid { checked(r, "nmcli", &["connection", "delete", "uuid", &uuid], 10)?; }
-
-    let path = provider.config_path()?;
-    if !path.is_file() { return Err("Choose a WireGuard profile first.".into()); }
-    let username = checked(r, "id", &["-un"], 5)?;
-    riseup::nm_permissions(&username)?;
-    let pinned = pinned_profile(&path,provider,guard)?;
-    let import_path = &pinned.0;
-    let name=crate::routing_service::profile_name(provider.name(),mode);
-    let uuid = retry_warp(provider, |retry| {
-        let uuid = crate::nm_wireguard::add(import_path,&name,&username,mode.is_some())
-            .map_err(|error| (format!("Could not create the WireGuard profile: {error}"), false))?;
-        let setup = (|| {
-            user::write_private(&provider.uuid_file()?, uuid.as_bytes())?;
-            crate::activate_nm(r,&uuid)?;
-            if let Err(error)=verify(r,provider) {
-                // Give the fresh WARP activation and Proton profiles a second
-                // probe before reporting a final timeout.
-                if !crate::is_timeout(&error) || (matches!(provider, Provider::Warp) && !retry) {
-                    return Err(error);
-                }
-                std::thread::sleep(Duration::from_millis(350));
-                verify(r,provider).map_err(|retry|format!("WireGuard egress check timed out. Retry failed: {retry}"))?;
-            }
-            Ok::<_, String>(())
-        })();
-        if let Err(error) = setup {
-            if let Err(cleanup) = checked(r, "nmcli", &["connection", "delete", "uuid", &uuid], 10) {
-                return Err((format!("{error}. Could not remove the failed WireGuard profile: {cleanup}"), false));
-            }
-            return Err((error, true));
-        }
-        Ok(uuid)
-    })?;
-    if let Ok(mut entry) = VERIFIED.lock() { *entry = Some((uuid.clone(), Instant::now())); }
-    Ok(("WireGuard tunnel egress verified.".into(), uuid))
+    if !crate::kill_switch::available() {
+        return Err("WireGuard requires the RustVPN system service. Run install.sh.".into());
+    }
+    let pinned = pinned_profile(&provider.config_path()?, provider, guard)?;
+    let mode = mode.unwrap_or("default");
+    if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode} {pinned}", provider.id())) {
+        crate::kill_switch::after_disconnect()?;
+        return Err(error);
+    }
+    let (_, uuid, _) = crate::gota::active().ok_or("WireGuard stopped during activation.")?;
+    Ok(("GotaTun WireGuard tunnel egress verified.".into(), uuid))
 }
 
 pub(crate) fn disconnect<R: Runner>(r: &R, provider: Provider) -> Result<String, String> {
     let _lock = user::lock()?;
+    if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
+        crate::kill_switch::request("wireguard-stop")?;
+        return Ok("WireGuard disconnected.".into());
+    }
     let uuid = provider.own_uuid().filter(|id| profile_state(r, provider, id).is_some()).ok_or("No active RustVPN WireGuard profile")?;
     checked(r, "nmcli", &["--wait", "15", "connection", "down", "uuid", &uuid], 17)?;
     if let Ok(mut entry) = VERIFIED.lock() { *entry = None; }
@@ -306,28 +273,7 @@ pub(crate) fn disconnect<R: Runner>(r: &R, provider: Provider) -> Result<String,
 
 #[cfg(test)]
 mod tests {
-    use super::{confirms_egress, retry_warp, validate, Provider};
-
-    #[test]
-    fn warp_recreates_once_only_on_timeout() {
-        let mut attempts = Vec::new();
-        let connected = retry_warp(Provider::Warp, |retry| {
-            attempts.push(retry);
-            if retry { Ok(()) } else { Err(("curl: (28) Connection timed out".into(), true)) }
-        });
-        assert_eq!(connected, Ok(()));
-        assert_eq!(attempts, [false, true]);
-        let result = retry_warp(Provider::Warp, |retry| {
-            assert!(!retry);
-            Err::<(), _>(("Unexpected WARP trace response".into(), true))
-        });
-        assert_eq!(result, Err("Unexpected WARP trace response".into()));
-        let result = retry_warp(Provider::Warp, |retry| {
-            assert!(!retry);
-            Err::<(), _>(("Profile cleanup timed out".into(), false))
-        });
-        assert_eq!(result, Err("Profile cleanup timed out".into()));
-    }
+    use super::{confirms_egress, validate, Provider};
 
     #[test]
     fn proton_verification_does_not_require_cloudflare_warp() {

@@ -74,6 +74,9 @@ pub fn endpoint()->Result<SocketAddr,String>{
 pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     if mode!="default" && !dns::valid_mode(mode) {return Err("Invalid DNS mode.".into());}
     if !guard && kill_switch::armed() {return Err("Firewall protection is active.".into());}
+    if crate::gota::active().is_some() || crate::openvpn::active().is_some() {
+        return Err("Disconnect the existing tunnel first.".into());
+    }
     crate::ensure_nm_clear(&System,None)?;
     if Path::new("/sys/class/net/rustmasque").exists(){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;

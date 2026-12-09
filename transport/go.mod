@@ -1,6 +1,8 @@
 module rustvpn.local/transport
 
-go 1.25.5
+go 1.26.3
+
+// usque release v4.2.1
 
 require (
  gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird v0.0.0-20260115133752-0b10edbb61e0

@@ -12,7 +12,7 @@ mod user;
 mod legacy;
 mod wireguard;
 mod warp;
-mod nm_wireguard;
+mod gota;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
 use std::io::Read;
@@ -48,7 +48,7 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
+        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         // Ignore writable PATH entries for network-control commands.
@@ -262,6 +262,7 @@ fn activate_nm<R: Runner>(r: &R, uuid: &str) -> Result<(), String> {
 
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
+        if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
         if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
         let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
         let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
@@ -398,6 +399,12 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
 }
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
+        "versions" => {
+            let installed = checked(runner,"openvpn",&["--version"],3).ok()
+                .and_then(|output| output.split_whitespace().nth(1).map(str::to_owned));
+            Ok(object(&[("ok","true".into()),
+                ("openvpn",quote(installed.as_deref().unwrap_or("Unavailable")))]))
+        }
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
         "lock_on" => enable_lock(runner,arg1,arg2),

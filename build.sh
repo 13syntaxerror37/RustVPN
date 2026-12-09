@@ -7,7 +7,7 @@ for tool in cargo cmake c++ go; do
         exit 1
     }
 done
-cargo test --lib --locked --offline
+cargo test --lib --locked
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 printf '\nRun: ./build/rustvpn 2>&1 | tee rustvpn-run.log\n'
