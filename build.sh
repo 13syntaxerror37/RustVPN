@@ -12,7 +12,11 @@ case ${1-} in
     "") ;;
     *) printf 'Usage: %s [--test]\n' "$0" >&2; exit 2 ;;
 esac
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+if [ -f build/engines.cmake ]; then
+    cmake -C build/engines.cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+else
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+fi
 if [ -n "${RUSTVPN_BUILD_JOBS:-}" ]; then
     cmake --build build --parallel "$RUSTVPN_BUILD_JOBS"
 else

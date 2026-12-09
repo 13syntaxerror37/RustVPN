@@ -2,6 +2,7 @@
 set -eu
 cd -- "$(dirname -- "$0")"
 [ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
+python3 transport/engines.py "$@"
 sh build.sh
 sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn-dns.service "$(id -u)"
 bindir="$HOME/.local/bin"

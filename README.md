@@ -13,13 +13,13 @@ A Linux desktop VPN with a native Qt window and tray controls. Pick a provider, 
 On CachyOS or Arch, install the build and runtime packages from your distribution:
 
 ```sh
-sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl openvpn nftables iproute2 iputils
+sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl asio lz4 jsoncpp libnl python nftables iproute2 iputils
 ./install.sh
 ```
 
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install its system service, and adds RustVPN to your application menu. The service authorizes firewall and transport requests from the installing account. Run the same installer to update after disconnecting and releasing the firewall.
 
-Other Linux distributions need OpenVPN 2.6+ for Riseup and Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3, and systemd 252+. The first build downloads Rust crates and Go modules. Later installs reuse the build output. Run `./build.sh --test` to run Rust tests alongside a local build. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
+Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3, standalone Asio, LZ4, JsonCpp, libnl-genl, Python 3 for the installer, and systemd 252+. The first build downloads Rust crates and Go modules. Later installs reuse the build output. Run `./build.sh --test` to run Rust tests alongside a local build. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
 
 ### DNS and IPv6
 
@@ -39,7 +39,7 @@ Open **Logs** in the tray menu for desktop diagnostics. For service errors use:
 journalctl -b -u rustvpn-dns.service --no-pager
 ```
 
-WARP uses an unofficial enrollment API that Cloudflare can change. MASQUE uses the usque protocol library linked into the service executable. The RustVPN service starts and supervises the system OpenVPN executable for Riseup. OpenVPN installs the IPv4 routes and the service handles IPv6 protection and DNS. The obfs4 client is linked into the service. Cloudflare and Proton WireGuard use Mullvad GotaTun inside the service. The About page shows the bundled GotaTun and usque versions and the installed OpenVPN version.
+WARP uses an unofficial enrollment API that Cloudflare can change. MASQUE uses the usque protocol library linked into the service executable. The RustVPN service starts and supervises its embedded [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3) backend for Riseup. OpenVPN 3 Core is built under its MPL 2.0 option. OpenVPN installs the IPv4 routes and the service handles IPv6 protection and DNS. The obfs4 client is linked into the service. Cloudflare and Proton WireGuard use Mullvad GotaTun inside the service. The About page shows the bundled GotaTun and usque versions and the embedded OpenVPN 3 Core version. **Check for engine updates** shows the latest upstream releases and copies a command to rebuild a selected engine. Running `./install.sh` checks all three upstreams. Use `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update just one, or `./install.sh --pinned` to keep the saved versions.
 
 ### Uninstall or reset
 

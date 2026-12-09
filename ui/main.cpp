@@ -4,6 +4,7 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
 #include <QFormLayout>
 #include <QButtonGroup>
 #include <QCloseEvent>
@@ -571,6 +572,38 @@ private:
         form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " RUSTVPN_OPENVPN3_VERSION),"settingsLabel"));
         form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " RUSTVPN_USQUE_VERSION),"settingsLabel"));
         layout->addLayout(form);
+        auto *updates=new QPushButton(QStringLiteral("Check for engine updates"));
+        layout->addWidget(updates,0,Qt::AlignLeft);
+        connect(updates,&QPushButton::clicked,this,[this,updates]{
+            updates->setEnabled(false);
+            updates->setText(QStringLiteral("Checking…"));
+            background([]{return invoke(QStringLiteral("engine_updates"));},[this,updates](const QJsonObject &reply){
+                updates->setEnabled(true);
+                updates->setText(QStringLiteral("Check for engine updates"));
+                QMenu results(this);
+                const auto add = [this,&results,&reply](const QString &id,const QString &name,
+                    const QString &installed,bool revision) {
+                    const auto latest=reply.value(id).toString();
+                    if (latest.isEmpty() || latest==installed) {
+                        results.addAction(name+(latest.isEmpty()?QStringLiteral(" • Check unavailable"):
+                            QStringLiteral(" • Current")))->setEnabled(false);
+                        return;
+                    }
+                    auto *item=results.addAction(name+QStringLiteral(" • ")+
+                        (revision?latest.left(8):latest)+QStringLiteral(" • Copy update command"));
+                    connect(item,&QAction::triggered,this,[this,id]{
+                        const auto command=QStringLiteral("./install.sh --update-engine ")+id;
+                        QApplication::clipboard()->setText(command);
+                        QMessageBox::information(this,QStringLiteral("Engine update"),
+                            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit RustVPN, and run it from this release’s source directory."));
+                    });
+                };
+                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(RUSTVPN_OPENVPN3_REV),true);
+                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" RUSTVPN_GOTATUN_VERSION),false);
+                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(RUSTVPN_USQUE_VERSION),false);
+                results.exec(updates->mapToGlobal(QPoint(0,updates->height())));
+            });
+        });
         layout->addStretch();
         return page;
     }
@@ -949,7 +982,7 @@ int main(int argc,char **argv) {
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.2"));
+    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.3"));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {

@@ -2,7 +2,10 @@
 #include <client/ovpncli.hpp>
 #include <openvpn/tun/builder/capture.hpp>
 
+#include <atomic>
 #include <csignal>
+#include <pthread.h>
+#include <thread>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -13,8 +16,7 @@ namespace {
 using namespace openvpn::ClientAPI;
 constexpr char readyPath[] = "/run/rustvpn-openvpn/core-ready";
 constexpr char pendingPath[] = "/run/rustvpn-openvpn/core-ready.tmp";
-volatile std::sig_atomic_t stopping = 0;
-void stopSignal(int) { stopping = 1; }
+std::atomic_bool stopping = false;
 
 class Client final : public OpenVPNClient {
     std::vector<std::string> dnsServers;
@@ -74,8 +76,20 @@ public:
 int rustvpnOpenVpn3Client() {
     // Only the privileged service may invoke this internal transport entry.
     if (geteuid() != 0) return 1;
-    std::signal(SIGTERM, stopSignal);
-    std::signal(SIGINT, stopSignal);
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGTERM);
+    sigaddset(&signals, SIGINT);
+    if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) return 1;
+    const std::jthread signalsWorker([signals](std::stop_token stop) {
+        const timespec wait{0, 200000000};
+        while (!stop.stop_requested()) {
+            if (sigtimedwait(&signals, nullptr, &wait) > 0) {
+                stopping = true;
+                break;
+            }
+        }
+    });
     try {
         Config config;
         for (std::string line; std::getline(std::cin, line);) {
