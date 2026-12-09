@@ -27,6 +27,13 @@ failure() {
 }
 stage=setup
 trap failure ERR
+if ip link add rustvpn-dco-test type ovpn 2>/dev/null; then
+    ip link del rustvpn-dco-test
+    RUSTVPN_REQUIRE_OVPN=1
+    printf '%s\n' 'Kernel ovpn available. Requiring offload and tunnel traffic.'
+else
+    printf '%s\n' 'Kernel ovpn unavailable. Testing userspace fallback.'
+fi
 
 ip netns add rustvpn-smoke
 ip link add smoke-in type veth peer name smoke-out
@@ -77,6 +84,11 @@ stage=provider-DNS
 grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready
 stage=full-tunnel-route
 ip route get 198.51.100.1 | grep -F 'dev rustvpn0'
+stage=data-channel-offload
+if [[ ${RUSTVPN_REQUIRE_OVPN:-0} == 1 ]]; then
+    ip -d -j link show dev rustvpn0 | grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"ovpn"'
+    ip netns exec rustvpn-smoke ping -w 4 -c 1 10.67.0.2
+fi
 stage=graceful-stop
 kill -TERM "$client"
 for _ in $(seq 1 30); do

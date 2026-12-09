@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config patch libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib
@@ -89,6 +89,7 @@ jobs:
         id: openvpn-smoke
         run: |
           set +e
+          sudo modprobe ovpn 2>/dev/null
           sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/rustvpn" 2>&1 | tee openvpn-smoke.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then

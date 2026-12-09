@@ -120,14 +120,17 @@ int rustvpnOpenVpn3Client() {
     if (!signals.open()) return 1;
     try {
         Config config;
+        bool udp = true;
         for (std::string line; std::getline(std::cin, line);) {
+            if (line.starts_with("remote ") && line.ends_with(" tcp-client")) udp = false;
             config.content += line + '\n';
             if (config.content.size() > 65536) return 1;
         }
         if (stopping || config.content.empty()) return 1;
         config.guiVersion = "RustVPN";
         config.connTimeout = 30;
-        config.dco = true;
+        // The local obfs4 bridge uses TCP. Keep that path in userspace.
+        config.dco = udp;
         config.compressionMode = "no";
         config.googleDnsFallback = false;
         config.generateTunBuilderCaptureEvent = true;

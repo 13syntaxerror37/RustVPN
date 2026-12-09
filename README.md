@@ -33,6 +33,8 @@ You can toggle the kill switch on a connected tunnel. When you enable it offline
 
 ### Troubleshooting
 
+On Linux 6.16 and newer, Riseup over OpenVPN UDP can use the kernel's `ovpn` data channel. With Riseup connected, run `ip -d link show dev rustvpn0`. The line `ovpn mode p2p` confirms offload. The obfs4 bridge uses a userspace tunnel. Source builds of the current OpenVPN 3 release use `patch` to apply upstream's `ovpn` compatibility changes.
+
 If CMake reports missing Asio headers or `ASIO_INCLUDE_DIR`, install standalone Asio with `sudo pacman -S --needed asio` on CachyOS or Arch, or `sudo apt install libasio-dev` on Debian or Ubuntu. Rerun `./install.sh` from the same checkout.
 
 Open **Logs** in the tray menu for desktop diagnostics. For service errors use:
