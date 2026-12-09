@@ -1,5 +1,7 @@
 // OpenVPN 3 Core runs in a supervised subprocess of the RustVPN executable.
-#include <client/ovpncli.hpp>
+#define OPENVPN_CORE_API_VISIBILITY_HIDDEN
+#define OPENVPN_USE_SITNL
+#include <client/ovpncli.cpp>
 #include <openvpn/tun/builder/capture.hpp>
 
 #include <atomic>
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 
 namespace {
