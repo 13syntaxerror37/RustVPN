@@ -53,9 +53,11 @@ jobs:
         run: |
           sudo unshare --mount --net --propagation private bash -euo pipefail <<'RECOVERY'
           mount -t tmpfs tmpfs /run
-          ip link add rustvpn-test-uplink type dummy
-          ip link set rustvpn-test-uplink up
-          ip route add default dev rustvpn-test-uplink
+          mount -t sysfs sysfs /sys
+          ip link add rustvpn-uplink type dummy
+          ip link set rustvpn-uplink up
+          ip address add 192.0.2.2/24 dev rustvpn-uplink
+          ip route add default dev rustvpn-uplink
           ip tuntap add dev tunriseup mode tun
           ip link set tunriseup up
           ip route add 0.0.0.0/1 dev tunriseup
@@ -71,7 +73,7 @@ jobs:
           test ! -e /run/rustvpn-openvpn
           test ! -e /run/rustvpn-killswitch-armed
           test -z "$(nft list tables)"
-          ip route get 1.1.1.1 | grep -F 'dev rustvpn-test-uplink'
+          ip route get 1.1.1.1 | grep -F 'dev rustvpn-uplink'
           RECOVERY
       - name: Save resolved dependency files
         if: always()
