@@ -379,12 +379,6 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
 }
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "versions" => {
-            let installed = checked(runner,"openvpn",&["--version"],3).ok()
-                .and_then(|output| output.split_whitespace().nth(1).map(str::to_owned));
-            Ok(object(&[("ok","true".into()),
-                ("openvpn",quote(installed.as_deref().unwrap_or("Unavailable")))]))
-        }
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
         "lock_on" => enable_lock(runner,arg1,arg2),
@@ -424,7 +418,6 @@ pub extern "C" fn rustvpn_headless() -> i32 {
         let result = (|| match args.first().map(String::as_str) {
             Some("--recover-network") if args.len()==1 && crate::user::uid()==0 => routing_service::recover_network().map(|_|String::new()),
             Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
-            Some("--openvpn-dns") if crate::user::uid()==0 => openvpn::configure_dns().map(|_|String::new()),
             Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         })();

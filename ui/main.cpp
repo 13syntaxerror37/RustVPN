@@ -238,10 +238,6 @@ public:
         addPage(aboutPage(),QStringLiteral("About"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
             pages->setCurrentIndex(index);
-            if (index==3) this->background([]{return invoke(QStringLiteral("versions"),{},{});},
-                [this](const QJsonObject &reply){
-                    openVpnVersion->setText(reply.value(QStringLiteral("openvpn")).toString(QStringLiteral("Unavailable")));
-                });
             pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):QStringLiteral("RustVPN"));
         });
@@ -564,7 +560,6 @@ private:
         box->addStretch();
         return page;
     }
-    QLabel *openVpnVersion=nullptr;
 
     QWidget *aboutPage() {
         auto *page=new QWidget;
@@ -573,7 +568,7 @@ private:
         form->setVerticalSpacing(12);
         form->addRow(QStringLiteral("RustVPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
         form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " RUSTVPN_GOTATUN_VERSION),"settingsLabel"));
-        form->addRow(QStringLiteral("OpenVPN (system)"),openVpnVersion=label(QStringLiteral("Checking…"),"settingsLabel"));
+        form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " RUSTVPN_OPENVPN3_VERSION),"settingsLabel"));
         form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " RUSTVPN_USQUE_VERSION),"settingsLabel"));
         layout->addLayout(form);
         layout->addStretch();
@@ -947,8 +942,10 @@ static void importPreferences() {
         if(QFile::rename(previous.fileName(),current.fileName())) current.sync();
     }
 }
+int rustvpnOpenVpn3Client();
 int main(int argc,char **argv) {
-    if(argc>1 && (!std::strcmp(argv[1],"--openvpn-dns") || !std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return rustvpn_headless();
+    if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return rustvpnOpenVpn3Client();
+    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return rustvpn_headless();
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));

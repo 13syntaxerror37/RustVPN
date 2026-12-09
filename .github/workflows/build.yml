@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev liblz4-dev libjsoncpp-dev libnl-genl-3-dev
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib

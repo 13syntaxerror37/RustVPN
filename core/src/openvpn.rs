@@ -2,9 +2,9 @@
 use crate::{checked, dns, ipv6, kill_switch, riseup, System};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::{fs::DirBuilderExt, net::UnixStream},
+    os::unix::fs::DirBuilderExt,
     path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -15,7 +15,7 @@ use std::{
 const DEVICE: &str = riseup::IFACE;
 const DIRECTORY: &str = "/run/rustvpn-openvpn";
 const STATUS: &str = "/run/rustvpn-openvpn-status";
-const MANAGEMENT: &str = "/run/rustvpn-openvpn/management";
+const READY: &str = "/run/rustvpn-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn active() -> Option<(String, String)> {
@@ -36,15 +36,32 @@ fn credentials(bytes: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
-fn ready() -> bool {
-    let Ok(mut stream) = UnixStream::connect(MANAGEMENT) else { return false; };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-    if stream.write_all(b"state\n").is_err() { return false; }
-    BufReader::new(stream).lines().take(16).map_while(Result::ok)
-        .take_while(|line| line != "END")
-        .any(|line| line.split(',').nth(1) == Some("CONNECTED") &&
-            line.split(',').nth(2) == Some("SUCCESS"))
+fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;
+    for label in labels {
+        let begin = format!("-----BEGIN {label}-----");
+        let end = format!("-----END {label}-----");
+        if let Some((_, body)) = text.split_once(&begin) {
+            let (body, _) = body.split_once(&end).ok_or("Incomplete OpenVPN PEM block.")?;
+            if body.trim().is_empty() || !body.bytes().all(|byte|
+                byte.is_ascii_alphanumeric() || b"+/=".contains(&byte) || byte.is_ascii_whitespace()) {
+                return Err("Invalid data inside OpenVPN PEM block.".into());
+            }
+            return Ok(format!("{begin}\n{}\n{end}\n", body.trim()));
+        }
+    }
+    Err("Required OpenVPN PEM block is missing.".into())
+}
+
+fn provider_dns(servers: &str) -> Result<(), String> {
+    let servers: Vec<_> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
+        .map(|ip| ip.to_string()).collect();
+    if servers.is_empty() { return Err("OpenVPN 3 did not report a Riseup IPv4 DNS server.".into()); }
+    let mut args = vec!["dns", DEVICE];
+    args.extend(servers.iter().map(String::as_str));
+    checked(&System, "resolvectl", &args, 5)?;
+    checked(&System, "resolvectl", &["domain", DEVICE, "~."], 5)?;
+    Ok(())
 }
 
 pub fn start(request: &str) -> Result<(), String> {
@@ -73,49 +90,39 @@ pub fn start(request: &str) -> Result<(), String> {
     crate::ensure_nm_clear(&System, None)?;
     let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| e.to_string())?;
     let id = id.trim();
-    let binary = ["/usr/bin/openvpn", "/usr/sbin/openvpn"].into_iter()
-        .find(|path| Path::new(path).is_file()).ok_or("Install OpenVPN to connect to Riseup.")?;
-    let ca = credentials(ca)?;
-    let client = credentials(client)?;
+    let ca = pem_blocks(&credentials(ca)?, &["CERTIFICATE"])?;
+    let cert = credentials(client)?;
+    let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
+    let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
+    let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
+    for endpoint in endpoints {
+        let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
+        config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
+    }
     fs::DirBuilder::new().mode(0o700).create(DIRECTORY).map_err(|e| e.to_string())?;
     let result = (|| {
-        fs::write(format!("{DIRECTORY}/ca.pem"), ca).map_err(|e| e.to_string())?;
-        fs::write(format!("{DIRECTORY}/client.pem"), client).map_err(|e| e.to_string())?;
         ipv6::sync(&System, &[id.into()])?;
-        let mut command = Command::new(binary);
-        command.args(["--client", "--dev", DEVICE, "--dev-type", "tun", "--nobind",
-            "--ca", &format!("{DIRECTORY}/ca.pem"), "--cert", &format!("{DIRECTORY}/client.pem"),
-            "--key", &format!("{DIRECTORY}/client.pem"), "--remote-cert-tls", "server",
-            "--tls-version-min", "1.2", "--allow-compression", "no", "--auth-nocache",
-            "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305",
-            "--pull-filter", "ignore", "redirect-gateway",
-            "--pull-filter", "ignore", "block-outside-dns",
-            "--pull-filter", "ignore", "ifconfig-ipv6",
-            "--pull-filter", "ignore", "setenv",
-            "--pull-filter", "ignore", "route-ipv6", "--redirect-gateway", "def1",
-            "--connect-retry-max", "1", "--server-poll-timeout", "5", "--verb", "3",
-            "--management", MANAGEMENT, "unix"]);
-        if mode == "default" {
-            command.args(["--script-security", "2", "--up",
-                "/usr/local/libexec/rustvpn-service --openvpn-dns"]);
-        }
-        for endpoint in endpoints {
-            command.args(["--remote", &endpoint.ip().to_string(), &endpoint.port().to_string(),
-                if protocol == "udp" { "udp4" } else { "tcp4-client" }]);
-        }
-        eprintln!("RustVPN starting Riseup OpenVPN ({protocol}, DNS {mode})");
-        *process = Some(command.stdin(Stdio::null()).spawn().map_err(|e| e.to_string())?);
+        eprintln!("RustVPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
+            .spawn().map_err(|error| error.to_string())?;
+        *process = Some(child);
+        let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+        input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
+        drop(input);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
                 return Err(format!("OpenVPN exited with {exit}. See the RustVPN service journal."));
             }
-            if ready() && crate::tunnel_has_ipv4_route(&System, DEVICE) {
-                checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN"], 4)?;
-                crate::attempt::check()?;
-                fs::write(STATUS, format!("{id} {mode}")).map_err(|e| e.to_string())?;
-                return Ok(());
+            if let Ok(servers) = fs::read_to_string(READY) {
+                if crate::tunnel_has_ipv4_route(&System, DEVICE) {
+                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN 3"], 4)?;
+                    if mode == "default" { provider_dns(&servers)?; }
+                    crate::attempt::check()?;
+                    fs::write(STATUS, format!("{id} {mode}")).map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -138,23 +145,6 @@ mod tests {
         assert!(credentials("00\n--up").is_err());
         assert!(credentials(&"00".repeat(12_289)).is_err());
     }
-}
-
-pub fn configure_dns() -> Result<(), String> {
-    if std::env::var("dev").as_deref() != Ok(DEVICE) { return Err("Invalid OpenVPN DNS interface.".into()); }
-    let mut servers = Vec::new();
-    for index in 1..=64 {
-        let Ok(option) = std::env::var(format!("foreign_option_{index}")) else { break; };
-        if let Some(address) = option.strip_prefix("dhcp-option DNS ").and_then(|value| value.parse::<Ipv4Addr>().ok()) {
-            servers.push(address.to_string());
-        }
-    }
-    if servers.is_empty() { return Ok(()); }
-    let mut args = vec!["dns", DEVICE];
-    args.extend(servers.iter().map(String::as_str));
-    checked(&System, "resolvectl", &args, 5)?;
-    checked(&System, "resolvectl", &["domain", DEVICE, "~."], 5)?;
-    Ok(())
 }
 
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {

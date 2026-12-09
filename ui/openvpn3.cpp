@@ -1,0 +1,109 @@
+// OpenVPN 3 Core runs in a supervised subprocess of the RustVPN executable.
+#include <client/ovpncli.hpp>
+#include <openvpn/tun/builder/capture.hpp>
+
+#include <csignal>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unistd.h>
+
+namespace {
+using namespace openvpn::ClientAPI;
+constexpr char readyPath[] = "/run/rustvpn-openvpn/core-ready";
+constexpr char pendingPath[] = "/run/rustvpn-openvpn/core-ready.tmp";
+volatile std::sig_atomic_t stopping = 0;
+void stopSignal(int) { stopping = 1; }
+
+class Client final : public OpenVPNClient {
+    std::vector<std::string> dnsServers;
+
+public:
+    bool pause_on_connection_timeout() override { return false; }
+    void clock_tick() override {
+        if (stopping) stop();
+    }
+    void acc_event(const AppCustomControlMessageEvent &) override {}
+    void external_pki_cert_request(ExternalPKICertRequest &request) override { request.error = true; }
+    void external_pki_sign_request(ExternalPKISignRequest &request) override { request.error = true; }
+
+    void event(const Event &event) override {
+        constexpr std::string_view capture = "TUN_BUILDER_CAPTURE:";
+        if (event.name == "INFO_JSON" && event.info.rfind(capture, 0) == 0) {
+            try {
+                Json::Value data;
+                Json::CharReaderBuilder builder;
+                auto reader = std::unique_ptr<Json::CharReader>(builder.newCharReader());
+                if (reader->parse(event.info.data() + capture.size(),
+                                  event.info.data() + event.info.size(), &data, nullptr)) {
+                    dnsServers.clear();
+                    auto options = openvpn::TunBuilderCapture::from_json(data);
+                    for (const auto &[priority, server] : options->dns_options.servers)
+                        for (const auto &address : server.addresses)
+                            dnsServers.push_back(address.address);
+                }
+            } catch (const std::exception &error) {
+                std::cerr << "OpenVPN 3 DNS capture: " << error.what() << '\n';
+            }
+            return;
+        }
+        std::cerr << "OpenVPN 3 " << event.name << ": " << event.info << '\n';
+        if (event.name == "CONNECTED") {
+            const auto session = connection_info();
+            if (session.tunName != "rustvpn0") {
+                std::cerr << "OpenVPN 3 created an unexpected tunnel interface\n";
+                stopping = 1;
+                return;
+            }
+            std::ofstream ready(pendingPath);
+            // Riseup advertises its VPN gateway as DNS. The native DCO path
+            // currently supplies the gateway but may omit a DNS capture event.
+            if (dnsServers.empty() && !session.gw4.empty()) ready << session.gw4 << '\n';
+            else for (const auto &server : dnsServers) ready << server << '\n';
+            ready.close();
+            if (!ready || std::rename(pendingPath, readyPath) != 0) stopping = 1;
+        }
+        if (event.name == "DISCONNECTED" || event.fatal) std::remove(readyPath);
+    }
+
+    void log(const LogInfo &info) override { std::cerr << "OpenVPN 3: " << info.text << '\n'; }
+};
+}
+
+int rustvpnOpenVpn3Client() {
+    // Only the privileged service may invoke this internal transport entry.
+    if (geteuid() != 0) return 1;
+    std::signal(SIGTERM, stopSignal);
+    std::signal(SIGINT, stopSignal);
+    try {
+        Config config;
+        for (std::string line; std::getline(std::cin, line);) {
+            config.content += line + '\n';
+            if (config.content.size() > 65536) return 1;
+        }
+        if (stopping || config.content.empty()) return 1;
+        config.guiVersion = "RustVPN";
+        config.clockTickMS = 250;
+        config.connTimeout = 30;
+        config.dco = true;
+        config.compressionMode = "no";
+        config.tlsVersionMinOverride = "1.2";
+        config.googleDnsFallback = false;
+        config.generateTunBuilderCaptureEvent = true;
+        Client client;
+        const auto evaluation = client.eval_config(config);
+        if (evaluation.error || !evaluation.autologin) {
+            std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
+            return 1;
+        }
+        const auto result = client.connect();
+        std::remove(readyPath);
+        if (result.error && !stopping)
+            std::cerr << "OpenVPN 3 connection failed: " << result.status << ' ' << result.message << '\n';
+        return result.error && !stopping ? 1 : 0;
+    } catch (const std::exception &error) {
+        std::cerr << "OpenVPN 3: " << error.what() << '\n';
+        return 1;
+    }
+}
