@@ -6,8 +6,10 @@
 #include <openvpn/common/stop.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
-#include <pthread.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <thread>
 #include <cstdio>
 #include <fstream>
@@ -21,6 +23,40 @@ using namespace openvpn::ClientAPI;
 constexpr char readyPath[] = "/run/rustvpn-openvpn/core-ready";
 constexpr char pendingPath[] = "/run/rustvpn-openvpn/core-ready.tmp";
 std::atomic_bool stopping = false;
+volatile std::sig_atomic_t signalOutput = -1;
+
+void stopSignal(int) {
+    const auto saved = errno;
+    const int fd = signalOutput;
+    if (fd >= 0) {
+        const char byte = 1;
+        const auto ignored = write(fd, &byte, 1);
+        (void)ignored;
+    }
+    errno = saved;
+}
+
+struct SignalPipe {
+    int ends[2] = {-1, -1};
+
+    bool open() {
+        if (pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+        signalOutput = ends[1];
+        struct sigaction action {};
+        action.sa_handler = stopSignal;
+        sigemptyset(&action.sa_mask);
+        // The same binary also contains the Go runtime, whose threads can
+        // receive process-directed signals on alternate signal stacks.
+        action.sa_flags = SA_RESTART | SA_ONSTACK;
+        return sigaction(SIGTERM, &action, nullptr) == 0 &&
+            sigaction(SIGINT, &action, nullptr) == 0;
+    }
+
+    ~SignalPipe() {
+        signalOutput = -1;
+        for (int fd : ends) if (fd >= 0) close(fd);
+    }
+};
 
 class Client final : public OpenVPNClient {
     std::vector<std::string> dnsServers;
@@ -80,11 +116,8 @@ public:
 int rustvpnOpenVpn3Client() {
     // Only the privileged service may invoke this internal transport entry.
     if (geteuid() != 0) return 1;
-    sigset_t signals;
-    sigemptyset(&signals);
-    sigaddset(&signals, SIGTERM);
-    sigaddset(&signals, SIGINT);
-    if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) return 1;
+    SignalPipe signals;
+    if (!signals.open()) return 1;
     try {
         Config config;
         for (std::string line; std::getline(std::cin, line);) {
@@ -105,10 +138,10 @@ int rustvpnOpenVpn3Client() {
             std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
             return 1;
         }
-        const std::jthread signalsWorker([signals, &shutdown](std::stop_token stop) {
-            const timespec wait{0, 200000000};
+        const std::jthread signalsWorker([&signals, &shutdown](std::stop_token stop) {
+            pollfd event{signals.ends[0], POLLIN, 0};
             while (!stop.stop_requested()) {
-                if (sigtimedwait(&signals, nullptr, &wait) > 0) {
+                if (poll(&event, 1, 100) > 0 && event.revents & POLLIN) {
                     stopping = true;
                     shutdown.stop();
                     break;
