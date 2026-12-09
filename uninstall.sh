@@ -140,7 +140,9 @@ if command -v ip >/dev/null; then
     for device in tunriseup rustwarp rustproton rustmasque; do
         [[ -e /sys/class/net/$device ]] || continue
         detail=$(ip -details -json link show dev "$device") || continue
-        if grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"(tun|ovpn|ovpn-dco)"' <<< "$detail"; then
+        if grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"tun"' <<< "$detail"; then
+            ip tuntap delete dev "$device" mode tun || printf 'Could not delete interface %s.\n' "$device" >&2
+        elif grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"(ovpn|ovpn-dco)"' <<< "$detail"; then
             ip link delete dev "$device" || printf 'Could not delete interface %s.\n' "$device" >&2
         else
             printf 'Kept interface %s with an unrecognized link type.\n' "$device" >&2

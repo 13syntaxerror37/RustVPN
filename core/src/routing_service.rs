@@ -132,10 +132,12 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
     let kind = link.array().and_then(|links| links.first())
         .and_then(|link| link.get("linkinfo")).and_then(|detail| detail.get("info_kind"))
         .and_then(crate::json::Json::text);
-    if !matches!(kind, Some("tun" | "ovpn" | "ovpn-dco")) {
-        return Err(format!("Interface {name} has an unrecognized link type."));
-    }
-    checked(&System, "ip", &["link", "delete", "dev", name], 4).map(|_| ())
+    let args: &[&str] = match kind {
+        Some("tun") => &["tuntap", "delete", "dev", name, "mode", "tun"],
+        Some("ovpn" | "ovpn-dco") => &["link", "delete", "dev", name],
+        _ => return Err(format!("Interface {name} has an unrecognized link type.")),
+    };
+    checked(&System, "ip", args, 4).map(|_| ())
 }
 
 fn remove_orphan_links() -> Result<(), String> {

@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib
@@ -49,6 +49,30 @@ jobs:
         run: |
           cmake --build build --target doh-native-smoke diagnostics-smoke
           ctest --test-dir build --output-on-failure
+      - name: Recover a stale tunnel in an isolated Linux network
+        run: |
+          sudo unshare --mount --net --propagation private bash -euo pipefail <<'RECOVERY'
+          mount -t tmpfs tmpfs /run
+          ip link add rustvpn-test-uplink type dummy
+          ip link set rustvpn-test-uplink up
+          ip route add default dev rustvpn-test-uplink
+          ip tuntap add dev tunriseup mode tun
+          ip link set tunriseup up
+          ip route add 0.0.0.0/1 dev tunriseup
+          ip route add default dev tunriseup table 42427
+          ip rule add priority 11027 not fwmark 42427 lookup 42427 protocol 187
+          nft 'add table inet rustvpn_killswitch { comment "RustVPN kill switch"; }'
+          nft 'add table ip6 rustvpn_ipv6 { comment "RustVPN Riseup IPv6 guard"; }'
+          mkdir /run/rustvpn-openvpn
+          touch /run/rustvpn-killswitch-armed
+          ./build/rustvpn --recover-network
+          ./build/rustvpn --recover-network
+          test ! -e /sys/class/net/tunriseup
+          test ! -e /run/rustvpn-openvpn
+          test ! -e /run/rustvpn-killswitch-armed
+          test -z "$(nft list tables)"
+          ip route get 1.1.1.1 | grep -F 'dev rustvpn-test-uplink'
+          RECOVERY
       - name: Save resolved dependency files
         if: always()
         uses: actions/upload-artifact@v4
