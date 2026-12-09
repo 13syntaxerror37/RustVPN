@@ -13,7 +13,7 @@ if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-ver
 fi
 build/engine-versions "$@"
 sh build.sh
-sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn-dns.service "$(id -u)"
+sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.service "$(id -u)"
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 install -d "$bindir" "$apps"

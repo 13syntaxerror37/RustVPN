@@ -37,7 +37,7 @@ pub(crate) fn wait_for_service<R: Runner>(r: &R, uuid: &str, mode: &str) -> Resu
             if let Some(message)=lines.next(){return Err(format!("Encrypted DNS setup failed: {message}"));}
         }
     }
-    Err("RustVPN DNS service did not confirm this profile. See journalctl -u rustvpn-dns.service.".into())
+    Err("RustVPN DNS service did not confirm this profile. See journalctl -u rustvpn.service.".into())
 }
 pub(crate) fn retire_old_workers<R: Runner>(r: &R) -> Result<(),String> {
     for unit in ["rustvpn-dns-user.service",legacy::DNS_UNIT] {

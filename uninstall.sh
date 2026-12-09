@@ -47,7 +47,7 @@ profiles() {
 }
 
 system_paths=(
-    /etc/systemd/system/rustvpn-dns.service /etc/systemd/system/rustvpn-dns-worker@.service
+    /etc/systemd/system/rustvpn.service /etc/systemd/system/rustvpn-dns.service /etc/systemd/system/rustvpn-dns-worker@.service
     /etc/systemd/system/tunnel-riseup.service
     "/etc/sudoers.d/95-rustvpn-dns-$EUID"
     /usr/local/libexec/rustvpn-service /usr/local/libexec/rustvpn-dns-routing
@@ -70,7 +70,7 @@ audit() {
     list_existing "${user_paths[@]}" "${system_paths[@]}" \
         "$config/systemd/user/rustvpn-dns-user.service" "$config/systemd/user/tunnel-dns-user.service"
     printf '\n%s\n' 'Service and executable locations'
-    for unit in rustvpn-dns.service 'rustvpn-dns-worker@.service' tunnel-riseup.service; do
+    for unit in rustvpn.service rustvpn-dns.service 'rustvpn-dns-worker@.service' tunnel-riseup.service; do
         systemctl show "$unit" -p FragmentPath -p LoadState --no-pager 2>/dev/null || :
     done
     if command -v pacman >/dev/null; then
@@ -103,7 +103,7 @@ set -euo pipefail
 export LC_ALL=C
 uid=$1
 [[ $uid =~ ^[0-9]+$ && $uid != 0 ]] || exit 1
-for unit in rustvpn-dns.service tunnel-riseup.service; do
+for unit in rustvpn.service rustvpn-dns.service tunnel-riseup.service; do
     if [[ $(systemctl show "$unit" -p LoadState --value) != not-found ]]; then
         systemctl disable --now "$unit" || printf 'Could not disable %s cleanly. Continuing network cleanup.\n' "$unit" >&2
     fi
@@ -115,7 +115,7 @@ if command -v pacman >/dev/null; then
         if pacman -Q "$package" >/dev/null 2>&1; then pacman -R -- "$package"; fi
     done
 fi
-rm -f -- /etc/systemd/system/rustvpn-dns.service /etc/systemd/system/rustvpn-dns-worker@.service \
+rm -f -- /etc/systemd/system/rustvpn.service /etc/systemd/system/rustvpn-dns.service /etc/systemd/system/rustvpn-dns-worker@.service \
     /etc/systemd/system/tunnel-riseup.service "/etc/sudoers.d/95-rustvpn-dns-$uid"
 # Leave the previous helper available if another user's rule still names it.
 if ! compgen -G '/etc/sudoers.d/95-rustvpn-dns-*' >/dev/null; then
@@ -123,7 +123,7 @@ if ! compgen -G '/etc/sudoers.d/95-rustvpn-dns-*' >/dev/null; then
 fi
 for file in /usr/local/libexec/tunnel-dns-select /usr/local/libexec/rustvpn-dns-select /usr/local/libexec/rustvpn-service /usr/local/bin/rustvpn /usr/local/bin/rust-qt-vpn \
     /usr/local/share/applications/rustvpn.desktop /usr/local/share/applications/rust-qt-vpn.desktop \
-    /usr/local/lib/systemd/system/rustvpn-dns.service /usr/local/lib/systemd/system/rustvpn-dns-worker@.service \
+    /usr/local/lib/systemd/system/rustvpn.service /usr/local/lib/systemd/system/rustvpn-dns.service /usr/local/lib/systemd/system/rustvpn-dns-worker@.service \
     /usr/local/lib/systemd/user/rustvpn-dns-user.service /usr/local/lib/systemd/user/tunnel-dns-user.service; do
     if command -v pacman >/dev/null && pacman -Qo -- "$file" >/dev/null 2>&1; then
         printf 'Review package-owned path: %s\n' "$file"

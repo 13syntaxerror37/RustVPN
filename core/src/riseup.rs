@@ -199,7 +199,7 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     let source = crate::attempt::source();
     let mut results = std::thread::scope(|scope| {
         let jobs: Vec<_> = list.into_iter().map(|g| scope.spawn(move || {
-            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "2", "-i", "0.1", "-W", "1", &g.ip.to_string()], 4)).ok().and_then(|text| ping_ms(&text));
+            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "1", "-W", "0.4", &g.ip.to_string()], 2)).ok().and_then(|text| ping_ms(&text));
             (g, measured)
         })).collect();
         jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
@@ -286,7 +286,9 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
-    let ranked=if let Some(list)=cached(order,&order_key,120) {list} else {
+    let ranked=if let Some(list)=cached(order,&order_key,120) {list} else if crate::kill_switch::armed() {
+        gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
+    } else {
         let list=rank(r,gateways(&metadata,region,protocol)?); remember(order,order_key,list.clone()); list
     };
     if ranked.is_empty() { return Err("No Riseup gateways available".into()); }
@@ -334,8 +336,10 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
             .parse::<u16>().map_err(|_| "Invalid bridge port")?;
         vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
-        let endpoints: Vec<_> = ranked.iter().flat_map(|(gateway, _)| gateway.ports.iter()
-            .map(move |port| std::net::SocketAddr::from((gateway.ip, *port)))).collect();
+        let port_count = ranked.iter().map(|(gateway, _)| gateway.ports.len()).max().unwrap_or(0);
+        let endpoints: Vec<_> = (0..port_count).flat_map(|index| ranked.iter()
+            .filter_map(move |(gateway, _)| gateway.ports.get(index)
+                .map(|port| std::net::SocketAddr::from((gateway.ip, *port))))).collect();
         crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
         endpoints
     };

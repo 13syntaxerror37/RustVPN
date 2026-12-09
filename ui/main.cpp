@@ -565,6 +565,9 @@ private:
     QWidget *aboutPage() {
         auto *page=new QWidget;
         auto *layout=providerLayout(page);
+        auto *description=label(QStringLiteral("RustVPN is a Linux VPN client for Riseup, Cloudflare WARP, and Proton VPN with encrypted DNS and a system-wide kill switch."),"settingsLabel");
+        description->setWordWrap(true);
+        layout->addWidget(description);
         auto *form=new QFormLayout;
         form->setVerticalSpacing(12);
         form->addRow(QStringLiteral("RustVPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
@@ -876,14 +879,6 @@ private:
             if(!reply.value(QStringLiteral("ok")).toBool()) {
                 qWarning().noquote()<<action<<"failed after"<<elapsed.elapsed()<<"ms";
                 intent=Intent::None;
-                if (message==QStringLiteral("WARP enrollment needs a protected internet connection.") &&
-                    (action==QStringLiteral("warp_enroll") || action==QStringLiteral("connect")) &&
-                    QMessageBox::question(this,QStringLiteral("Register Cloudflare WARP"),
-                        QStringLiteral("Use a temporary Riseup UDP connection to register WARP with the kill switch on? This requires saved Riseup credentials."),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)==QMessageBox::Yes) {
-                    enrollingWarp=true;
-                    run(QStringLiteral("warp_enroll_guarded"),usingMasque()?QStringLiteral("masque"):QStringLiteral("wireguard"),{});
-                    return;
-                }
                 error(action+QStringLiteral(": ")+message);
             }
             else {

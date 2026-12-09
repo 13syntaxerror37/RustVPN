@@ -29,7 +29,7 @@ Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ wit
 
 **Kill switch** blocks internet access while disconnected, during activation, and after a tunnel failure. The service restores this policy at boot. Turn the switch off to restore ordinary internet access. Loopback and DHCP remain available. During connection, the selected provider endpoint is allowed through the firewall. The switch applies to the entire machine, including LAN and Tailscale traffic.
 
-You can toggle the kill switch on a connected tunnel. When you enable it offline, RustVPN prepares the selected provider before applying the block. The switch takes effect after preparation succeeds. Expired credentials and changes to provider endpoints can require temporarily turning blocking off.
+You can toggle the kill switch on a connected tunnel. When you enable it offline, RustVPN prepares the selected provider before applying the block. The switch takes effect after preparation succeeds. WARP can register while offline blocking is active through a temporary service-only HTTPS allowance. Expired Riseup credentials and changes to provider endpoints can require temporarily turning blocking off.
 
 ### Troubleshooting
 
@@ -38,7 +38,7 @@ If CMake reports missing Asio headers or `ASIO_INCLUDE_DIR`, install standalone 
 Open **Logs** in the tray menu for desktop diagnostics. For service errors use:
 
 ```sh
-journalctl -b -u rustvpn-dns.service --no-pager
+journalctl -b -u rustvpn.service --no-pager
 ```
 
 WARP uses an unofficial enrollment API that Cloudflare can change. MASQUE uses the usque protocol library linked into the service executable. The RustVPN service starts and supervises its embedded [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3) backend for Riseup. OpenVPN 3 Core is built under its MPL 2.0 option. OpenVPN installs the IPv4 routes and the service handles IPv6 protection and DNS. The obfs4 client is linked into the service. Cloudflare and Proton WireGuard use Mullvad GotaTun inside the service. The About page shows the bundled GotaTun and usque versions and the embedded OpenVPN 3 Core version. **Check for engine updates** shows the latest upstream releases and copies a command to rebuild a selected engine. Running `./install.sh` checks all three upstreams. Use `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update just one, or `./install.sh --pinned` to keep the saved versions.

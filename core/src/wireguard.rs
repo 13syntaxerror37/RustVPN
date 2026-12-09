@@ -1,4 +1,4 @@
-//! Import provider WireGuard profiles and activate them through NetworkManager.
+//! Prepare provider profiles for GotaTun and recognize legacy NetworkManager sessions.
 use crate::{checked, riseup, user, valid_uuid, Runner, State};
 use std::fs;
 use std::io::Read;
@@ -69,23 +69,32 @@ pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
 
 /// Enroll after the user accepts the provider's terms in the GUI.
 pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
-    if Provider::Warp.config_path()?.is_file(){return Ok("Saved WARP profile is ready.".into());}
-    if crate::kill_switch::armed(){return Err(crate::NEEDS_ENROLLMENT_ROUTE.into());}
-    crate::ensure_nm_clear(r,None)?;
-    enroll_warp_on_route(r)
-}
-pub(crate) fn enroll_warp_on_route<R:Runner>(r:&R)->Result<String,String>{
     let _lock=user::lock()?;
     let profile = Provider::Warp.config_path()?;
     if profile.is_file() { return Ok("Saved WARP profile is ready.".into()); }
     crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r,None)?;
     if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
 
-    let dir = user::data_dir()?.join("warp-enrollment");
-    let config = validate(&crate::warp::enroll(r,&dir)?)?;
+    let config = validate(&crate::kill_switch::warp_profile()?)?;
     user::write_private(&profile,config.as_bytes())?;
-    let _=fs::remove_file(dir.join("wireguard-registration.json"));
     Ok("Cloudflare WARP profile generated and saved privately.".into())
+}
+
+pub(crate) fn service_enroll_warp() -> Result<String, String> {
+    crate::ensure_other_vpn_idle()?;
+    if std::path::Path::new("/sys/class/net").join(crate::TUNNEL).exists() {
+        return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
+    }
+    let dir = std::path::Path::new("/var/lib/rustvpn/warp-wireguard");
+    let profile = dir.join("profile.conf");
+    if profile.is_file() { return fs::read_to_string(profile).map_err(|error| error.to_string()); }
+    let config = crate::kill_switch::with_warp_registration(|| {
+        validate(&crate::warp::enroll(&crate::System, dir)?)
+    })?;
+    user::write_private(&profile, config.as_bytes())?;
+    let _ = fs::remove_file(dir.join("wireguard-registration.json"));
+    Ok(config)
 }
 
 pub(crate) fn validate(config: &str) -> Result<String, String> {
@@ -235,8 +244,22 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
         } else { pinned.push_str(line); pinned.push('\n'); }
     }
     let endpoint = endpoint.ok_or("Missing WireGuard endpoint")?;
-    crate::kill_switch::prepare(provider.interface(), "udp", &[endpoint], guard)?;
+    crate::kill_switch::prepare(provider.interface(), "wireguard", &endpoints(provider, endpoint), guard)?;
     Ok(pinned)
+}
+
+pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
+    let mut result = vec![endpoint];
+    if provider == Provider::Warp {
+        for port in [2408, 500, 1701, 4500] {
+            if port != endpoint.port() {
+                let mut peer = endpoint;
+                peer.set_port(port);
+                result.push(peer);
+            }
+        }
+    }
+    result
 }
 
 pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
@@ -279,7 +302,16 @@ pub(crate) fn disconnect<R: Runner>(r: &R, provider: Provider) -> Result<String,
 
 #[cfg(test)]
 mod tests {
-    use super::{confirms_egress, validate, Provider};
+    use super::{confirms_egress, endpoints, validate, Provider};
+
+    #[test]
+    fn only_warp_tries_alternate_udp_ports_on_the_same_peer_ip() {
+        let peer = "162.159.192.1:2408".parse::<std::net::SocketAddr>().unwrap();
+        assert_eq!(endpoints(Provider::Proton, peer), [peer]);
+        let warp = endpoints(Provider::Warp, peer);
+        assert!(warp.iter().all(|candidate| candidate.ip() == peer.ip()));
+        assert_eq!(warp.iter().map(|candidate| candidate.port()).collect::<Vec<_>>(), [2408, 500, 1701, 4500]);
+    }
 
     #[test]
     fn proton_verification_does_not_require_cloudflare_warp() {

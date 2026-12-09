@@ -325,31 +325,6 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
-const NEEDS_ENROLLMENT_ROUTE:&str="WARP enrollment needs a protected internet connection.";
-
-fn enroll_over_riseup<R:Runner+Sync>(r:&R,protocol:&str)->Result<String,String>{
-    if !matches!(protocol,"wireguard"|"masque") || !kill_switch::locked() || !kill_switch::armed(){
-        return Err("Guarded WARP enrollment requires an active kill switch.".into());
-    }
-    ensure_other_vpn_idle()?;
-    ensure_nm_clear(r,None)?;
-    if masque::active().is_some(){return Err("Disconnect MASQUE before enrollment.".into());}
-    diagnostic("INFO","WARP enrollment: opening a guarded Riseup UDP tunnel using saved credentials.");
-    let tunnel=riseup::connect(r,"auto","udp",None,true);
-    if let Err(error)=tunnel {
-        kill_switch::after_disconnect()?;
-        return Err(format!("Could not open the enrollment tunnel: {error}"));
-    }
-    let result=if protocol=="masque" {kill_switch::request("masque-prepare")}
-        else {wireguard::enroll_warp_on_route(r).map(drop)};
-    let disconnected=riseup::disconnect(r);
-    let locked=kill_switch::after_disconnect();
-    locked?;
-    disconnected?;
-    result?;
-    Ok(success("WARP registration saved. Enrollment tunnel closed and offline block restored."))
-}
-
 fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
@@ -410,7 +385,6 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "engine_updates" => return engine_updates(runner),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
-        "warp_enroll_guarded" => attempt::scoped(attempt::DESKTOP, || enroll_over_riseup(runner,arg1)),
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),

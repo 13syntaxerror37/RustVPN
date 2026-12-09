@@ -6,7 +6,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
-const API: &str = "https://api.cloudflareclient.com/v0a5641/reg";
+const API: &str = "/v0a5641/reg";
 const ERR: &str = "Cloudflare returned an invalid WARP registration or profile.";
 
 fn key_pair() -> Result<(String,String),String> {
@@ -55,21 +55,30 @@ fn config_profile(response: &Json, secret: &str) -> Result<String,&'static str> 
     }).ok_or(ERR)?;
     Ok(format!("[Interface]\nPrivateKey = {secret}\nAddress = {v4}/32, {v6}/128\nDNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\nMTU = 1280\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {remote}\n"))
 }
-fn request<R: Runner>(r: &R, args: &[&str], url: &str) -> Result<Json,String> {
-    let mut command=vec!["--disable","--noproxy","*","--fail","--silent","--show-error","--http1.1",
-        "--tlsv1.2","--tls-max","1.2","--ciphers","ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
-        "--connect-timeout","10","--max-time","20","--max-filesize","65536",
-        "--user-agent","1.1.1.1/6.38.9-5641 (Android 16.0.0)","--header","CF-Client-Version: a-6.38.9-5641",
-        "--header","Accept:","--header","Connection: Keep-Alive"];
-    command.extend_from_slice(args);
-    command.push(url);
-    let stage = if url == API { "registration" } else { "profile retrieval" };
-    let response=checked(r,"curl",&command,23).map_err(|error| {
-        // Curl's normal error output contains transport details or the HTTP status.
-        // Keep the response body, authorization headers, and request parameters private.
-        format!("Cloudflare WARP {stage} at api.cloudflareclient.com: {error}")
-    })?;
-    json::parse(&response).map_err(|_|ERR.into())
+#[cfg(not(test))]
+fn request(path: &str, token: &str, payload: &str) -> Result<Json,String> {
+    use std::ffi::{c_char, c_void, CStr, CString};
+    extern "C" {
+        fn rustvpn_warp_http(path: *const c_char, token: *const c_char, payload: *const c_char) -> *mut c_char;
+        fn free(pointer: *mut c_void);
+    }
+    let (path, token, payload) = (CString::new(path).map_err(|_| ERR)?,
+        CString::new(token).map_err(|_| ERR)?, CString::new(payload).map_err(|_| ERR)?);
+    crate::attempt::check()?;
+    let response = unsafe {
+        let ptr = rustvpn_warp_http(path.as_ptr(), token.as_ptr(), payload.as_ptr());
+        if ptr.is_null() { return Err(ERR.into()); }
+        let response = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        free(ptr.cast());
+        response
+    };
+    crate::attempt::check()?;
+    let body = response.strip_prefix("ok\n").ok_or_else(|| response.clone())?;
+    json::parse(body).map_err(|_| ERR.into())
+}
+#[cfg(test)]
+fn request(_: &str, _: &str, _: &str) -> Result<Json,String> {
+    Err("Live WARP registration is unavailable in unit tests".into())
 }
 pub(crate) fn enroll<R:Runner>(r: &R, dir: &Path) -> Result<String,String> {
     enroll_once(r, dir, true)
@@ -85,7 +94,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
             let (secret,public)=key_pair()?;
             let timestamp=checked(r,"date",&["-u","+%Y-%m-%dT%H:%M:%S.000Z"],5)?;
             let payload=format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":"","locale":"en_US","model":"PC","os_version":"16.0.0","key_type":"curve25519","tunnel_type":"wireguard"}}"#,quote(&public),quote(&timestamp));
-            let device=request(r,&["--header","Content-Type: application/json; charset=UTF-8","--data-binary",&payload],API)?;
+            let device=request(API,"",&payload)?;
             if let Ok(profile)=config_profile(&device,&secret) { return Ok(profile); }
             let stored=format!(r#"{{"private_key":{},"id":{},"token":{}}}"#,quote(&secret),quote(text(&device,"id")?),quote(text(&device,"token")?));
             user::write_private(&pending,stored.as_bytes())?;
@@ -97,14 +106,10 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
     let token=text(&device,"token")?;
     if id.len()>128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) ||
         token.len()>4096 || !token.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./+=~".contains(&c)) { return Err(ERR.into()); }
-    let header=dir.join("wireguard-authorization");
-    let header_arg=format!("@{}",user::text(&header)?);
-    user::write_private(&header,format!("Authorization: Bearer {token}\n").as_bytes())?;
-    let result=request(r,&["--header",&header_arg],&format!("{API}/{id}"));
-    let _=std::fs::remove_file(&header);
+    let result=request(&format!("{API}/{id}"),token,"");
     match result {
         Err(error) if renew && ["401", "404", "410"].iter().any(|status| {
-            error.ends_with(&format!("requested URL returned error: {status}"))
+            error.ends_with(&format!("returned HTTP {status}"))
         }) => {
             crate::diagnostic("INFO","Cloudflare invalidated the pending WARP registration. Registering a new identity.");
             std::fs::remove_file(&pending).map_err(|e| format!("Could not discard the stale registration: {e}"))?;

@@ -130,7 +130,7 @@ pub fn start(request: &str) -> Result<(), String> {
         }
         gotatun::device::build()
             .with_default_udp().with_ip(tun).with_private_key(private_key)
-            .with_peer(peer).with_fwmark(MARK.parse().unwrap())
+            .with_peer(peer.clone()).with_fwmark(MARK.parse().unwrap())
             .build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
     })?;
     let mut routes = Routes::default();
@@ -157,20 +157,41 @@ pub fn start(request: &str) -> Result<(), String> {
                 checked(&System, "resolvectl", &["domain", iface, "~."], 4)?;
             }
         }
-        runtime.block_on(async {
-            tokio::select! {
-                handshake = tokio::time::timeout(Duration::from_secs(9), device.force_handshake(&public_key)) => {
-                    handshake.map_err(|_| format!("WireGuard handshake with {endpoint} timed out."))?
-                        .map_err(|error| format!("WireGuard handshake with {endpoint} failed: {error}"))
+        let endpoints = crate::wireguard::endpoints(provider, endpoint);
+        let timeout = Duration::from_millis(if endpoints.len() == 1 { 9000 } else { 2500 });
+        let mut connected = false;
+        let count = endpoints.len();
+        for (index, candidate) in endpoints.into_iter().enumerate() {
+            let result = runtime.block_on(async {
+                if index != 0 {
+                    // Reset the peer so force_handshake sends immediately to the new port.
+                    device.remove_peer(&public_key).await.map_err(|error| error.to_string())?;
+                    device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
                 }
-                cancelled = async {
-                    loop {
-                        if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.into()); }
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::select! {
+                    handshake = tokio::time::timeout(timeout, device.force_handshake(&public_key)) => {
+                        handshake.map_err(|_| format!("WireGuard handshake with {candidate} timed out."))?
+                            .map_err(|error| format!("WireGuard handshake with {candidate} failed: {error}"))
                     }
-                } => cancelled,
+                    cancelled = async {
+                        loop {
+                            if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.into()); }
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                    } => cancelled,
+                }
+            });
+            match result {
+                Ok(()) => {
+                    eprintln!("RustVPN WireGuard: handshake complete with {candidate}");
+                    connected = true;
+                    break;
+                }
+                Err(error) if crate::attempt::cancelled() || count == 1 => return Err(error),
+                Err(error) => eprintln!("RustVPN WireGuard: {error} (endpoint {}/{count})", index + 1),
             }
-        })?;
+        }
+        if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the RustVPN service journal.", endpoint.ip())); }
         crate::wireguard::verify(&System, provider).or_else(|error| {
             if !crate::is_timeout(&error) { return Err(error); }
             eprintln!("RustVPN WireGuard {iface}: first egress probe timed out, retrying");

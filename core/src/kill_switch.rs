@@ -25,15 +25,24 @@ pub(crate) fn available() -> bool {
 pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
+    exchange(message, false).map(drop)
+}
+
+pub(crate) fn warp_profile() -> Result<String, String> {
+    exchange("warp-enroll", true)
+}
+
+fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare"]
+        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare", "warp-enroll"]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
     let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    let seconds = if message == "sync" || message.starts_with("wireguard ") || message.starts_with("openvpn ")
-        || message.starts_with("masque ") || message.starts_with("bridge ") { 90 } else { 16 };
+    let seconds = if message == "sync" || cancellable || message == "masque-prepare"
+        || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
+        { 90 } else { 16 };
     stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
@@ -60,7 +69,8 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     }
     let reply = String::from_utf8_lossy(&output);
     match reply.as_ref() {
-        "ok" => Ok(()),
+        "ok" if !fetch_profile => Ok(String::new()),
+        profile if fetch_profile && profile.starts_with("profile\n") => Ok(profile[8..].into()),
         "" => Err("No response from the RustVPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
@@ -91,18 +101,34 @@ pub(crate) fn restore() -> Result<(), String> {
     after_disconnect_service()
 }
 
-fn idle<R: Runner>(r: &R) -> Result<(), String> {
+fn idle<R: Runner>(r: &R, register_warp: bool) -> Result<(), String> {
+    // SO_MARK requires privilege and is set only on the registration client's TLS sockets.
+    let enrollment = if register_warp { "meta skuid 0 meta mark 42428 tcp dport 443 accept;" } else { "" };
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         meta skuid 0 udp sport 68 udp dport 67 accept;
+        {enrollment}
     }}
     chain transit {{ type filter hook forward priority filter; policy drop; }}
 }}"#);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(ARMED, "offline").map_err(|e| e.to_string())
+}
+
+pub(crate) fn with_warp_registration<T>(enroll: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if !armed() { return enroll(); }
+    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
+    if !locked() || fs::read_to_string(ARMED).as_deref().ok() != Some("offline") {
+        return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
+    }
+    idle(&System, true)?;
+    let result = enroll();
+    // Restore the original block even when the desktop cancels the request.
+    crate::attempt::scoped(-1, || idle(&System, false))?;
+    result
 }
 
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
@@ -130,7 +156,8 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        let _ = writeln!(script, "        {family} daddr {} {protocol} dport {} accept;", peer.ip(), peer.port());
+        let socket = if protocol == "wireguard" { "meta mark 42427 udp" } else { protocol };
+        let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
     }
     let _ = write!(script, r#"    }}
     chain transit {{ type filter hook forward priority filter; policy drop;
@@ -197,8 +224,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         return enable(r, || arm(r, rule));
     }
     match message {
-        "lock" => enable(r, || idle(r)),
-        "idle" if locked() => idle(r),
+        "lock" => enable(r, || idle(r, false)),
+        "idle" if locked() => idle(r, false),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
@@ -237,7 +264,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp"))) =
+    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
         .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
@@ -290,15 +317,20 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     let mut message = String::new();
                     let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
                         && message.len() as u64 <= MAX_REQUEST {
-                        let result = crate::attempt::scoped(stream.as_raw_fd(), || apply(&System, &message));
-                        let result = result.and_then(|()| {
+                        let result = crate::attempt::scoped(stream.as_raw_fd(), || {
+                            if message == "warp-enroll" {
+                                return crate::wireguard::service_enroll_warp().map(|profile| format!("profile\n{profile}"));
+                            }
+                            apply(&System, &message).map(|()| String::from("ok"))
+                        });
+                        let result = result.and_then(|reply| {
                             if message == "unlock" && crate::openvpn::active().is_none()
                                 && crate::gota::active().is_none() && crate::masque::active().is_none() {
                                 crate::routing_service::cleanup()?;
                             }
-                            Ok(())
+                            Ok(reply)
                         });
-                        result.err().unwrap_or_else(|| "ok".into())
+                        result.unwrap_or_else(|error| error)
                     } else { "Invalid firewall request.".into() };
                     let _ = stream.write_all(response.as_bytes());
                 }

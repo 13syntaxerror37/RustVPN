@@ -18,6 +18,7 @@ import (
     "fmt"
     "math/big"
     "net"
+    "net/http"
     "os"
     "sync"
     "time"
@@ -41,6 +42,10 @@ func loadIdentity() (identity,error) {
     if err != nil { return id,err }
     pub,err := x509.MarshalPKIXPublicKey(&key.PublicKey)
     if err != nil { return id,err }
+    client,closeClient:=registrationClient()
+    previousClient:=http.DefaultClient
+    http.DefaultClient=client
+    defer func(){http.DefaultClient=previousClient;closeClient()}()
     account,err := api.Register("PC","en_US","",true)
     if err != nil { return id,errors.New("Cloudflare MASQUE registration failed") }
     record,err := api.EnrollKey(account.ID,account.Token,pub,"RustVPN")
