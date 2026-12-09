@@ -38,17 +38,18 @@ fn config_profile(response: &Json, secret: &str) -> Result<String,&'static str> 
         }
         None
     }).unwrap_or(2408);
-    let remote = text(endpoint,"host").ok().and_then(|host| {
+    // Prefer the authenticated numeric endpoint so first connect works with offline blocking.
+    let remote = text(endpoint,"v4").ok().and_then(|value| {
+        let host = value.parse::<Ipv4Addr>().ok()
+            .or_else(|| value.parse::<std::net::SocketAddrV4>().ok().map(|addr| *addr.ip()))?;
+        Some(SocketAddr::from((host, port)).to_string())
+    }).or_else(|| text(endpoint,"host").ok().and_then(|host| {
         if let Ok(addr)=host.parse::<SocketAddr>() { return Some(addr.to_string()); }
         let (name,port)=host.rsplit_once(':')?;
         if port.parse::<u16>().ok()? == 0 || !name.ends_with(".cloudflareclient.com") ||
             !name.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)) { return None; }
         Some(host.to_owned())
-    }).or_else(|| {
-        let host=text(endpoint,"v4").ok()?.parse::<Ipv4Addr>().ok()
-            .or_else(|| text(endpoint,"v4").ok()?.parse::<std::net::SocketAddrV4>().ok().map(|a|*a.ip()))?;
-        Some(SocketAddr::from((host,port)).to_string())
-    }).or_else(|| {
+    })).or_else(|| {
         let host=text(endpoint,"v6").ok()?.parse::<Ipv6Addr>().ok()
             .or_else(|| text(endpoint,"v6").ok()?.parse::<std::net::SocketAddrV6>().ok().map(|a|*a.ip()))?;
         Some(SocketAddr::from((host,port)).to_string())
@@ -127,7 +128,7 @@ mod tests {
         let (secret, public)=key_pair().unwrap();
         assert_eq!(secret.len(),44);
         assert_ne!(secret,public);
-        let response=json::parse(&format!(r#"{{"config":{{"interface":{{"addresses":{{"v4":"172.16.0.2","v6":"2606:4700::2"}}}},"peers":[{{"public_key":"{public}","endpoint":{{"v4":"162.159.192.1:0","ports":[2408]}}}}]}}}}"#)).unwrap();
+        let response=json::parse(&format!(r#"{{"config":{{"interface":{{"addresses":{{"v4":"172.16.0.2","v6":"2606:4700::2"}}}},"peers":[{{"public_key":"{public}","endpoint":{{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:0","ports":[2408]}}}}]}}}}"#)).unwrap();
         let profile=config_profile(&response,&secret).unwrap();
         assert!(profile.contains("Endpoint = 162.159.192.1:2408\n"));
         assert!(profile.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));

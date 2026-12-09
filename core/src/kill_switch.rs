@@ -101,10 +101,10 @@ pub(crate) fn restore() -> Result<(), String> {
     after_disconnect_service()
 }
 
-fn idle<R: Runner>(r: &R, register_warp: bool) -> Result<(), String> {
+fn idle_rules(register_warp: bool) -> String {
     // SO_MARK requires privilege and is set only on the registration client's TLS sockets.
     let enrollment = if register_warp { "meta skuid 0 meta mark 42428 tcp dport 443 accept;" } else { "" };
-    let mut script = format!(r#"table inet {TABLE} {{
+    format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
@@ -112,7 +112,11 @@ fn idle<R: Runner>(r: &R, register_warp: bool) -> Result<(), String> {
         {enrollment}
     }}
     chain transit {{ type filter hook forward priority filter; policy drop; }}
-}}"#);
+}}"#)
+}
+
+fn idle<R: Runner>(r: &R, register_warp: bool) -> Result<(), String> {
+    let mut script = idle_rules(register_warp);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(ARMED, "offline").map_err(|e| e.to_string())
@@ -124,7 +128,8 @@ pub(crate) fn with_warp_registration<T>(enroll: impl FnOnce() -> Result<T, Strin
     if !locked() || fs::read_to_string(ARMED).as_deref().ok() != Some("offline") {
         return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
     }
-    idle(&System, true)?;
+    crate::attempt::check()?;
+    crate::attempt::scoped(-1, || idle(&System, true))?;
     let result = enroll();
     // Restore the original block even when the desktop cancels the request.
     crate::attempt::scoped(-1, || idle(&System, false))?;
@@ -350,6 +355,14 @@ pub(crate) fn stop(handle: thread::JoinHandle<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registration_exception_only_applies_to_marked_service_https() {
+        assert!(!idle_rules(false).contains("42428"));
+        let guarded = idle_rules(true);
+        assert!(guarded.contains("policy drop"));
+        assert!(guarded.contains("meta skuid 0 meta mark 42428 tcp dport 443 accept"));
+        assert!(!guarded.contains("udp dport 53"));
+    }
     #[test]
     fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {
         let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
