@@ -19,15 +19,24 @@ fn remember<T>(slot:&Mutex<Option<Memo<T>>>,key:String,value:T) {
 }
 fn network_key()->String {
     let routes=fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let arp=fs::read_to_string("/proc/net/arp").unwrap_or_default();
     let mut key=String::new();
     for line in routes.lines().skip(1) {
-        let fields:Vec<_>=line.split_whitespace().collect();
-        if fields.len()>2 && fields[1]=="00000000" {
-            key.push_str(line);
-            key.push_str(&fs::read_to_string(format!("/sys/class/net/{}/address",fields[0])).unwrap_or_default());
-        }
+        let mut fields=line.split_whitespace();
+        let (Some(device), Some("00000000"), Some(gateway))=(fields.next(), fields.next(), fields.next()) else { continue; };
+        let Ok(address)=u32::from_str_radix(gateway,16) else { continue; };
+        let address=Ipv4Addr::from(address.to_le_bytes()).to_string();
+        let peer=arp.lines().skip(1).find_map(|entry| {
+            let columns:Vec<_>=entry.split_whitespace().collect();
+            match columns.as_slice() {
+                [ip, _, "0x2", mac, _, iface] if *ip==address && *iface==device => Some(*mac),
+                _ => None,
+            }
+        }).unwrap_or("");
+        let mac=fs::read_to_string(format!("/sys/class/net/{device}/address")).unwrap_or_default();
+        key.push_str(&format!("{device}/{address}/{peer}/{}\n",mac.trim()));
     }
-    key.push_str(&fs::read_to_string("/proc/net/arp").unwrap_or_default()); key
+    key
 }
 fn credential_key(dir:&std::path::Path)->Option<String> {
     let mut key=dir.to_str()?.to_string();
@@ -286,7 +295,8 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
-    let ranked=if let Some(list)=cached(order,&order_key,120) {list} else if crate::kill_switch::armed() {
+    let guarded=crate::kill_switch::armed();
+    let ranked=if let Some(list)=cached(order,&order_key,if guarded {900} else {120}) {list} else if guarded {
         gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
     } else {
         let list=rank(r,gateways(&metadata,region,protocol)?); remember(order,order_key,list.clone()); list

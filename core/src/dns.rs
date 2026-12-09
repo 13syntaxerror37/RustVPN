@@ -182,8 +182,13 @@ impl Forwarder {
         let (reply, _) = upstream(&query, chosen.transport)
             .map_err(|error| format!("Encrypted upstream on {} failed: {error}", chosen.device))?;
         if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 || reply[3] & 15 != 0 {
-            return Err(format!("Encrypted upstream on {} returned an unsuccessful DNS response (rcode {}).",
-                chosen.device, reply.get(3).map_or(0, |byte| byte & 15)));
+            let rcode=reply.get(3).map(|byte| byte & 15);
+            return Err(match rcode {
+                Some(5) => format!("Encrypted upstream on {} refused the DNS probe (REFUSED, rcode 5).", chosen.device),
+                Some(2) => format!("Encrypted upstream on {} failed to resolve the DNS probe (SERVFAIL, rcode 2).", chosen.device),
+                Some(code) if code != 0 => format!("Encrypted upstream on {} returned DNS rcode {code}.", chosen.device),
+                _ => format!("Encrypted upstream on {} returned an invalid DNS probe response.", chosen.device),
+            });
         }
         Ok(())
     }

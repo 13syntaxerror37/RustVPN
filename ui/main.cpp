@@ -841,7 +841,13 @@ private:
             vpnState=next;
             if(next!=QStringLiteral("connected")) {
                 if (intent!=Intent::Connect) dnsSetup=DnsSetup::Pending;
-            } else if (defaultDns() || dnsMatchesSelection()) dnsSetup=DnsSetup::Confirmed;
+            } else if (defaultDns() || dnsMatchesSelection()) {
+                if (dnsSetup==DnsSetup::Failed && noticeText->toolTip().startsWith(QStringLiteral("Encrypted DNS setup failed:"))) {
+                    notice->hide();
+                    qInfo().noquote()<<"Encrypted DNS recovered.";
+                }
+                dnsSetup=DnsSetup::Confirmed;
+            }
             else if (dnsSetup==DnsSetup::Confirmed || firstOnlineSnapshot) dnsSetup=DnsSetup::Failed;
             render();
             if (autoConnectPending && !operationBusy && intent==Intent::None && next!=QStringLiteral("unknown")) {

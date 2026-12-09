@@ -74,6 +74,11 @@ size_t receive(char *data, size_t size, size_t count, void *context) noexcept {
 void report(char *error, size_t capacity, const char *message) noexcept {
     if (error && capacity) std::snprintf(error, capacity, "%s", message);
 }
+constexpr bool retryableDns(unsigned char flags) noexcept {
+    const auto rcode = flags & 15;
+    return rcode == 2 || rcode == 5; // SERVFAIL or REFUSED
+}
+static_assert(retryableDns(0x85) && retryableDns(0x82) && !retryableDns(0x83));
 }
 extern "C" int rustvpn_doh_available() noexcept {
     try {
@@ -98,6 +103,8 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
             connection = std::make_unique<Connection>(selection);
         auto *curl = connection->easy;
         curl_easy_reset(curl); // Keeps the handle's connection cache.
+        std::vector<unsigned char> request(query, query + length);
+        request[0] = request[1] = 0; // RFC 8484 recommends a zero DNS ID for DoH.
         std::vector<unsigned char> body;
         char curlError[CURL_ERROR_SIZE] = {};
         auto set = [curl](CURLoption option, auto value) {
@@ -122,37 +129,52 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
         set(CURLOPT_TIMEOUT_MS, 2400L);
         set(CURLOPT_HTTPHEADER, connection->headers);
         set(CURLOPT_POST, 1L);
-        set(CURLOPT_POSTFIELDS, reinterpret_cast<const char *>(query));
+        set(CURLOPT_POSTFIELDS, reinterpret_cast<const char *>(request.data()));
         set(CURLOPT_POSTFIELDSIZE, static_cast<long>(length));
         set(CURLOPT_WRITEFUNCTION, receive);
         set(CURLOPT_WRITEDATA, &body);
         set(CURLOPT_ERRORBUFFER, curlError);
+        const auto responseError = [&]() -> const char * {
+            long status = 0, httpVersion = 0;
+            char *contentType = nullptr;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+            curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &httpVersion);
+            curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType);
+            if (status != 200 || !contentType || std::strncmp(contentType, "application/dns-message", 23))
+                return "Resolver did not return a successful DNS message";
+            if (httpVersion != (protocol == 2 ? CURL_HTTP_VERSION_2_0 : CURL_HTTP_VERSION_3))
+                return "The upstream did not negotiate an allowed HTTP version";
+            if (body.size() < 12 || body.size() > *capacity || body[0] || body[1] || !(body[2] & 0x80))
+                return "Resolver returned an invalid DNS response";
+            return nullptr;
+        };
         auto code = curl_easy_perform(curl);
-        if (code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT ||
+        auto failure = code == CURLE_OK ? responseError() : nullptr;
+        const bool refused = code == CURLE_OK && !failure && retryableDns(body[3]);
+        if (refused || code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT ||
             code == CURLE_QUIC_CONNECT_ERROR || code == CURLE_HTTP3 || code == CURLE_HTTP2_STREAM) {
+            auto original = refused ? std::move(body) : std::vector<unsigned char>{};
             connection->alternateFirst = !connection->alternateFirst;
             set(CURLOPT_RESOLVE, connection->alternateFirst ? connection->alternate : connection->addresses);
             set(CURLOPT_FRESH_CONNECT, 1L);
             body.clear();
             curlError[0] = 0;
             code = curl_easy_perform(curl);
+            failure = code == CURLE_OK ? responseError() : nullptr;
+            if (!original.empty() && (code != CURLE_OK || failure)) {
+                connection->alternateFirst = !connection->alternateFirst;
+                body = std::move(original);
+                code = CURLE_OK;
+                failure = nullptr;
+            }
         }
         if (code != CURLE_OK) throw std::runtime_error(curlError[0] ? curlError : curl_easy_strerror(code));
-        long status = 0, httpVersion = 0;
-        char *contentType = nullptr;
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-        curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &httpVersion);
-        curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType);
-        if (status != 200 || !contentType || std::strncmp(contentType, "application/dns-message", 23))
-            throw std::runtime_error("Resolver did not return a successful DNS message");
-        if (httpVersion != (protocol == 2 ? CURL_HTTP_VERSION_2_0 : CURL_HTTP_VERSION_3))
-            throw std::runtime_error("The upstream did not negotiate an allowed HTTP version");
-        if (body.size() < 12 || body.size() > *capacity ||
-            body[0] != query[0] || body[1] != query[1] || !(body[2] & 0x80))
-            throw std::runtime_error("Resolver returned an invalid DNS response");
+        if (failure) throw std::runtime_error(failure);
+        body[0] = query[0];
+        body[1] = query[1];
         std::copy(body.begin(), body.end(), answer);
         *capacity = body.size();
-        *version = httpVersion == CURL_HTTP_VERSION_3 ? 3 : 2;
+        *version = protocol == 2 ? 2 : 3;
         return 0;
     } catch (const std::exception &e) { report(error, errorCapacity, e.what()); }
     catch (...) { report(error, errorCapacity, "Unexpected DoH transport error"); }
