@@ -238,7 +238,7 @@ public:
         addPage(aboutPage(),QStringLiteral("About"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
             pages->setCurrentIndex(index);
-            if (index==3) background([]{return invoke(QStringLiteral("versions"),{},{});},
+            if (index==3) this->background([]{return invoke(QStringLiteral("versions"),{},{});},
                 [this](const QJsonObject &reply){
                     openVpnVersion->setText(reply.value(QStringLiteral("openvpn")).toString(QStringLiteral("Unavailable")));
                 });
