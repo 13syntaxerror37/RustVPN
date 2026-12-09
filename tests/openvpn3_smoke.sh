@@ -17,7 +17,11 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-trap 'cat "$work/client.log" "$work/server.log" 2>/dev/null || :' ERR
+failure() {
+    echo 'OpenVPN 3 smoke test diagnostics'
+    cat "$work/client.log" "$work/server.log" 2>/dev/null || :
+}
+trap failure ERR
 
 ip netns add rustvpn-smoke
 ip link add smoke-in type veth peer name smoke-out
@@ -57,7 +61,11 @@ done
 client=$!
 for _ in $(seq 1 100); do
     if [[ -e /run/rustvpn-openvpn/core-ready ]]; then break; fi
-    kill -0 "$client"
+    if ! kill -0 "$client" 2>/dev/null; then
+        wait "$client" || :
+        failure
+        exit 1
+    fi
     sleep .1
 done
 grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready

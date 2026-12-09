@@ -84,7 +84,7 @@ jobs:
           sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/rustvpn" 2>&1 | tee openvpn-smoke.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/profile rejected|unexpected tunnel|OpenVPN 3 connection failed|ERROR:|No such|failed|Operation not permitted/ {print; exit}' openvpn-smoke.log | cut -c1-140)" >> "$GITHUB_OUTPUT"
+            printf 'error=%s\n' "$(awk '/OpenVPN 3/ && /reject|error|failed|unexpected|disconnected|fatal/ {print; found=1; exit} /OpenVPN 3/ {last=$0} END {if (!found) print last}' IGNORECASE=1 openvpn-smoke.log | cut -c1-175)" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
       - name: Save resolved dependency files
