@@ -111,15 +111,16 @@ func start(fd C.int) error {
     physical,err:=netlink.LinkByIndex(routes[0].LinkIndex);if err!=nil{return err}
     ctx,cancel:=context.WithCancel(context.Background())
     handshakeTimer:=time.AfterFunc(12*time.Second,cancel)
-    watching := make(chan struct{})
-    defer close(watching)
     if fd >= 0 {
+        stopWatching, finished := make(chan struct{}), make(chan struct{})
+        defer func() { close(stopWatching); <-finished }()
         go func() {
+            defer close(finished)
             ticker := time.NewTicker(80*time.Millisecond)
             defer ticker.Stop()
             for {
                 select {
-                case <-watching: return
+                case <-stopWatching: return
                 case <-ticker.C:
                     poll := []unix.PollFd{{Fd:int32(fd)}}
                     if n,_ := unix.Poll(poll,0); n>0 && poll[0].Revents & (unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {

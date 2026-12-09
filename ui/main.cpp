@@ -319,6 +319,14 @@ public:
         intent=Intent::Connect;
         render();
         if (power->property("phase").toString()!=QStringLiteral("connecting")) return false;
+        operationBusy=true;
+        render();
+        if (!power->isEnabled() || power->accessibleName()!=QStringLiteral("Cancel connection")) return false;
+        power->click();
+        if (!cancelling || power->isEnabled() || stateLabel->text()!=QStringLiteral("Cancelling…")) return false;
+        invoke(QStringLiteral("reset_cancel"));
+        cancelling=false;
+        operationBusy=false;
         intent=Intent::None;
         render();
         // Exercise each fixed-size page, including encrypted DNS options and the error banner.

@@ -1,6 +1,6 @@
 # RustVPN
 
-A Linux desktop VPN with a native Qt window and tray controls. Pick a provider, choose DNS, then connect. One system service manages the firewall, encrypted resolver, and built-in transports.
+A Linux desktop VPN with a native Qt window and tray controls. Pick a provider, choose DNS, then connect. One system service manages the firewall, encrypted resolver, and built-in transports. Each protocol uses the same `rustvpn0` interface name, with its backend shown in the link alias. Press the power button again to cancel a connection attempt.
 
 | Provider | Connection | Getting started |
 | --- | --- | --- |
