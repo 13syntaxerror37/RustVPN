@@ -81,19 +81,25 @@ fn config_profile(response: &Json, secret: &str) -> Result<String,&'static str> 
     Ok(format!("[Interface]\nPrivateKey = {secret}\nAddress = {v4}/32, {v6}/128\nDNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\nMTU = 1280\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {remote}\n"))
 }
 fn request<R: Runner>(r: &R, args: &[&str], url: &str) -> Result<Json,String> {
-    let mut command=vec!["--disable","--noproxy","*","--fail","--silent","--http1.1",
+    let mut command=vec!["--disable","--noproxy","*","--fail","--silent","--show-error","--http1.1",
         "--tlsv1.2","--tls-max","1.2","--ciphers","ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384",
         "--connect-timeout","10","--max-time","20","--max-filesize","65536",
         "--user-agent","1.1.1.1/6.38.9-5641 (Android 16.0.0)","--header","CF-Client-Version: a-6.38.9-5641",
         "--header","Accept:","--header","Connection: Keep-Alive"];
     command.extend_from_slice(args);
     command.push(url);
-    let response=checked(r,"curl",&command,23).map_err(|_| {
-        "WARP enrollment request failed. Check connectivity and whether Cloudflare still accepts this registration client."
+    let stage = if url == API { "registration" } else { "profile retrieval" };
+    let response=checked(r,"curl",&command,23).map_err(|error| {
+        // Curl's normal error output contains transport details or the HTTP status.
+        // Keep the response body, authorization headers, and request parameters private.
+        format!("Cloudflare WARP {stage} at api.cloudflareclient.com: {error}")
     })?;
     json::parse(&response).map_err(|_|ERR.into())
 }
 pub(crate) fn enroll<R:Runner>(r: &R, dir: &Path) -> Result<String,String> {
+    enroll_once(r, dir, true)
+}
+fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String> {
     let pending=dir.join("wireguard-registration.json");
     let (secret,device)=match std::fs::read_to_string(&pending) {
         Ok(stored) => {
@@ -121,7 +127,16 @@ pub(crate) fn enroll<R:Runner>(r: &R, dir: &Path) -> Result<String,String> {
     user::write_private(&header,format!("Authorization: Bearer {token}\n").as_bytes())?;
     let result=request(r,&["--header",&header_arg],&format!("{API}/{id}"));
     let _=std::fs::remove_file(&header);
-    Ok(config_profile(&result?,&secret)?)
+    match result {
+        Err(error) if renew && ["401", "404", "410"].iter().any(|status| {
+            error.ends_with(&format!("requested URL returned error: {status}"))
+        }) => {
+            crate::diagnostic("INFO","Cloudflare invalidated the pending WARP registration. Registering a new identity.");
+            std::fs::remove_file(&pending).map_err(|e| format!("Could not discard the stale registration: {e}"))?;
+            enroll_once(r, dir, false)
+        }
+        result => Ok(config_profile(&result?,&secret)?)
+    }
 }
 
 #[cfg(test)]

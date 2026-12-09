@@ -126,7 +126,8 @@ extern "C" int rustvpn_doh_query(const unsigned char *query, size_t length, int 
         set(CURLOPT_WRITEDATA, &body);
         set(CURLOPT_ERRORBUFFER, curlError);
         auto code = curl_easy_perform(curl);
-        if (code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT || code == CURLE_QUIC_CONNECT_ERROR) {
+        if (code == CURLE_OPERATION_TIMEDOUT || code == CURLE_COULDNT_CONNECT ||
+            code == CURLE_QUIC_CONNECT_ERROR || code == CURLE_HTTP3 || code == CURLE_HTTP2_STREAM) {
             connection->alternateFirst = !connection->alternateFirst;
             set(CURLOPT_RESOLVE, connection->alternateFirst ? connection->alternate : connection->addresses);
             set(CURLOPT_FRESH_CONNECT, 1L);
