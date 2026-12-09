@@ -1,5 +1,5 @@
 //! Privileged control plane. It accepts only active RustVPN profile metadata.
-use crate::{checked, dns, ipv6, kill_switch, Profile, System};
+use crate::{checked, dns, ipv6, kill_switch, System};
 use std::{fs, sync::atomic::{AtomicBool,Ordering}, thread, time::Duration};
 
 pub const STATUS: &str = "/run/rustvpn-dns-status";
@@ -8,12 +8,6 @@ const LEGACY_CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0
 const CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/rustvpn-dns-version";
 const SUFFIX: &str = " / DNS ";
-const PROVIDERS: [(&str,&str,&str);3] = [
-    ("RustVPN Riseup","tunriseup","vpn"),
-    ("RustVPN Cloudflare","rustwarp","wireguard"),
-    ("RustVPN Proton VPN","rustproton","wireguard"),
-];
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection { uuid: String, device: &'static str, mode: String }
 
@@ -29,44 +23,15 @@ pub(crate) fn matches_name(name:&str,base:&str) -> bool {
     (if base==crate::riseup::NAME {ipv6::base_name(name)} else {name})==base ||
         profile_mode(name,base).is_some()
 }
-fn selected(r: &System, profiles: &[Profile]) -> Result<Option<Selection>,String> {
-    let mut selected = [(crate::masque::active(), crate::masque::DEVICE),
-        (crate::openvpn::active(), crate::riseup::IFACE)]
-        .into_iter().find_map(|(session, device)| {
-            let (uuid, mode) = session?;
-            (mode != "default" && crate::tunnel_has_ipv4_route(r, device))
-                .then_some(Selection { uuid, mode, device })
-        });
-    if let Some((provider, uuid, mode)) = crate::gota::active() {
-        if mode != "default" && crate::tunnel_has_ipv4_route(r, provider.interface()) {
-            selected = Some(Selection { uuid, mode, device: provider.interface() });
-        }
-    }
-    for profile in profiles {
-        // NetworkManager can retain the activation-time ID after a temporary profile is renamed.
-        let current;
-        let name=if profile.name.starts_with(crate::riseup::NAME) {
-            current=checked(r,"nmcli",&["--escape","no","-g","connection.id","connection","show","uuid",&profile.uuid],5)?;
-            current.trim()
-        } else {&profile.name};
-        let Some((device,kind,mode))=PROVIDERS.iter().find_map(|&(base,device,kind)|
-            profile_mode(name,base).map(|mode|(device,kind,mode))) else {continue;};
-        let fields=if kind=="wireguard" {
-            "connection.type,connection.permissions,connection.interface-name,GENERAL.STATE"
-        } else { "connection.type,connection.permissions,vpn.service-type,GENERAL.STATE" };
-        let data=checked(r,"nmcli",&["--escape","no","-g",fields,"connection","show","uuid",&profile.uuid],5)?;
-        let mut values=data.lines();
-        let expected=if kind=="wireguard" {device} else {"org.freedesktop.NetworkManager.openvpn"};
-        if values.next()!=Some(kind) ||
-                !values.next().is_some_and(|permissions|permissions.starts_with("user:")) ||
-                values.next()!=Some(expected) || values.next()!=Some("activated") ||
-                !crate::tunnel_has_ipv4_route(r,device) {
-            continue;
-        }
-        if selected.is_some() {return Err("Multiple active RustVPN DNS profiles.".into());}
-        selected=Some(Selection {uuid:profile.uuid.clone(),device,mode:mode.into()});
-    }
-    Ok(selected)
+fn selected(r: &System) -> Option<Selection> {
+    let wireguard = crate::gota::active().map(|(provider, uuid, mode)| {
+        Selection { uuid, mode, device: provider.interface() }
+    });
+    wireguard.or_else(|| crate::masque::active().map(|(uuid, mode)| {
+        Selection { uuid, mode, device: crate::masque::DEVICE }
+    })).or_else(|| crate::openvpn::active().map(|(uuid, mode)| {
+        Selection { uuid, mode, device: crate::riseup::IFACE }
+    })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(r, choice.device))
 }
 fn reload(r:&System) -> Result<(),String> {
     static HUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -109,7 +74,7 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
     resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
         dns::local_probe()?;
-        if selected(r, &crate::profiles(r)?)?.as_ref() != Some(choice) {
+        if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
         fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e|e.to_string())?;
@@ -154,25 +119,9 @@ pub fn serve() -> Result<(),String> {
     let result=(|| {
         let mut active: Option<Selection>=None;
         let mut previous_error=String::new();
-        let mut guard_error=String::new();
         while !STOP.load(Ordering::Relaxed) {
             crate::openvpn::reap()?;
-            let profiles=crate::profiles(&r);
-            let guard=profiles.as_ref().map_err(|error|error.clone())
-                .and_then(|profiles|ipv6::requested(&r,profiles))
-                .and_then(|uuids|ipv6::sync(&r,&uuids));
-            match guard {
-                Ok(()) => guard_error.clear(),
-                Err(error) if error!=guard_error => {
-                    eprintln!("RustVPN IPv6 protection: {error}");
-                    guard_error=error;
-                }
-                Err(_) => {}
-            }
-            let requested=profiles.and_then(|profiles|selected(&r,&profiles)).unwrap_or_else(|error| {
-                if error!=previous_error {eprintln!("RustVPN DNS profile detection: {error}"); previous_error=error;}
-                None
-            });
+            let requested=selected(&r);
             if active!=requested {
                 resolver.clear();
                 cleanup()?;

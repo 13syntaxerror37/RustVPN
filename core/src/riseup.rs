@@ -265,15 +265,6 @@ fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn nm_permissions(username: &str) -> Result<String,String> {
-    if username.is_empty() || username.chars().any(|c|c.is_control() || matches!(c, ':' | ',' | '\\')) {
-        return Err("Unsupported account name".into());
-    }
-    // nmcli strips user: and validates the remaining username. Unlike the
-    // D-Bus representation, its input must not include a trailing colon.
-    Ok(format!("user:{username}"))
-}
-
 fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(Gateway,Option<f64>)>,String> {
     static METADATA:OnceLock<Mutex<Option<Memo<String>>>>=OnceLock::new();
     static ORDER:OnceLock<Mutex<Option<Memo<Vec<(Gateway,Option<f64>)>>>>>=OnceLock::new();
@@ -397,13 +388,6 @@ mod tests {
         let bad = metadata("199.58.83.11", "udp").replace("vpn10-mtl.riseup.net", "vpn10-mtl.evil.example");
         assert!(gateways(&bad, "mtl", "udp").is_err());
         assert!(!valid_region("--config"));
-    }
-    #[test] fn nmcli_permissions_accept_usernames_without_dbus_reserved_suffix() {
-        assert_eq!(nm_permissions("corelith").unwrap(), "user:corelith");
-        assert_eq!(nm_permissions("another-user").unwrap(), "user:another-user");
-        for invalid in ["", "someone:", "one,user:two", "one\ntwo", "one\\two"] {
-            assert!(nm_permissions(invalid).is_err());
-        }
     }
     #[test] fn pending_and_unknown_states_are_never_connected() {
         for raw in ["activating","deactivating","deactivated","--","unexpected"] {

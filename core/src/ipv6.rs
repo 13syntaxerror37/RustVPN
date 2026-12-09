@@ -1,12 +1,11 @@
 //! A temporary IPv6 block for app-managed Riseup connections.
-use crate::{checked, nm_profiles, riseup, Profile, Runner, System};
-use std::{fs, io::ErrorKind, time::{SystemTime, UNIX_EPOCH}};
+use crate::{checked, Runner, System};
+use std::{fs, io::ErrorKind};
 
 const STATUS: &str = "/run/rustvpn-riseup-ipv6";
 const TABLE: &str = "rustvpn_ipv6";
 const OWNER: &str = "RustVPN Riseup IPv6 guard";
 const PENDING: &str = " / IPv6 pending ";
-const LEASE: u64 = 120;
 const RULES: &str = r#"table ip6 rustvpn_ipv6 {
     comment "RustVPN Riseup IPv6 guard";
     chain inbound { type filter hook input priority filter; policy accept; iifname != "lo" drop; }
@@ -14,48 +13,12 @@ const RULES: &str = r#"table ip6 rustvpn_ipv6 {
     chain transit { type filter hook forward priority filter; policy drop; }
 }"#;
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
 fn pending(name: &str) -> Option<(&str, u64)> {
     let (base, deadline) = name.rsplit_once(PENDING)?;
     Some((base, deadline.parse().ok()?))
 }
 pub(crate) fn base_name(name: &str) -> &str {
     pending(name).map_or(name, |(base, _)| base)
-}
-fn unexpired(expiry: u64, time: u64) -> bool {
-    expiry > time && expiry - time <= LEASE
-}
-fn owned_riseup(r: &System, profile: &Profile) -> Result<bool, String> {
-    let fields = checked(r, "nmcli", &["--escape", "no", "-g",
-        "connection.type,connection.permissions,vpn.service-type,ipv6.method",
-        "connection", "show", "uuid", &profile.uuid], 5)?;
-    let mut fields = fields.lines();
-    Ok(fields.next() == Some("vpn")
-        && fields.next().is_some_and(|permissions| permissions.starts_with("user:"))
-        && fields.next() == Some("org.freedesktop.NetworkManager.openvpn")
-        && fields.next() == Some("disabled"))
-}
-pub(crate) fn requested(r: &System, active: &[Profile]) -> Result<Vec<String>, String> {
-    let mut uuids = Vec::new();
-    for profile in active {
-        if crate::routing_service::matches_name(&profile.name, riseup::NAME) && owned_riseup(r, profile)? {
-            uuids.push(profile.uuid.clone());
-        }
-    }
-    // A short lease arms the guard before NetworkManager starts OpenVPN. Once
-    // active, the profile keeps the guard in place even if the GUI exits.
-    let time = now();
-    for profile in nm_profiles(r, false)? {
-        if pending(&profile.name).is_some_and(|(name, expiry)| unexpired(expiry, time)
-            && crate::routing_service::matches_name(name, riseup::NAME))
-            && !uuids.contains(&profile.uuid) && owned_riseup(r, &profile)? {
-            uuids.push(profile.uuid);
-        }
-    }
-    uuids.sort_unstable();
-    Ok(uuids)
 }
 fn installed<R: Runner>(r: &R) -> Result<bool, String> {
     let reply = match r.run("nft", &["list", "table", "ip6", TABLE], 5) {
@@ -115,12 +78,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leases_expire_and_cannot_claim_an_unbounded_block() {
+    fn recognizes_legacy_profile_names() {
         assert_eq!(pending("RustVPN Riseup / IPv6 pending 130"), Some(("RustVPN Riseup", 130)));
         assert_eq!(base_name("RustVPN Riseup / IPv6 pending bad"), "RustVPN Riseup / IPv6 pending bad");
-        assert!(unexpired(130, 10));
-        assert!(!unexpired(131, 10));
-        assert!(!unexpired(10, 10));
     }
 
     #[test]

@@ -169,11 +169,7 @@ fn valid_uuid(value: &str) -> bool {
     })
 }
 fn profiles<R: Runner>(runner: &R) -> Result<Vec<Profile>, String> {
-    nm_profiles(runner, true)
-}
-fn nm_profiles<R: Runner>(runner: &R, active_only: bool) -> Result<Vec<Profile>, String> {
-    let mut args = vec!["--terse", "--escape", "yes", "--fields", "UUID,NAME,TYPE", "connection", "show"];
-    if active_only { args.push("--active"); }
+    let args = ["--terse", "--escape", "yes", "--fields", "UUID,NAME,TYPE", "connection", "show", "--active"];
     let text = match checked(runner, "nmcli", &args, SHORT) {
         Ok(text) => text,
         Err(error) if error == "nmcli is not installed" || error.contains("NetworkManager is not running") =>
@@ -214,14 +210,6 @@ fn tunnel_has_ipv4_route<R: Runner>(runner: &R, interface: &str) -> bool {
             .any(|(key,value)| key=="dev" && value==interface))
         .unwrap_or(false)
 }
-fn wait_for_ipv4_route<R: Runner>(runner: &R, interface: &str) -> bool {
-    let deadline=Instant::now()+Duration::from_secs(2);
-    loop {
-        if tunnel_has_ipv4_route(runner,interface) { return true; }
-        if Instant::now()>=deadline { return false; }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
 fn ensure_nm_clear<R: Runner>(runner: &R, selected: Option<&str>) -> Result<(), String> {
     let active = profiles(runner)?;
     let conflicts: Vec<_> = active.iter().filter(|p| Some(p.uuid.as_str()) != selected).collect();
@@ -241,23 +229,6 @@ fn ensure_other_vpn_idle()->Result<(),String> {
 fn is_timeout(error: &str) -> bool {
     let message=error.to_ascii_lowercase();
     message.contains("timed out") || message.contains("timeout") || message.contains("curl: (28)")
-}
-
-fn activate_nm<R: Runner>(r: &R, uuid: &str) -> Result<(), String> {
-    let activate=|| checked(r,"nmcli",&["--wait","30","connection","up","uuid",uuid],33).map(|_|());
-    let error=match activate() {
-        Err(error) if is_timeout(&error)=>error,
-        result=>return result,
-    };
-    let state=checked(r,"nmcli",&["-g","GENERAL.STATE","connection","show","uuid",uuid],5)
-        .map_err(|_|error.clone())?;
-    match state.as_str() {
-        "activated"=>return Ok(()),
-        "activating"=>{ checked(r,"nmcli",&["--wait","15","connection","down","uuid",uuid],17)?; },
-        "deactivated"|""|"--"=>{},
-        _=>return Err(error),
-    }
-    activate().map_err(|retry|format!("VPN activation timed out. Retry failed: {retry}"))
 }
 
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
@@ -463,28 +434,6 @@ mod tests {
     fn escaped_unicode_profile_names() {
         assert_eq!(fields(r"uuid:Montréal\: VPN\\profile:vpn"),
             vec!["uuid", "Montréal: VPN\\profile", "vpn"]);
-    }
-    #[test]
-    fn activation_retry_stops_only_the_still_activating_profile() {
-        struct Retry(std::cell::Cell<usize>);
-        impl Runner for Retry {
-            fn run(&self, program: &str, args: &[&str], _: u64) -> Result<Reply,String> {
-                assert_eq!(program,"nmcli");
-                let step=self.0.get();
-                self.0.set(step+1);
-                let (success,out,err)=match step {
-                    0 => { assert!(args.ends_with(&["up","uuid","profile"])); (false,"","Timeout expired") },
-                    1 => { assert!(args.ends_with(&["show","uuid","profile"])); (true,"activating","") },
-                    2 => { assert!(args.ends_with(&["down","uuid","profile"])); (true,"","") },
-                    3 => { assert!(args.ends_with(&["up","uuid","profile"])); (true,"","") },
-                    _ => panic!("Unexpected extra retry"),
-                };
-                Ok(Reply { success,out:out.into(),err:err.into() })
-            }
-        }
-        let runner=Retry(std::cell::Cell::new(0));
-        assert!(activate_nm(&runner,"profile").is_ok());
-        assert_eq!(runner.0.get(),4);
     }
     #[test]
     fn json_escaping() {
