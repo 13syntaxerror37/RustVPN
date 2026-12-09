@@ -921,7 +921,7 @@ int main(int argc,char **argv) {
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.0"));
+    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.1"));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {

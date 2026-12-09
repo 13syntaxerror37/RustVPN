@@ -20,14 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev
           cargo --version
-      - name: Resolve dependencies for build verification
-        run: |
-          cargo generate-lockfile
-          cd transport
-          go get github.com/Diniboy1123/usque@6aa03fc97d12848dce34eedbd187fb1077b5d1ea
-          go mod tidy
       - name: Test Rust controller
-        run: cargo test --lib --locked
+        run: cargo test --lib
       - name: Build Qt application
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -47,5 +41,5 @@ jobs:
           name: transport-locks
           path: |
             Cargo.lock
-            transport/go.mod
-            transport/go.sum
+            build/masque/go.mod
+            build/masque/go.sum

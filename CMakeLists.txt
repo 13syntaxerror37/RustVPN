@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(RustVPN VERSION 0.9.0 LANGUAGES CXX)
+project(RustVPN VERSION 0.9.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -15,7 +15,7 @@ set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"
-    COMMAND "${CARGO_EXECUTABLE}" build --lib --release --locked
+    COMMAND "${CARGO_EXECUTABLE}" build --lib --release
             --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"
     DEPENDS ${RUST_SOURCES} "${CMAKE_SOURCE_DIR}/Cargo.toml"
@@ -37,7 +37,10 @@ configure_file(transport/go.mod "${MASQUE_DIR}/go.mod" COPYONLY)
 configure_file(transport/go.sum "${MASQUE_DIR}/go.sum" COPYONLY)
 configure_file(transport/bridge.go "${MASQUE_DIR}/bridge.go" COPYONLY)
 configure_file(transport/masque.go "${MASQUE_DIR}/masque.go" COPYONLY)
+file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_REV REGEX "^// usque revision ")
+string(REPLACE "// usque revision " "" USQUE_REV "${USQUE_REV}")
 add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
+    COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${USQUE_REV}"
     COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -mod=mod -trimpath -buildmode=c-archive -o libmasque.a .
     DEPENDS "${MASQUE_DIR}/masque.go" "${MASQUE_DIR}/bridge.go" "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)

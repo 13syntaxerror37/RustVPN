@@ -42,6 +42,7 @@ if [ -e "$old_worker" ]; then
 fi
 if [ -f "$unit" ]; then
     [ ! -e /run/rustvpn-riseup-ipv6 ] || die 'Disconnect Riseup before updating the RustVPN service.'
+    [ ! -e /run/rustvpn-wireguard-status ] && [ ! -e /run/rustvpn-masque ] || die 'Disconnect the VPN before updating the RustVPN service.'
     [ ! -e /run/rustvpn-killswitch-armed ] || die 'Release the kill switch before updating the RustVPN service.'
     systemctl stop rustvpn-dns.service
 fi
