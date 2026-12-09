@@ -362,7 +362,7 @@ index be11da7..03eba99 100644
      std::string tun_name() const override
      {
 -        return "ovpn-dco";
-+        return OVPN_FAMILY_NAME;
++        return config->dev_name;
      }
  
      IP::Addr server_endpoint_addr() const override
