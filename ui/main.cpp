@@ -360,7 +360,7 @@ private:
     QSettings settings;
     QString logPath, selectedProvider=QStringLiteral("riseup"), vpnState=QStringLiteral("unknown");
     QJsonObject latest, dnsState;
-    bool operationBusy=false, polling=false, initialized=false;
+    bool operationBusy=false, polling=false, initialized=false, cancelling=false;
     bool autoConnectPending=false, firewallArmed=false;
     DnsSetup dnsSetup=DnsSetup::Pending;
     quint64 generation=0;
@@ -685,6 +685,7 @@ private:
                 (firewallArmed?QStringLiteral("Traffic blocked"):QStringLiteral("Disconnected")):
             display==QStringLiteral("legacy")?QStringLiteral("Previous VPN active"):
             display==QStringLiteral("unavailable")?QStringLiteral("Service unavailable"):initialized?QStringLiteral("Status unavailable"):QStringLiteral("Checking…");
+        if (cancelling) text=QStringLiteral("Cancelling…");
         stateLabel->setText(text);
         stateLabel->setToolTip(online && dnsSetup==DnsSetup::Failed && systemOwnsDns()?
             QStringLiteral("The system resolver owns the default DNS route."):QString());
@@ -701,9 +702,11 @@ private:
                 protonMissing?QColor("#ffe7eb"):palette().color(QPalette::ButtonText)));
         }
         profileNotice->setVisible(protonMissing);
-        power->setEnabled(!operationBusy && ready && display!=QStringLiteral("disconnecting"));
+        const bool canCancel=operationBusy && (intent==Intent::Connect || enrollingWarp) && !cancelling;
+        power->setEnabled(canCancel || (!operationBusy && ready && display!=QStringLiteral("disconnecting")));
         offlineLock->setEnabled(initialized && !operationBusy && intent==Intent::None && (online || !engaged));
-        power->setAccessibleName(engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
+        power->setAccessibleName(canCancel?QStringLiteral("Cancel connection"):
+            engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
         wireguardSetupAction->setVisible(selectedProvider==QStringLiteral("warp") && ready && !engaged);
         protonImport->setEnabled(!operationBusy && !engaged && !choosingProfile);
@@ -738,7 +741,7 @@ private:
         endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the VPN provider."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
-        tray->setToolTip(QStringLiteral("RustVPN · ")+text); trayAction->setText(engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
+        tray->setToolTip(QStringLiteral("RustVPN · ")+text); trayAction->setText(canCancel?QStringLiteral("Cancel connection"):engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
         const int interval=intent!=Intent::None || (online && dnsSetup==DnsSetup::Pending) || activeTransition()?250:isVisible()?5000:30000;
         if(timer.interval()!=interval) timer.setInterval(interval);
     }
@@ -810,6 +813,8 @@ private:
     }
     void run(const QString &action,const QString &a,const QString &b) {
         if(operationBusy) return;
+        if (action==QStringLiteral("connect") || action.startsWith(QStringLiteral("warp_enroll")))
+            invoke(QStringLiteral("reset_cancel"));
         operationBusy=true; ++generation; notice->hide();
         qInfo().noquote()<<"Request:"<<action<<a
             <<(action==QStringLiteral("wireguard_import")?QString():b);
@@ -820,6 +825,18 @@ private:
             operationBusy=false; ++generation;
             if(action.startsWith(QStringLiteral("warp_enroll"))) enrollingWarp=false;
             const auto message=reply.value(QStringLiteral("message")).toString();
+            if (cancelling) {
+                cancelling=false;
+                if (action==QStringLiteral("connect") && reply.value(QStringLiteral("ok")).toBool()) {
+                    requestVpn(true);
+                    return;
+                }
+                intent=Intent::None;
+                qInfo().noquote()<<"Connection cancellation finished:"<<message;
+                render();
+                poll();
+                return;
+            }
             if(!reply.value(QStringLiteral("ok")).toBool()) {
                 qWarning().noquote()<<action<<"failed after"<<elapsed.elapsed()<<"ms";
                 intent=Intent::None;
@@ -891,6 +908,12 @@ private:
         run(down?QStringLiteral("disconnect"):QStringLiteral("connect"),selectedProvider,down?QString():connectionOptions());
     }
     void toggleVpn(bool profileSaved=false) {
+        if (operationBusy && (intent==Intent::Connect || enrollingWarp) && !cancelling) {
+            cancelling=true;
+            invoke(QStringLiteral("cancel_connect"));
+            render();
+            return;
+        }
         if(operationBusy || choosingProfile || (!profileSaved && !power->isEnabled())) return;
         autoConnectPending=false;
         const bool down=active(vpnState) || intent==Intent::Connect;
@@ -921,7 +944,7 @@ int main(int argc,char **argv) {
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.1"));
+    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.2"));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {

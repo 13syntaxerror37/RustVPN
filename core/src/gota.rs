@@ -100,7 +100,7 @@ pub fn start(request: &str) -> Result<(), String> {
         endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0) {
         return Err("Invalid WireGuard endpoint.".into());
     }
-    let mut peer = Peer::new(public_key).with_endpoint(endpoint)
+    let mut peer = Peer::new(public_key.clone()).with_endpoint(endpoint)
         .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
     if let Some(psk) = get("PresharedKey") { peer = peer.with_preshared_key(key(psk)?); }
     if let Some(seconds) = get("PersistentKeepalive") {
@@ -143,6 +143,7 @@ pub fn start(request: &str) -> Result<(), String> {
             if ipv6 { args.push("nodad"); }
             checked(&System, "ip", &args, 4)?;
         }
+        checked(&System, "ip", &["link", "set", "dev", iface, "alias", "RustVPN WireGuard (GotaTun)"], 4)?;
         routes.add("-4", iface)?;
         routes.add("-6", iface)?;
         if mode == "default" {
@@ -156,11 +157,26 @@ pub fn start(request: &str) -> Result<(), String> {
                 checked(&System, "resolvectl", &["domain", iface, "~."], 4)?;
             }
         }
+        runtime.block_on(async {
+            tokio::select! {
+                handshake = tokio::time::timeout(Duration::from_secs(9), device.force_handshake(&public_key)) => {
+                    handshake.map_err(|_| format!("WireGuard handshake with {endpoint} timed out."))?
+                        .map_err(|error| format!("WireGuard handshake with {endpoint} failed: {error}"))
+                }
+                cancelled = async {
+                    loop {
+                        if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.into()); }
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                } => cancelled,
+            }
+        })?;
         crate::wireguard::verify(&System, provider).or_else(|error| {
             if !crate::is_timeout(&error) { return Err(error); }
             eprintln!("RustVPN WireGuard {iface}: first egress probe timed out, retrying");
             crate::wireguard::verify(&System, provider)
         })?;
+        crate::attempt::check()?;
         let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|error| error.to_string())?;
         fs::write(STATUS, format!("{} {} {mode}", provider.id(), uuid.trim())).map_err(|error| error.to_string())
     })();

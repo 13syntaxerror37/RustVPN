@@ -66,7 +66,7 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if crate::gota::active().is_some() || process.is_some() || Path::new("/sys/class/net/tunriseup").exists() ||
+    if crate::gota::active().is_some() || process.is_some() || Path::new("/sys/class/net").join(DEVICE).exists() ||
         crate::masque::active().is_some() {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
@@ -107,10 +107,13 @@ pub fn start(request: &str) -> Result<(), String> {
         *process = Some(command.stdin(Stdio::null()).spawn().map_err(|e| e.to_string())?);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
+            crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
                 return Err(format!("OpenVPN exited with {exit}. See the RustVPN service journal."));
             }
             if ready() && crate::tunnel_has_ipv4_route(&System, DEVICE) {
+                checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN"], 4)?;
+                crate::attempt::check()?;
                 fs::write(STATUS, format!("{id} {mode}")).map_err(|e| e.to_string())?;
                 return Ok(());
             }

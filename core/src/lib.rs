@@ -1,4 +1,5 @@
 //! A control plane. Established system backends handle encryption and packets.
+mod attempt;
 mod json;
 mod dns;
 mod session;
@@ -20,6 +21,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const TUNNEL: &str = "rustvpn0";
 const SHORT: u64 = 5;
 const OUTPUT_LIMIT: usize = 65536;
 
@@ -51,6 +53,8 @@ impl Runner for System {
         if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
             return Err("Unsupported system program".into());
         }
+        let cancellable = matches!(program, "curl" | "ping");
+        if cancellable { attempt::check()?; }
         // Ignore writable PATH entries for network-control commands.
         let path = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter()
             .map(|base| format!("{base}/{program}"))
@@ -73,7 +77,7 @@ impl Runner for System {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
+                Ok(None) if Instant::now() < deadline && !(cancellable && attempt::cancelled()) => {
                     thread::sleep(pause); pause=(pause*2).min(Duration::from_millis(20));
                 },
                 _ => {
@@ -92,6 +96,7 @@ impl Runner for System {
         }
         match status {
             Some(status) => Ok(Reply { success: status.success(), out, err }),
+            None if cancellable && attempt::cancelled() => Err(attempt::CANCELLED.into()),
             None => Err(format!("{program} timed out. Its service may still be completing the request; refresh status.")),
         }
     }
@@ -260,7 +265,10 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
                 if !kill_switch::available(){return Err("MASQUE requires the RustVPN system service. Run install.sh.".into());}
-                kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"}))?;
+                if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
+                    kill_switch::after_disconnect()?;
+                    return Err(error);
+                }
                 let (uuid,_)=masque::active().ok_or("MASQUE disconnected during activation.")?;
                 ("MASQUE tunnel egress verified.".into(),uuid)
             }
@@ -345,13 +353,10 @@ fn enroll_over_riseup<R:Runner+Sync>(r:&R,protocol:&str)->Result<String,String>{
 fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
-    let device=match provider {
-        "warp" if masque::active().is_some()=>masque::DEVICE,
-        "warp"=>"rustwarp","proton"=>"rustproton","riseup"=>riseup::IFACE,
-        _=>return Err("Unknown VPN provider".into())
-    };
+    if !matches!(provider, "warp" | "proton" | "riseup") { return Err("Unknown VPN provider".into()); }
+    let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
-        if device==masque::DEVICE {kill_switch::request("live-masque rustmasque")?;}
+        if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}
         else {
             let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
                 .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;
@@ -385,11 +390,26 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_on" => enable_lock(runner,arg1,arg2),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "warp_enroll_guarded" => enroll_over_riseup(runner,arg1),
-        "warp_enroll" => wireguard::enroll_warp(runner).map(|s|success(&s)),
+        "reset_cancel" => { attempt::reset(); Ok(success("")) }
+        "cancel_connect" => { attempt::cancel(); Ok(success("")) }
+        "warp_enroll_guarded" => attempt::scoped(attempt::DESKTOP, || enroll_over_riseup(runner,arg1)),
+        "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
-        "connect" => change(runner, true, arg1, arg2),
+        "connect" => {
+            let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none();
+            let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
+            if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
+                let started = match arg1 {
+                    "riseup" => openvpn::active().is_some(),
+                    "warp" if masque::active().is_some() => true,
+                    id => gota::active().is_some_and(|(provider, _, _)| provider.id()==id),
+                };
+                if started { let _ = change(runner, false, arg1, ""); }
+                let _ = kill_switch::after_disconnect();
+                Err(attempt::CANCELLED.into())
+            } else { result }
+        }
         "disconnect" => change(runner, false, arg1, arg2),
         _ => Err("Unsupported operation".into()),
     };

@@ -21,6 +21,7 @@ fn service_mode() -> Option<(String,String)> {
 pub(crate) fn wait_for_service<R: Runner>(r: &R, uuid: &str, mode: &str) -> Result<(),String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
+        crate::attempt::check()?;
         if service_mode().is_some_and(|(active,configured)|active==uuid && configured==mode) {
             let (servers,domains)=system_dns(r)?;
             if global_value(&servers)==dns::ADDRESS && global_conflict(&servers,&domains) {

@@ -280,15 +280,10 @@ impl Forwarder {
 fn set_socket_scope(device: &str, generation: u64) {
     #[cfg(not(test))]
     {
-        extern "C" {fn rustvpn_dns_scope(device: *const std::ffi::c_char,generation:u64);}
-        let name=match device {
-            "tunriseup"=>b"tunriseup\0".as_slice(),
-            "rustmasque"=>b"rustmasque\0".as_slice(),
-            "rustwarp"=>b"rustwarp\0".as_slice(),
-            "rustproton"=>b"rustproton\0".as_slice(),
-            _=>unreachable!("unrecognized DNS interface"),
-        };
-        unsafe {rustvpn_dns_scope(name.as_ptr().cast(),generation);}
+        extern "C" {fn rustvpn_dns_scope(device: *const std::ffi::c_char,generation:u64,ipv6:std::ffi::c_int);}
+        debug_assert_eq!(device, crate::TUNNEL);
+        let ipv6 = crate::openvpn::active().is_none() as std::ffi::c_int;
+        unsafe { rustvpn_dns_scope(c"rustvpn0".as_ptr(), generation, ipv6); }
     }
     #[cfg(test)]
     let _=(device,generation);

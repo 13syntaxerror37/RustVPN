@@ -137,7 +137,7 @@ if command -v ip >/dev/null; then
     for family in -4 -6; do
         ip "$family" rule del priority 11027 not fwmark 42427 lookup 42427 protocol 187 2>/dev/null || :
     done
-    for device in tunriseup rustwarp rustproton rustmasque; do
+    for device in rustvpn0 tunriseup rustwarp rustproton rustmasque; do
         [[ -e /sys/class/net/$device ]] || continue
         detail=$(ip -details -json link show dev "$device") || continue
         if grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"tun"' <<< "$detail"; then

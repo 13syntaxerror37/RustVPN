@@ -12,13 +12,15 @@
 
 thread_local const char *rustvpnDnsInterface=nullptr;
 thread_local uint64_t rustvpnDnsGeneration=0;
-extern "C" void rustvpn_dns_scope(const char *device, uint64_t generation) noexcept {
+thread_local bool rustvpnDnsIPv6=false;
+extern "C" void rustvpn_dns_scope(const char *device, uint64_t generation, int ipv6) noexcept {
+    rustvpnDnsIPv6=ipv6!=0;
     rustvpnDnsInterface=device;
     rustvpnDnsGeneration=generation;
 }
 
 bool rustvpnDualStackDns() noexcept {
-    return rustvpnDnsInterface && std::strcmp(rustvpnDnsInterface, "tunriseup") != 0;
+    return rustvpnDnsIPv6;
 }
 namespace {
 std::once_flag curlOnce;

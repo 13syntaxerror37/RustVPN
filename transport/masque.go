@@ -27,7 +27,7 @@ import (
     "golang.org/x/sys/unix"
 )
 
-const device = "rustmasque"
+const device = "rustvpn0"
 const credentials = "/var/lib/rustvpn/masque.json"
 
 type identity struct { Secret []byte; Pin, Endpoint, IPv4, IPv6 string }
@@ -93,7 +93,7 @@ func configure(id identity) error {
 type session struct { close func(); done chan struct{} }
 var state struct {sync.Mutex; current *session}
 
-func start() error {
+func start(fd C.int) error {
     state.Lock();defer state.Unlock()
     if state.current!=nil{return errors.New("MASQUE is already active")}
     id,err:=loadIdentity();if err!=nil{return err}
@@ -111,6 +111,25 @@ func start() error {
     physical,err:=netlink.LinkByIndex(routes[0].LinkIndex);if err!=nil{return err}
     ctx,cancel:=context.WithCancel(context.Background())
     handshakeTimer:=time.AfterFunc(12*time.Second,cancel)
+    watching := make(chan struct{})
+    defer close(watching)
+    if fd >= 0 {
+        go func() {
+            ticker := time.NewTicker(80*time.Millisecond)
+            defer ticker.Stop()
+            for {
+                select {
+                case <-watching: return
+                case <-ticker.C:
+                    poll := []unix.PollFd{{Fd:int32(fd)}}
+                    if n,_ := unix.Poll(poll,0); n>0 && poll[0].Revents & (unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+                        cancel()
+                        return
+                    }
+                }
+            }
+        }()
+    }
     udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443},false)
     handshakeTimer.Stop()
     keep:=false
@@ -139,8 +158,8 @@ func start() error {
 }
 
 //export rustvpn_masque_start
-func rustvpn_masque_start() *C.char {
-    if err:=start();err!=nil{return C.CString(fmt.Sprint(err))};return nil
+func rustvpn_masque_start(fd C.int) *C.char {
+    if err:=start(fd);err!=nil{return C.CString(fmt.Sprint(err))};return nil
 }
 
 //export rustvpn_masque_stop

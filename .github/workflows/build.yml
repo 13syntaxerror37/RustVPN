@@ -58,10 +58,11 @@ jobs:
           ip link set rustvpn-uplink up
           ip address add 192.0.2.2/24 dev rustvpn-uplink
           ip route add default dev rustvpn-uplink
+          ip tuntap add dev rustvpn0 mode tun
           ip tuntap add dev tunriseup mode tun
-          ip link set tunriseup up
-          ip route add 0.0.0.0/1 dev tunriseup
-          ip route add default dev tunriseup table 42427
+          ip link set rustvpn0 up
+          ip route add 0.0.0.0/1 dev rustvpn0
+          ip route add default dev rustvpn0 table 42427
           ip rule add priority 11027 not fwmark 42427 lookup 42427 protocol 187
           nft 'add table inet rustvpn_killswitch { comment "RustVPN kill switch"; }'
           nft 'add table ip6 rustvpn_ipv6 { comment "RustVPN Riseup IPv6 guard"; }'
@@ -69,6 +70,7 @@ jobs:
           touch /run/rustvpn-killswitch-armed
           ./build/rustvpn --recover-network
           ./build/rustvpn --recover-network
+          test ! -e /sys/class/net/rustvpn0
           test ! -e /sys/class/net/tunriseup
           test ! -e /run/rustvpn-openvpn
           test ! -e /run/rustvpn-killswitch-armed

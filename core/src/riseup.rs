@@ -39,7 +39,7 @@ fn credential_key(dir:&std::path::Path)->Option<String> {
 }
 
 
-pub const IFACE: &str = "tunriseup";
+pub const IFACE: &str = crate::TUNNEL;
 pub(crate) const NAME: &str = "RustVPN Riseup";
 pub fn valid_region(s: &str) -> bool { ["auto", "mtl", "mia", "par", "ams"].contains(&s) }
 fn phase(text: &str) -> State {
@@ -99,7 +99,7 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
                     if !crate::ipv6::confirmed(&uuid) {
                         return Ok((State::Connecting,"Waiting for IPv6 protection.".into()));
                     }
-                    if !crate::tunnel_has_ipv4_route(r,IFACE) {
+                    if !crate::tunnel_has_ipv4_route(r,"tunriseup") {
                         return Ok((State::Connecting,"Waiting for the VPN's IPv4 route.".into()));
                     }
                 }
@@ -196,10 +196,10 @@ fn ping_ms(text: &str) -> Option<f64> {
     if value.is_finite() && value >= 0.0 { Some(value) } else { None }
 }
 fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64>)> {
+    let source = crate::attempt::source();
     let mut results = std::thread::scope(|scope| {
         let jobs: Vec<_> = list.into_iter().map(|g| scope.spawn(move || {
-            let measured = checked(r, "ping", &["-n", "-c", "2", "-i", "0.1", "-W", "1", &g.ip.to_string()], 4)
-                .ok().and_then(|text| ping_ms(&text));
+            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "2", "-i", "0.1", "-W", "1", &g.ip.to_string()], 4)).ok().and_then(|text| ping_ms(&text));
             (g, measured)
         })).collect();
         jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
@@ -304,12 +304,14 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     if legacy_running(r) { return Err("Stop the previous tunnel-riseup service before connecting.".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
+    let source = crate::attempt::source();
     let ranked=std::thread::scope(|scope| {
-        let certificates=scope.spawn(||credentials(r,&dir));
+        let certificates=scope.spawn(||crate::attempt::scoped(source, || credentials(r,&dir)));
         let list=prepare_gateways(r,region,protocol);
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
         list
     })?;
+    crate::attempt::check()?;
     let ca = dir.join("ca.pem"); let pem = dir.join("client.pem");
     struct BridgeLease(bool);
     impl Drop for BridgeLease {fn drop(&mut self){if self.0 {let _=crate::kill_switch::request("bridge-stop");}}}

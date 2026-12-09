@@ -20,7 +20,9 @@ impl Provider {
         }
     }
 
-    pub(crate) fn interface(self) -> &'static str {
+    pub(crate) fn interface(self) -> &'static str { crate::TUNNEL }
+
+    fn legacy_interface(self) -> &'static str {
         match self { Self::Warp => "rustwarp", Self::Proton => "rustproton" }
     }
 
@@ -33,7 +35,7 @@ impl Provider {
     }
 
     fn config_path(self) -> Result<std::path::PathBuf, String> {
-        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.interface())))
+        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.legacy_interface())))
     }
 
     fn uuid_file(self) -> Result<std::path::PathBuf, String> {
@@ -134,7 +136,7 @@ fn profile_state<R: Runner>(r: &R, provider: Provider, uuid: &str) -> Option<Str
     let mut fields = info.lines();
     let name = fields.next()?;
     if !crate::routing_service::matches_name(name, provider.name()) ||
-        fields.next() != Some("wireguard") || fields.next() != Some(provider.interface()) {
+        fields.next() != Some("wireguard") || fields.next() != Some(provider.legacy_interface()) {
         return None;
     }
     Some(fields.next().unwrap_or("").into())
@@ -153,8 +155,8 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
             if state == "activated" {
                 let confirmed = VERIFIED.lock().ok().and_then(|entry| entry.as_ref()
                     .map(|(id, time)| id == &uuid && time.elapsed() < Duration::from_secs(45))).unwrap_or(false);
-                let ready = if confirmed { crate::tunnel_has_ipv4_route(r,provider.interface()) }
-                    else { verify(r, provider).is_ok() };
+                let ready = if confirmed { crate::tunnel_has_ipv4_route(r,provider.legacy_interface()) }
+                    else { verify_on(r, provider, provider.legacy_interface()).is_ok() };
                 if ready {
                     if !confirmed {
                         if let Ok(mut entry) = VERIFIED.lock() { *entry = Some((uuid, Instant::now())); }
@@ -179,16 +181,20 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
 }
 
 pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String> {
-    if !crate::tunnel_has_ipv4_route(r,provider.interface()) {
+    verify_on(r, provider, provider.interface())
+}
+
+fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+    if !crate::tunnel_has_ipv4_route(r,device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
     let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
-    if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",provider.interface())){
+    if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",device)){
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
-    let interface = format!("if!{}", provider.interface());
+    let interface = format!("if!{}", device);
     let trace = checked(r, "curl", &["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error",
-        "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96",
+        "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
         "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"], 5)?;
     if confirms_egress(provider, &trace) { Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
@@ -207,7 +213,7 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
     let config = validate(&fs::read_to_string(path).map_err(|_| "Could not read the WireGuard profile.")?)?;
     let directory = path.parent().ok_or("Missing profile directory")?.join("guarded");
     user::private_dir(&directory)?;
-    let cache = directory.join(format!("{}.endpoint", provider.interface()));
+    let cache = directory.join(format!("{}.endpoint", provider.legacy_interface()));
     let mut pinned = String::new();
     let mut endpoint = None;
     for line in config.lines() {

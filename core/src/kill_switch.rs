@@ -2,7 +2,7 @@
 use crate::{checked, Runner, System};
 use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
     os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}},
-    sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
+    sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
 const SOCKET: &str = "/run/rustvpn-firewall.sock";
@@ -25,17 +25,44 @@ pub(crate) fn available() -> bool {
 pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
+    let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
+        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare"]
+            .iter().any(|prefix| message.starts_with(prefix));
+    if cancellable && crate::attempt::cancelled() {
+        return Err(crate::attempt::CANCELLED.into());
+    }
     let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(if message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ") || message.starts_with("bridge ") { 90 } else { 16 }))).map_err(|e| e.to_string())?;
+    let seconds = if message == "sync" || message.starts_with("wireguard ") || message.starts_with("openvpn ")
+        || message.starts_with("masque ") || message.starts_with("bridge ") { 90 } else { 16 };
+    stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
     stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
     stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    stream.take(4096).read_to_string(&mut reply).map_err(|e| e.to_string())?;
-    match reply.as_str() {
+    let mut output = Vec::new();
+    let mut buffer = [0; 1024];
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if cancellable && crate::attempt::cancelled() {
+            drop(stream);
+            // The service handles requests in order. Wait for the abandoned
+            // request to finish rolling back before another connect is allowed.
+            crate::attempt::scoped(-1, || request("sync"))?;
+            return Err(crate::attempt::CANCELLED.into());
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(size) if output.len() + size <= 4096 => output.extend_from_slice(&buffer[..size]),
+            Ok(_) => return Err("RustVPN service response is too long.".into()),
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+                && Instant::now() < deadline => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let reply = String::from_utf8_lossy(&output);
+    match reply.as_ref() {
         "ok" => Ok(()),
         "" => Err("No response from the RustVPN firewall service.".into()),
-        _ => Err(reply),
+        _ => Err(reply.into_owned()),
     }
 }
 
@@ -123,6 +150,7 @@ pub(crate) fn after_disconnect_service() -> Result<(), String> {
 }
 
 fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
+    if message == "sync" { return Ok(()); }
     if message == "wireguard-stop" {
         crate::gota::stop()?;
         let firewall = after_disconnect_service();
@@ -209,9 +237,8 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ ("tunriseup" | "rustwarp" | "rustproton" | "rustmasque")), Some(protocol @ ("udp" | "tcp"))) =
+    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
-    if device != "tunriseup" && protocol != "udp" { return Err("Invalid WireGuard transport.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
         .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
     if endpoints.is_empty() || endpoints.len() > 1024 || endpoints.iter().any(|peer| {
@@ -263,7 +290,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     let mut message = String::new();
                     let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
                         && message.len() as u64 <= MAX_REQUEST {
-                        let result = apply(&System, &message);
+                        let result = crate::attempt::scoped(stream.as_raw_fd(), || apply(&System, &message));
                         let result = result.and_then(|()| {
                             if message == "unlock" && crate::openvpn::active().is_none()
                                 && crate::gota::active().is_none() && crate::masque::active().is_none() {
@@ -294,11 +321,11 @@ mod tests {
     #[test]
     fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {
         let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
-        let script = rules("rustwarp", "udp", &endpoints);
+        let script = rules("rustvpn0", "udp", &endpoints);
         assert_eq!(script.matches("policy drop").count(), 2);
         assert!(script.contains("ip daddr 192.0.2.4 udp dport 2408 accept"));
         assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
-        assert!(script.contains("oifname \"rustwarp\" accept"));
+        assert!(script.contains("oifname \"rustvpn0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
     }
 
@@ -311,8 +338,8 @@ mod tests {
             }
         }
         for request in ["arm wlan0 udp 192.0.2.4:2408", "arm rustwarp tcp 192.0.2.4:2408",
-            "arm rustproton udp peer.example:2408", "arm tunriseup udp 127.0.0.1:53",
-            "arm rustwarp udp [::ffff:192.0.2.4]:2408", "arm rustwarp udp 192.0.2.4:0"] {
+            "arm rustvpn0 udp peer.example:2408", "arm rustvpn0 udp 127.0.0.1:53",
+            "arm rustvpn0 udp [::ffff:192.0.2.4]:2408", "arm rustvpn0 udp 192.0.2.4:0"] {
             assert!(apply(&NoCommands, request).is_err(), "{request}");
         }
     }

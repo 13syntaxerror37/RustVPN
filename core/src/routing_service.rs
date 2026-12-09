@@ -80,19 +80,36 @@ pub fn cleanup() -> Result<(),String> {
     if restored()? { Ok(()) }
     else { Err("systemd-resolved still points to the RustVPN listener after cleanup.".into()) }
 }
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
-    let domains=checked(r,"resolvectl",&["domain"],5)?;
-    for line in domains.lines().filter(|line|line.starts_with("Link ")) {
-        let Some((link,domains))=line.split_once(": ") else {continue;};
-        if !domains.split_whitespace().any(|word|word=="~.") {continue;}
-        return Err(format!("{link} owns a competing catch-all DNS domain (~.)."));
+fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
+    let mut owned = false;
+    for line in domains.lines().filter(|line| line.starts_with("Link ")) {
+        let Some((link, domains)) = line.split_once(": ") else { continue; };
+        if !domains.split_whitespace().any(|domain| domain == "~.") { continue; }
+        let interface = link.rsplit_once(" (").and_then(|(_, name)| name.strip_suffix(')'));
+        if interface != Some(owned_device) {
+            return Err(format!("{link} owns a competing catch-all DNS domain (~.)."));
+        }
+        owned = true;
     }
+    Ok(owned)
+}
+
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
+    catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
     resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
         resolver.probe()?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
+        }
+        // The dedicated tunnel link is ours. Clear its automatic DNS scope
+        // before publishing the loopback forwarder as the sole catch-all.
+        if catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)? {
+            checked(r, "resolvectl", &["revert", choice.device], 5)?;
+            if catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)? {
+                return Err("The tunnel's automatic DNS routing domain could not be cleared.".into());
+            }
         }
         fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e|e.to_string())?;
         if let Ok(existing)=fs::read_to_string(OVERRIDE) {
@@ -141,7 +158,7 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 }
 
 fn remove_orphan_links() -> Result<(), String> {
-    let errors: Vec<_> = ["tunriseup", "rustwarp", "rustproton", "rustmasque"].into_iter()
+    let errors: Vec<_> = [crate::TUNNEL, "tunriseup", "rustwarp", "rustproton", "rustmasque"].into_iter()
         .filter_map(|name| remove_orphan_link(name).err()).collect();
     if errors.is_empty() { Ok(()) } else { Err(errors.join(". ")) }
 }
@@ -209,6 +226,12 @@ pub fn serve() -> Result<(),String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identifies_our_catch_all_without_accepting_other_default_routes() {
+        assert_eq!(catch_all_links("Global: ~.\nLink 10 (rustvpn0): ~.", "rustvpn0"), Ok(true));
+        assert_eq!(catch_all_links("Global: ~.\nLink 2 (wlan0): lan", "rustvpn0"), Ok(false));
+        assert!(catch_all_links("Link 10 (rustvpn0): ~.\nLink 2 (wlan0): ~.", "rustvpn0").is_err());
+    }
     #[test]
     fn metadata_only_selects_supported_dns_modes() {
         assert_eq!(profile_mode("RustVPN Riseup / DNS quad9-h3","RustVPN Riseup"),Some("quad9-h3"));

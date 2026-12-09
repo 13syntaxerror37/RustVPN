@@ -2,7 +2,7 @@
 use crate::{checked, dns, kill_switch, System};
 use std::{fs, net::SocketAddr, path::Path};
 
-pub const DEVICE: &str = "rustmasque";
+pub const DEVICE: &str = crate::TUNNEL;
 const STATUS: &str = "/run/rustvpn-masque";
 
 #[cfg(not(test))]
@@ -10,7 +10,7 @@ mod native {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
         fn rustvpn_masque_endpoint() -> *mut c_char;
-        fn rustvpn_masque_start() -> *mut c_char;
+        fn rustvpn_masque_start(fd: std::ffi::c_int) -> *mut c_char;
         fn rustvpn_masque_stop();
         fn rustvpn_bridge_open(endpoint:*const c_char,cert:*const c_char,iat:*const c_char) -> *mut c_char;
         fn rustvpn_bridge_stop();
@@ -34,7 +34,7 @@ mod native {
         unsafe { take(rustvpn_masque_endpoint()) }.ok_or_else(|| "Could not enroll WARP".to_owned())
     }
     pub fn start() -> Result<(),String> {
-        unsafe { take(rustvpn_masque_start()) }.map_or(Ok(()), Err)
+        unsafe { take(rustvpn_masque_start(crate::attempt::source())) }.map_or(Ok(()), Err)
     }
     pub fn stop() { unsafe { rustvpn_masque_stop() } }
 }
@@ -47,7 +47,7 @@ mod native {
     pub fn close_bridge(){}
 }
 pub fn active() -> Option<(String,String)> {
-    if !Path::new("/sys/class/net/rustmasque").exists() { return None; }
+    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
     let data=fs::read_to_string(STATUS).ok()?;
     let (uuid,mode)=data.trim().split_once(' ')?;
     (crate::valid_uuid(uuid) && (mode=="default" || dns::valid_mode(mode))).then(||(uuid.into(),mode.into()))
@@ -63,7 +63,7 @@ pub fn stop() -> Result<(),String> {
 
 pub fn endpoint()->Result<SocketAddr,String>{
     if kill_switch::armed() && !Path::new("/var/lib/rustvpn/masque.json").exists()
-        && !crate::tunnel_has_ipv4_route(&System,crate::riseup::IFACE) {
+        && crate::openvpn::active().is_none() {
         return Err(crate::NEEDS_ENROLLMENT_ROUTE.into());
     }
     let peer=native::endpoint()?;
@@ -78,11 +78,14 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System,None)?;
-    if Path::new("/sys/class/net/rustmasque").exists(){return Err("MASQUE interface already exists.".into());}
+    if Path::new("/sys/class/net").join(DEVICE).exists(){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
+    crate::attempt::check()?;
     native::start()?;
     let result=(|| {
+        crate::attempt::check()?;
+        checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN MASQUE"], 4)?;
         if !crate::tunnel_has_ipv4_route(&System,DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
         let v6=checked(&System,"ip",&["-6","route","get","2620:fe::fe"],4)?;
         if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|p|p==("dev",DEVICE)){
@@ -92,7 +95,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
             checked(&System,"resolvectl",&["dns",DEVICE,"1.1.1.1","2606:4700:4700::1111"],5)?;
             checked(&System,"resolvectl",&["domain",DEVICE,"~."],5)?;
         }
-        let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface","if!rustmasque","--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
+        let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
         if !trace.lines().any(|l|matches!(l,"warp=on"|"warp=plus")) { return Err("WARP egress verification failed.".into()); }
         let uuid=fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e|e.to_string())?;
         fs::write(STATUS,format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
