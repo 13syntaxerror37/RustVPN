@@ -105,7 +105,6 @@ int rustvpnOpenVpn3Client() {
         config.connTimeout = 30;
         config.dco = true;
         config.compressionMode = "no";
-        config.tlsVersionMinOverride = "1.2";
         config.googleDnsFallback = false;
         config.generateTunBuilderCaptureEvent = true;
         Client client;

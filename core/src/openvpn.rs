@@ -94,7 +94,7 @@ pub fn start(request: &str) -> Result<(), String> {
     let cert = credentials(client)?;
     let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
-    let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
+    let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
     for endpoint in endpoints {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));

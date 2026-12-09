@@ -50,7 +50,7 @@ for _ in $(seq 1 30); do
 done
 
 {
-    printf '%s\n' client 'dev rustvpn0' 'dev-type tun' nobind 'remote-cert-tls server'         'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
+    printf '%s\n' client 'dev rustvpn0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
     for item in ca:ca.crt cert:client.crt key:client.key; do
         printf '<%s>\n' "${item%%:*}"
         cat "$work/${item#*:}"
