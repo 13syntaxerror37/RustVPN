@@ -9,15 +9,26 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL 3 REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.88)
+find_path(ASIO_INCLUDE_DIR NAMES asio.hpp)
+if(NOT ASIO_INCLUDE_DIR)
+    message(FATAL_ERROR
+        "OpenVPN 3 Core requires the standalone Asio headers (asio.hpp).\n"
+        "  CachyOS or Arch Linux: sudo pacman -S --needed asio\n"
+        "  Debian or Ubuntu: sudo apt install libasio-dev\n"
+        "Install the package, then rerun the build.")
+endif()
 # Use the upstream release snapshot by default. Overrides are supplied
 # by the unprivileged installer before the service executable is installed.
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 include(FetchContent)
 set(RUSTVPN_OPENVPN3_REV "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef" CACHE STRING "OpenVPN 3 Core source revision")
-FetchContent_Declare(openvpn3 URL "https://github.com/OpenVPN/openvpn3/archive/${RUSTVPN_OPENVPN3_REV}.tar.gz")
-FetchContent_GetProperties(openvpn3)
-if(NOT openvpn3_POPULATED)
-    FetchContent_Populate(openvpn3)
-endif()
+# RustVPN defines its own target and only needs the upstream source tree.
+FetchContent_Declare(openvpn3
+    URL "https://github.com/OpenVPN/openvpn3/archive/${RUSTVPN_OPENVPN3_REV}.tar.gz"
+    SOURCE_SUBDIR rustvpn-source-only)
+FetchContent_MakeAvailable(openvpn3)
 list(PREPEND CMAKE_MODULE_PATH "${openvpn3_SOURCE_DIR}/cmake")
 include("${openvpn3_SOURCE_DIR}/cmake/findcoredeps.cmake")
 add_library(rustvpn_openvpn3 STATIC ui/openvpn3.cpp)

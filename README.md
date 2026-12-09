@@ -33,6 +33,8 @@ You can toggle the kill switch on a connected tunnel. When you enable it offline
 
 ### Troubleshooting
 
+If CMake reports missing Asio headers or `ASIO_INCLUDE_DIR`, install standalone Asio with `sudo pacman -S --needed asio` on CachyOS or Arch, or `sudo apt install libasio-dev` on Debian or Ubuntu. Rerun `./install.sh` from the same checkout.
+
 Open **Logs** in the tray menu for desktop diagnostics. For service errors use:
 
 ```sh
