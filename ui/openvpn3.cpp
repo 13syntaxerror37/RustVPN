@@ -3,6 +3,7 @@
 #define OPENVPN_USE_SITNL
 #include <client/ovpncli.cpp>
 #include <openvpn/tun/builder/capture.hpp>
+#include <openvpn/common/stop.hpp>
 
 #include <atomic>
 #include <csignal>
@@ -23,12 +24,12 @@ std::atomic_bool stopping = false;
 
 class Client final : public OpenVPNClient {
     std::vector<std::string> dnsServers;
+    openvpn::Stop &shutdown;
 
 public:
+    explicit Client(openvpn::Stop &signal) : shutdown(signal) {}
     bool pause_on_connection_timeout() override { return false; }
-    void clock_tick() override {
-        if (stopping) stop();
-    }
+    openvpn::Stop *get_async_stop() override { return &shutdown; }
     void acc_event(const AppCustomControlMessageEvent &) override {}
     void external_pki_cert_request(ExternalPKICertRequest &request) override { request.error = true; }
     void external_pki_sign_request(ExternalPKISignRequest &request) override { request.error = true; }
@@ -58,7 +59,7 @@ public:
             const auto session = connection_info();
             if (session.tunName != "rustvpn0") {
                 std::cerr << "OpenVPN 3 created an unexpected tunnel interface\n";
-                stopping = 1;
+                shutdown.stop();
                 return;
             }
             std::ofstream ready(pendingPath);
@@ -67,7 +68,7 @@ public:
             if (dnsServers.empty() && !session.gw4.empty()) ready << session.gw4 << '\n';
             else for (const auto &server : dnsServers) ready << server << '\n';
             ready.close();
-            if (!ready || std::rename(pendingPath, readyPath) != 0) stopping = 1;
+            if (!ready || std::rename(pendingPath, readyPath) != 0) shutdown.stop();
         }
         if (event.name == "DISCONNECTED" || event.fatal) std::remove(readyPath);
     }
@@ -84,15 +85,6 @@ int rustvpnOpenVpn3Client() {
     sigaddset(&signals, SIGTERM);
     sigaddset(&signals, SIGINT);
     if (pthread_sigmask(SIG_BLOCK, &signals, nullptr) != 0) return 1;
-    const std::jthread signalsWorker([signals](std::stop_token stop) {
-        const timespec wait{0, 200000000};
-        while (!stop.stop_requested()) {
-            if (sigtimedwait(&signals, nullptr, &wait) > 0) {
-                stopping = true;
-                break;
-            }
-        }
-    });
     try {
         Config config;
         for (std::string line; std::getline(std::cin, line);) {
@@ -101,18 +93,28 @@ int rustvpnOpenVpn3Client() {
         }
         if (stopping || config.content.empty()) return 1;
         config.guiVersion = "RustVPN";
-        config.clockTickMS = 250;
         config.connTimeout = 30;
         config.dco = true;
         config.compressionMode = "no";
         config.googleDnsFallback = false;
         config.generateTunBuilderCaptureEvent = true;
-        Client client;
+        openvpn::Stop shutdown;
+        Client client(shutdown);
         const auto evaluation = client.eval_config(config);
         if (evaluation.error || !evaluation.autologin) {
             std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
             return 1;
         }
+        const std::jthread signalsWorker([signals, &shutdown](std::stop_token stop) {
+            const timespec wait{0, 200000000};
+            while (!stop.stop_requested()) {
+                if (sigtimedwait(&signals, nullptr, &wait) > 0) {
+                    stopping = true;
+                    shutdown.stop();
+                    break;
+                }
+            }
+        });
         const auto result = client.connect();
         std::remove(readyPath);
         if (result.error && !stopping)

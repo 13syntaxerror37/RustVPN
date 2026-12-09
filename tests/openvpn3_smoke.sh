@@ -84,11 +84,19 @@ for _ in $(seq 1 30); do
     sleep .1
 done
 if kill -0 "$client" 2>/dev/null; then
+    stage=graceful-stop-timeout
     failure
     exit 1
 fi
-wait "$client"
-client=
+if wait "$client"; then
+    client=
+else
+    status=$?
+    client=
+    stage="graceful-stop-exit-$status"
+    failure
+    exit 1
+fi
 stage=normal-route-restored
 test ! -e /sys/class/net/rustvpn0
 ip route get 198.51.100.1 | grep -F 'dev smoke-in'
