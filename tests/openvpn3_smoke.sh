@@ -1,0 +1,77 @@
+#!/bin/bash
+# Run inside a disposable mount and network namespace, as root.
+set -euo pipefail
+binary=$1
+mount -t tmpfs tmpfs /run
+mount -t sysfs sysfs /sys
+mkdir -m 0700 /run/rustvpn-openvpn
+work=$(mktemp -d)
+client=
+server=
+cleanup() {
+    [[ -z $client ]] || kill "$client" 2>/dev/null || :
+    [[ -z $server ]] || kill "$server" 2>/dev/null || :
+    if [[ -n $client ]]; then wait "$client" 2>/dev/null || :; fi
+    if [[ -n $server ]]; then wait "$server" 2>/dev/null || :; fi
+    ip netns delete rustvpn-smoke 2>/dev/null || :
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'cat "$work/client.log" "$work/server.log" 2>/dev/null || :' ERR
+
+ip netns add rustvpn-smoke
+ip link add smoke-in type veth peer name smoke-out
+ip link set smoke-out netns rustvpn-smoke
+ip addr add 192.0.2.2/30 dev smoke-in
+ip link set smoke-in up
+ip link set lo up
+ip route add default via 192.0.2.1
+ip -n rustvpn-smoke addr add 192.0.2.1/30 dev smoke-out
+ip -n rustvpn-smoke link set smoke-out up
+ip -n rustvpn-smoke link set lo up
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1     -subj /CN=RustVPN-Smoke-CA -addext 'basicConstraints=critical,CA:true'     -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
+for peer in server client; do
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes         -subj "/CN=$peer" -keyout "$work/$peer.key" -out "$work/$peer.csr" 2>/dev/null
+    printf 'basicConstraints=CA:false\nkeyUsage=digitalSignature\nextendedKeyUsage=%sAuth\n' "$peer" > "$work/$peer.ext"
+    openssl x509 -req -in "$work/$peer.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key"         -CAcreateserial -days 1 -extfile "$work/$peer.ext" -out "$work/$peer.crt" 2>/dev/null
+done
+
+ip netns exec rustvpn-smoke openvpn --local 192.0.2.1 --proto udp4 --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
+server=$!
+for _ in $(seq 1 30); do
+    if grep -q 'Initialization Sequence Completed' "$work/server.log"; then break; fi
+    kill -0 "$server"
+    sleep .1
+done
+
+{
+    printf '%s\n' client 'dev rustvpn0' 'dev-type tun' nobind 'remote-cert-tls server'         'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
+    for item in ca:ca.crt cert:client.crt key:client.key; do
+        printf '<%s>\n' "${item%%:*}"
+        cat "$work/${item#*:}"
+        printf '</%s>\n' "${item%%:*}"
+    done
+} > "$work/client.ovpn"
+"$binary" --openvpn3-client < "$work/client.ovpn" > "$work/client.log" 2>&1 &
+client=$!
+for _ in $(seq 1 100); do
+    if [[ -e /run/rustvpn-openvpn/core-ready ]]; then break; fi
+    kill -0 "$client"
+    sleep .1
+done
+grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready
+ip route get 198.51.100.1 | grep -F 'dev rustvpn0'
+kill -TERM "$client"
+for _ in $(seq 1 30); do
+    if ! kill -0 "$client" 2>/dev/null; then break; fi
+    sleep .1
+done
+if kill -0 "$client" 2>/dev/null; then
+    echo 'OpenVPN 3 did not stop after SIGTERM' >&2
+    exit 1
+fi
+wait "$client"
+client=
+test ! -e /sys/class/net/rustvpn0
+ip route get 198.51.100.1 | grep -F 'dev smoke-in'

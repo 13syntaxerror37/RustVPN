@@ -6,7 +6,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     outputs:
-      compiler-error: ${{ steps.compile.outputs.error }}
+      compiler-error: ${{ steps.compile.outputs.error || steps.openvpn-smoke.outputs.error }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev liblz4-dev libjsoncpp-dev libnl-genl-3-dev
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev liblz4-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib
@@ -77,6 +77,16 @@ jobs:
           test -z "$(nft list tables)"
           ip route get 1.1.1.1 | grep -F 'dev rustvpn-uplink'
           RECOVERY
+      - name: Exercise the embedded OpenVPN 3 engine
+        id: openvpn-smoke
+        run: |
+          set +e
+          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/rustvpn" 2>&1 | tee openvpn-smoke.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf 'error=%s\n' "$(awk '/profile rejected|unexpected tunnel|OpenVPN 3 connection failed|ERROR:|No such|failed|Operation not permitted/ {print; exit}' openvpn-smoke.log | cut -c1-140)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
       - name: Save resolved dependency files
         if: always()
         uses: actions/upload-artifact@v4
