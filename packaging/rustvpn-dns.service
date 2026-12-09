@@ -1,5 +1,5 @@
 [Unit]
-Description=RustVPN DNS and Riseup IPv6 routing
+Description=RustVPN tunnel, DNS and firewall service
 After=nftables.service
 Before=network-pre.target NetworkManager.service
 Wants=network-pre.target

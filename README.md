@@ -13,13 +13,13 @@ A Linux desktop VPN with a native Qt window and tray controls. Pick a provider, 
 On CachyOS or Arch, install the build and runtime packages from your distribution:
 
 ```sh
-sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl libnm glib2-devel networkmanager networkmanager-openvpn openvpn nftables iproute2 iputils
+sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl libnm glib2-devel networkmanager openvpn nftables iproute2 iputils
 ./install.sh
 ```
 
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install its system service, and adds RustVPN to your application menu. The service authorizes firewall and transport requests from the installing account. Run the same installer to update after disconnecting and releasing the firewall.
 
-Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo, Go 1.25.5+ with cgo, CMake, libcurl, OpenSSL 3, libnm 1.40+, GLib/GIO, NetworkManager, and systemd 252+. The first build downloads Go modules. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
+Other Linux distributions need OpenVPN 2.6+ for Riseup and Qt Widgets 6.4+, Rust/Cargo, Go 1.25.5+ with cgo, CMake, libcurl, OpenSSL 3, libnm 1.40+, GLib/GIO, NetworkManager, and systemd 252+. The first build downloads Go modules. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
 
 ### DNS and IPv6
 
@@ -39,7 +39,7 @@ Open **Logs** in the tray menu for desktop diagnostics. For service errors use:
 journalctl -b -u rustvpn-dns.service --no-pager
 ```
 
-WARP uses an unofficial enrollment API that Cloudflare can change. MASQUE uses the usque protocol library linked into the service executable. Riseup uses NetworkManager’s OpenVPN plugin to activate the system OpenVPN binary and manage profile routes and pushed DNS. Its obfs4 client is linked into the same executable.
+WARP uses an unofficial enrollment API that Cloudflare can change. MASQUE uses the usque protocol library linked into the service executable. The RustVPN service starts and supervises the system OpenVPN executable for Riseup. OpenVPN installs the IPv4 routes and the service handles IPv6 protection and DNS. The obfs4 client is linked into the service. Cloudflare and Proton WireGuard still use NetworkManager.
 
 ### Uninstall or reset
 

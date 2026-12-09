@@ -1,6 +1,6 @@
 //! A temporary IPv6 block for app-managed Riseup connections.
 use crate::{checked, nm_profiles, riseup, Profile, Runner, System};
-use std::{fs, io::ErrorKind, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{fs, io::ErrorKind, time::{SystemTime, UNIX_EPOCH}};
 
 const STATUS: &str = "/run/rustvpn-riseup-ipv6";
 const TABLE: &str = "rustvpn_ipv6";
@@ -16,9 +16,6 @@ const RULES: &str = r#"table ip6 rustvpn_ipv6 {
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-pub(crate) fn pending_name(name: &str) -> String {
-    format!("{name}{PENDING}{}", now() + LEASE)
 }
 fn pending(name: &str) -> Option<(&str, u64)> {
     let (base, deadline) = name.rsplit_once(PENDING)?;
@@ -84,6 +81,9 @@ pub(crate) fn clear_confirmation() -> Result<(), String> {
     }
 }
 pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
+    static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _update = UPDATE.lock().map_err(|_| "IPv6 firewall update lock failed")?;
+    if uuids.is_empty() && crate::openvpn::ipv6_lease() { return Ok(()); }
     let blocked = !uuids.is_empty();
     let present = installed(r)?;
     if blocked && !present {
@@ -110,14 +110,6 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
 pub(crate) fn confirmed(uuid: &str) -> bool {
     fs::read_to_string(STATUS).is_ok_and(|data| data.lines().any(|line| line == uuid))
 }
-pub(crate) fn wait(uuid: &str) -> Result<(), String> {
-    for _ in 0..60 {
-        if confirmed(uuid) { return Ok(()); }
-        thread::sleep(Duration::from_millis(50));
-    }
-    Err("RustVPN could not enable IPv6 protection. See journalctl -u rustvpn-dns.service.".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

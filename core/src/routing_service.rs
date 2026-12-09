@@ -30,8 +30,13 @@ pub(crate) fn matches_name(name:&str,base:&str) -> bool {
         profile_mode(name,base).is_some()
 }
 fn selected(r: &System, profiles: &[Profile]) -> Result<Option<Selection>,String> {
-    let mut selected=crate::masque::active().filter(|(_,mode)|mode!="default")
-        .map(|(uuid,mode)|Selection{uuid,mode,device:crate::masque::DEVICE});
+    let mut selected = [(crate::masque::active(), crate::masque::DEVICE),
+        (crate::openvpn::active(), crate::riseup::IFACE)]
+        .into_iter().find_map(|(session, device)| {
+            let (uuid, mode) = session?;
+            (mode != "default" && crate::tunnel_has_ipv4_route(r, device))
+                .then_some(Selection { uuid, mode, device })
+        });
     for profile in profiles {
         // NetworkManager can retain the activation-time ID after a temporary profile is renamed.
         let current;
@@ -134,6 +139,7 @@ pub fn serve() -> Result<(),String> {
     let r=System;
     crate::masque::close_bridge();
     crate::masque::stop()?;
+    crate::openvpn::stop()?;
     ipv6::clear_confirmation()?;
     cleanup()?;
     let resolver=dns::Forwarder::start()?;
@@ -144,6 +150,7 @@ pub fn serve() -> Result<(),String> {
         let mut previous_error=String::new();
         let mut guard_error=String::new();
         while !STOP.load(Ordering::Relaxed) {
+            crate::openvpn::reap()?;
             let profiles=crate::profiles(&r);
             let guard=profiles.as_ref().map_err(|error|error.clone())
                 .and_then(|profiles|ipv6::requested(&r,profiles))
@@ -186,6 +193,7 @@ pub fn serve() -> Result<(),String> {
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { kill_switch::stop(handle); }
+    crate::openvpn::stop()?;
     crate::masque::close_bridge();
     crate::masque::stop()?;
     resolver.clear();

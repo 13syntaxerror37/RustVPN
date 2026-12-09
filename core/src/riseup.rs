@@ -82,6 +82,12 @@ pub fn rename_profile<R:Runner>(r:&R)->Result<(),String> {
     Ok(())
 }
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
+    if let Some((uuid, _)) = crate::openvpn::active() {
+        if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(r, IFACE) {
+            return Ok((State::Connected,offload(r)));
+        }
+        return Ok((State::Connecting,"Waiting for the OpenVPN route.".into()));
+    }
     if let Some(uuid)=own_uuid() {
         if let Ok(text)=checked(r,"nmcli", &["--escape","no","--get-values", "connection.id,vpn.service-type,GENERAL.STATE",
             "connection","show","uuid",&uuid],5) {
@@ -202,21 +208,17 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     results
 }
 fn escape_data(value: &str) -> String { value.replace('\\', "\\\\").replace(',', "\\,") }
-fn vpn_data(list: &[(Gateway, Option<f64>)], ca: &str, pem: &str, protocol: &str) -> String {
-    let remotes = list.iter().flat_map(|(g,_)| g.ports.iter().map(move |p| format!("{}:{p}",g.ip)))
-        .collect::<Vec<_>>().join(" ");
-    let values = [("connection-type","tls"),("ca",ca),("cert",pem),("key",pem),
-        ("dev",IFACE),("dev-type","tun"),("proto-tcp",if protocol=="tcp" {"yes"} else {"no"}),("allow-compression","no"),
-        ("cipher","AES-256-GCM"),("data-ciphers","AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"),
-        ("remote-cert-tls","server"),("tls-version-min","1.2"),
-        ("remote-random","no"),("remote",remotes.as_str()),("connect-timeout","10"),
-        ("ping","10"),("ping-restart","30")];
-    values.iter().map(|(key,value)| format!("{key}={}",escape_data(value))).collect::<Vec<_>>().join(",")
-}
 fn download<R: Runner>(r: &R, url: &str) -> Result<String, String> {
-    checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
+    let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
         "--proto", "=https", "--tlsv1.2", "--connect-timeout", "5", "--max-time", "25",
-        "--max-filesize", "65536", url], 28)
+        "--max-filesize", "65536", url], 28);
+    match fetch() {
+        Err(e) if e.contains("Resolving timed out") || e.contains("Could not resolve host")=>{
+            crate::diagnostic("WARN",&format!("Riseup HTTPS {url}: DNS lookup failed; retrying once."));
+            fetch()
+        }
+        result=>result
+    }.map_err(|e|format!("Riseup HTTPS {url}: {e}"))
 }
 fn validate_client<R: Runner>(r: &R, pem: &str) -> Result<(), String> {
     // Riseup deliberately uses different CAs for client and server certificates.
@@ -321,7 +323,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     struct BridgeLease(bool);
     impl Drop for BridgeLease {fn drop(&mut self){if self.0 {let _=crate::kill_switch::request("bridge-stop");}}}
     let mut lease=BridgeLease(false);
-    let data=if protocol=="obfs4" {
+    let endpoints=if protocol=="obfs4" {
         let mut selected=None;
         let mut last_error=String::from("No usable bridge advertised");
         for (gateway,port) in ranked.iter().flat_map(|(g,_)|g.ports.iter().map(move |p|(g,*p))).take(6) {
@@ -333,61 +335,38 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
                 Err(error)=>{crate::diagnostic("WARN",&format!("Bridge {remote}: {error}"));last_error=error;}
             }
         }
-        let gateway=selected.ok_or(last_error)?;
+        selected.ok_or(last_error)?;
         lease.0=true;
-        let port=fs::read_to_string("/run/rustvpn-bridge").map_err(|e|e.to_string())?.parse::<u16>().map_err(|_|"Invalid bridge port")?;
-        let mut local=gateway.clone();local.ip=Ipv4Addr::LOCALHOST;local.ports=vec![port];
-        vpn_data(&[(local,None)],user::text(&ca)?,user::text(&pem)?,"tcp")
-    } else {vpn_data(&ranked,user::text(&ca)?,user::text(&pem)?,protocol)};
-    let existing = own_uuid().filter(|id| matches_identity(r, id));
-    let uuid = if let Some(id) = existing.as_ref() { id.clone() }
-        else { fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| e.to_string())?.trim().to_string() };
-    if !crate::valid_uuid(&uuid) { return Err("Could not obtain a valid connection UUID".into()); }
-    let username = checked(r, "id", &["-un"], 5)?;
-    let permissions = nm_permissions(&username)?;
-    let name=crate::routing_service::profile_name(NAME,mode);
-    let pending=crate::ipv6::pending_name(&name);
-    let mut args = if existing.is_some() { vec!["connection","modify","--temporary","uuid",&uuid,"connection.id",&pending] }
-        else { vec!["connection","add","save","no","type","vpn","vpn-type","openvpn",
-            "connection.uuid",&uuid,"connection.id",&pending] };
-    let ignore_dns=if mode.is_some() {"yes"} else {"no"};
-    args.extend_from_slice(&["connection.permissions",&permissions,"connection.autoconnect","no",
-        "vpn.data",&data,"ipv4.method","auto","ipv4.never-default","no",
-        "ipv4.ignore-auto-dns",ignore_dns,"ipv4.dns-priority","-50","ipv6.method","disabled"]);
-    let domain=if mode.is_some() {""} else {"~."};
-    args.extend_from_slice(&["ipv4.dns-search",domain]);
-    if existing.is_some() { args.extend_from_slice(&["ipv4.dns","","ipv6.dns","","ipv6.dns-search","","connection.dns-over-tls","default"]); }
-    checked(r, "nmcli", &args, 30)?;
-    let activation=(|| {
-        user::write_private(&profile_file()?, uuid.as_bytes())?;
-        crate::ensure_nm_clear(r, Some(&uuid))?;
-        if protocol!="obfs4" {
-            let endpoints: Vec<_> = ranked.iter().flat_map(|(gateway, _)| gateway.ports.iter().map(move |port|
-                std::net::SocketAddr::from((gateway.ip, *port)))).collect();
-            crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
-        }
-        crate::ipv6::wait(&uuid)?;
-        crate::activate_nm(r,&uuid)?;
-        crate::ipv6::wait(&uuid)
-    })();
-    if activation.is_err() {
-        if let Err(error)=checked(r,"nmcli",&["--wait","15","connection","down","uuid",&uuid],17) {
-            crate::diagnostic("WARN",&format!("Riseup activation cleanup: {error}"));
-        }
+        let port=fs::read_to_string("/run/rustvpn-bridge").map_err(|e| e.to_string())?
+            .parse::<u16>().map_err(|_| "Invalid bridge port")?;
+        vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
+    } else {
+        let endpoints: Vec<_> = ranked.iter().flat_map(|(gateway, _)| gateway.ports.iter()
+            .map(move |port| std::net::SocketAddr::from((gateway.ip, *port)))).collect();
+        crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
+        endpoints
+    };
+    let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+    let encode = |path: &std::path::Path| fs::read(path).map(|bytes| {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    }).map_err(|error| format!("Could not read Riseup credentials: {error}"));
+    let ca = encode(&ca)?;
+    let client = encode(&pem)?;
+    let mode = mode.unwrap_or("default");
+    let transport = if protocol == "obfs4" { "bridge" } else { "udp" };
+    if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {transport} {remotes} {ca} {client}")) {
+        crate::kill_switch::after_disconnect()?;
+        return Err(error);
     }
-    let clear_lease=checked(r,"nmcli",&["connection","modify","--temporary","uuid",&uuid,"connection.id",&name],15);
-    activation?;
-    if let Err(error)=clear_lease {
-        crate::diagnostic("WARN",&format!("The Riseup IPv6 lease will expire automatically: {error}"));
-    }
-    if !crate::wait_for_ipv4_route(r, IFACE) {
-        let _ = disconnect(r);
-        return Err("The system IPv4 route did not switch to Riseup.".into());
-    }
+    let (uuid, _) = crate::openvpn::active().ok_or("OpenVPN stopped during activation.")?;
     lease.0=false;
     Ok((format!("VPN activated. First ranked gateway: {} ({}).",ranked[0].0.host,ranked[0].0.ip), uuid))
 }
 pub fn disconnect<R: Runner>(r: &R) -> Result<String, String> {
+    if crate::openvpn::active().is_some() {
+        crate::kill_switch::request("openvpn-stop")?;
+        return Ok("Riseup OpenVPN disconnected.".into());
+    }
     let uuid = own_uuid().ok_or("No app-managed NetworkManager connection exists yet")?;
     if !matches_identity(r, &uuid) { return Err("The cached profile is missing or is not this app's VPN. No connection was changed.".into()); }
     checked(r, "nmcli", &["--wait","15","connection","down","uuid",&uuid],20)?;
@@ -425,17 +404,6 @@ mod tests {
         for invalid in ["", "someone:", "one,user:two", "one\ntwo", "one\\two"] {
             assert!(nm_permissions(invalid).is_err());
         }
-    }
-    #[test] fn nm_profile_keeps_udp_aead_and_owned_interface() {
-        let g = gateways(&metadata("199.58.83.11", "udp"), "mtl", "udp").unwrap().remove(0);
-        let data = vpn_data(&[(g, Some(20.0))], "/tmp/ca.pem", "/tmp/client.pem","udp");
-        assert!(data.contains("proto-tcp=no"));
-        assert!(data.contains("allow-compression=no"));
-        assert!(data.contains("remote-cert-tls=server"));
-        assert!(data.contains("dev=tunriseup"));
-        assert!(data.contains("remote=199.58.83.11:1194 199.58.83.11:53 199.58.83.11:80"));
-        assert_eq!(phase("activated"), State::Connected);
-        assert_eq!(phase("--"), State::Disconnected);
     }
     #[test] fn pending_and_unknown_states_are_never_connected() {
         for raw in ["activating","deactivating","deactivated","--","unexpected"] {

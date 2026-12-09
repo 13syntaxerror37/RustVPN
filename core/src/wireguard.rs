@@ -63,10 +63,15 @@ pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
 
 /// Enroll after the user accepts the provider's terms in the GUI.
 pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
-    let _lock = user::lock()?;
+    if Provider::Warp.config_path()?.is_file(){return Ok("Saved WARP profile is ready.".into());}
+    if crate::kill_switch::armed(){return Err(crate::NEEDS_ENROLLMENT_ROUTE.into());}
+    crate::ensure_nm_clear(r,None)?;
+    enroll_warp_on_route(r)
+}
+pub(crate) fn enroll_warp_on_route<R:Runner>(r:&R)->Result<String,String>{
+    let _lock=user::lock()?;
     let profile = Provider::Warp.config_path()?;
     if profile.is_file() { return Ok("Saved WARP profile is ready.".into()); }
-    crate::ensure_nm_clear(r, None)?;
     crate::ensure_other_vpn_idle()?;
     if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
 

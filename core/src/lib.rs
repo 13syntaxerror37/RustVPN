@@ -7,6 +7,7 @@ mod routing_service;
 mod ipv6;
 mod kill_switch;
 mod masque;
+mod openvpn;
 mod user;
 mod legacy;
 mod wireguard;
@@ -173,7 +174,12 @@ fn profiles<R: Runner>(runner: &R) -> Result<Vec<Profile>, String> {
 fn nm_profiles<R: Runner>(runner: &R, active_only: bool) -> Result<Vec<Profile>, String> {
     let mut args = vec!["--terse", "--escape", "yes", "--fields", "UUID,NAME,TYPE", "connection", "show"];
     if active_only { args.push("--active"); }
-    let text = checked(runner, "nmcli", &args, SHORT)?;
+    let text = match checked(runner, "nmcli", &args, SHORT) {
+        Ok(text) => text,
+        Err(error) if error == "nmcli is not installed" || error.contains("NetworkManager is not running") =>
+            return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     Ok(text.lines().filter_map(|line| {
         let v = fields(line);
         if v.len() == 3 && ["vpn", "wireguard"].contains(&v[2].as_str()) && valid_uuid(&v[0]) {
@@ -256,6 +262,7 @@ fn activate_nm<R: Runner>(r: &R, uuid: &str) -> Result<(), String> {
 
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
+        if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
         let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
         let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
         let (mode, guard)=match dns.split_once('/') {
@@ -338,6 +345,31 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
+const NEEDS_ENROLLMENT_ROUTE:&str="WARP enrollment needs a protected internet connection.";
+
+fn enroll_over_riseup<R:Runner+Sync>(r:&R,protocol:&str)->Result<String,String>{
+    if !matches!(protocol,"wireguard"|"masque") || !kill_switch::locked() || !kill_switch::armed(){
+        return Err("Guarded WARP enrollment requires an active kill switch.".into());
+    }
+    ensure_other_vpn_idle()?;
+    ensure_nm_clear(r,None)?;
+    if masque::active().is_some(){return Err("Disconnect MASQUE before enrollment.".into());}
+    diagnostic("INFO","WARP enrollment: opening a guarded Riseup UDP tunnel using saved credentials.");
+    let tunnel=riseup::connect(r,"auto","udp",None,true);
+    if let Err(error)=tunnel {
+        kill_switch::after_disconnect()?;
+        return Err(format!("Could not open the enrollment tunnel: {error}"));
+    }
+    let result=if protocol=="masque" {kill_switch::request("masque-prepare")}
+        else {wireguard::enroll_warp_on_route(r).map(drop)};
+    let disconnected=riseup::disconnect(r);
+    let locked=kill_switch::after_disconnect();
+    locked?;
+    disconnected?;
+    result?;
+    Ok(success("WARP registration saved. Enrollment tunnel closed and offline block restored."))
+}
+
 fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
@@ -371,6 +403,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_on" => enable_lock(runner,arg1,arg2),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
+        "warp_enroll_guarded" => enroll_over_riseup(runner,arg1),
         "warp_enroll" => wireguard::enroll_warp(runner).map(|s|success(&s)),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
@@ -388,6 +421,7 @@ pub extern "C" fn rustvpn_headless() -> i32 {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let result = (|| match args.first().map(String::as_str) {
             Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
+            Some("--openvpn-dns") if crate::user::uid()==0 => openvpn::configure_dns().map(|_|String::new()),
             Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         })();

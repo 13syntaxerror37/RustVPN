@@ -713,7 +713,7 @@ private:
             defaultDns() && online && !systemRoute?QStringLiteral("VPN Default"):QStringLiteral("System DNS");
         const auto preferredDns=dnsChoices.value(dnsProvider)->choice->accessibleName();
         endpoint->setText(QStringLiteral("%1 • %2").arg(providerTitle(),preferredDns));
-        endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the NetworkManager VPN profile."):
+        endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the VPN provider."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
         tray->setToolTip(QStringLiteral("RustVPN · ")+text); trayAction->setText(engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
@@ -796,15 +796,23 @@ private:
         elapsed.start();
         background([action,a,b]{return invoke(action,a,b);},[this,action,a,elapsed](const QJsonObject &reply){
             operationBusy=false; ++generation;
-            if(action==QStringLiteral("warp_enroll")) enrollingWarp=false;
+            if(action.startsWith(QStringLiteral("warp_enroll"))) enrollingWarp=false;
             const auto message=reply.value(QStringLiteral("message")).toString();
             if(!reply.value(QStringLiteral("ok")).toBool()) {
                 qWarning().noquote()<<action<<"failed after"<<elapsed.elapsed()<<"ms";
                 intent=Intent::None;
+                if (message==QStringLiteral("WARP enrollment needs a protected internet connection.") &&
+                    (action==QStringLiteral("warp_enroll") || action==QStringLiteral("connect")) &&
+                    QMessageBox::question(this,QStringLiteral("Register Cloudflare WARP"),
+                        QStringLiteral("Use a temporary Riseup UDP connection to register WARP with the kill switch on? This requires saved Riseup credentials."),QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)==QMessageBox::Yes) {
+                    enrollingWarp=true;
+                    run(QStringLiteral("warp_enroll_guarded"),usingMasque()?QStringLiteral("masque"):QStringLiteral("wireguard"),{});
+                    return;
+                }
                 error(action+QStringLiteral(": ")+message);
             }
             else {
-                if(action==QStringLiteral("warp_enroll") || (action==QStringLiteral("wireguard_import") && a==QStringLiteral("warp"))) {
+                if(action.startsWith(QStringLiteral("warp_enroll")) || (action==QStringLiteral("wireguard_import") && a==QStringLiteral("warp"))) {
                     toggleVpn(true);
                     return;
                 }
@@ -887,7 +895,7 @@ static void importPreferences() {
     }
 }
 int main(int argc,char **argv) {
-    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall"))) return rustvpn_headless();
+    if(argc>1 && (!std::strcmp(argv[1],"--openvpn-dns") || !std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall"))) return rustvpn_headless();
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));

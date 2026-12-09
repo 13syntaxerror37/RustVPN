@@ -62,6 +62,10 @@ pub fn stop() -> Result<(),String> {
 }
 
 pub fn endpoint()->Result<SocketAddr,String>{
+    if kill_switch::armed() && !Path::new("/var/lib/rustvpn/masque.json").exists()
+        && !crate::tunnel_has_ipv4_route(&System,crate::riseup::IFACE) {
+        return Err(crate::NEEDS_ENROLLMENT_ROUTE.into());
+    }
     let peer=native::endpoint()?;
     if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
     peer.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
