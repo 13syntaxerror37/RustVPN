@@ -20,10 +20,18 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev liblz4-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib
+      - name: Verify pinned installer engine selection
+        run: |
+          mkdir -p build
+          rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
+          ./build/engine-versions --pinned
+          ./build/engine-versions --pinned
+          test -s build/engines.json
+          test -s build/engines.cmake
       - name: Build Qt application
         id: compile
         run: |
@@ -96,6 +104,18 @@ jobs:
             Cargo.lock
             build/masque/go.mod
             build/masque/go.sum
+  arch-openssl:
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - name: Install current Arch build dependencies
+        run: pacman -Syu --noconfirm --needed git rust go cmake pkgconf qt6-base curl openssl asio jsoncpp libnl
+      - uses: actions/checkout@v4
+      - name: Compile with Arch's OpenSSL
+        run: |
+          openssl version
+          cmake -Werror=dev -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target rustvpn_openvpn3 doh_native --parallel 2
   diagnostic:
     needs: linux
     if: failure() && needs.linux.outputs.compiler-error != ''

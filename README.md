@@ -13,13 +13,13 @@ A Linux desktop VPN with a native Qt window and tray controls. Pick a provider, 
 On CachyOS or Arch, install the build and runtime packages from your distribution:
 
 ```sh
-sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl asio lz4 jsoncpp libnl python nftables iproute2 iputils
+sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl asio jsoncpp libnl nftables iproute2 iputils
 ./install.sh
 ```
 
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install its system service, and adds RustVPN to your application menu. The service authorizes firewall and transport requests from the installing account. Run the same installer to update after disconnecting and releasing the firewall.
 
-Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3, standalone Asio, LZ4, JsonCpp, libnl-genl, Python 3 for the installer, and systemd 252+. The first build downloads Rust crates and Go modules. Later installs reuse the build output. Run `./build.sh --test` to run Rust tests alongside a local build. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
+Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ with cgo, CMake, libcurl, OpenSSL 3 or 4, standalone Asio, JsonCpp, libnl-genl, and systemd 252+. The first build downloads Rust crates and Go modules. Later installs reuse the build output. Run `./build.sh --test` to run Rust tests alongside a local build. Enable systemd-resolved and use its local stub for system-wide encrypted DNS. DoH3 needs an HTTP/3-enabled curl library. DoQ needs OpenSSL with QUIC support.
 
 ### DNS and IPv6
 

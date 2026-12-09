@@ -1,8 +1,17 @@
 #!/bin/sh
 set -eu
 cd -- "$(dirname -- "$0")"
+case ${1-} in
+    -h|--help) echo 'Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun|usque]'; exit 0 ;;
+esac
 [ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
-python3 transport/engines.py "$@"
+mkdir -p build
+if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
+    [ core/src/json.rs -nt build/engine-versions ]; then
+    rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
+    mv -f -- build/engine-versions.tmp build/engine-versions
+fi
+build/engine-versions "$@"
 sh build.sh
 sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn-dns.service "$(id -u)"
 bindir="$HOME/.local/bin"

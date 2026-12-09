@@ -29,15 +29,18 @@ FetchContent_Declare(openvpn3
     URL "https://github.com/OpenVPN/openvpn3/archive/${RUSTVPN_OPENVPN3_REV}.tar.gz"
     SOURCE_SUBDIR rustvpn-source-only)
 FetchContent_MakeAvailable(openvpn3)
-list(PREPEND CMAKE_MODULE_PATH "${openvpn3_SOURCE_DIR}/cmake")
-include("${openvpn3_SOURCE_DIR}/cmake/findcoredeps.cmake")
-add_library(rustvpn_openvpn3 STATIC ui/openvpn3.cpp)
-set_target_properties(rustvpn_openvpn3 PROPERTIES CXX_STANDARD 20)
-add_core_dependencies(rustvpn_openvpn3)
-add_json_library(rustvpn_openvpn3)
+include(packaging/openvpn3-compat.cmake)
+add_library(rustvpn_openvpn3 STATIC ui/openvpn3.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
+set_target_properties(rustvpn_openvpn3 PROPERTIES CXX_STANDARD 20 CXX_EXTENSIONS OFF)
+target_include_directories(rustvpn_openvpn3 SYSTEM PRIVATE
+    "${OPENVPN3_COMPAT_DIR}" "${ASIO_INCLUDE_DIR}" "${openvpn3_SOURCE_DIR}")
+pkg_check_modules(JSONCPP REQUIRED IMPORTED_TARGET jsoncpp)
 pkg_check_modules(OVPN_LIBNL REQUIRED IMPORTED_TARGET libnl-genl-3.0)
-target_compile_definitions(rustvpn_openvpn3 PRIVATE ENABLE_OVPNDCO)
-target_link_libraries(rustvpn_openvpn3 PkgConfig::OVPN_LIBNL)
+# Riseup uses compressionMode=no, so omit the optional LZ4 backend.
+target_compile_definitions(rustvpn_openvpn3 PRIVATE
+    ASIO_STANDALONE USE_ASIO USE_OPENSSL HAVE_JSONCPP ENABLE_OVPNDCO)
+target_link_libraries(rustvpn_openvpn3 PRIVATE
+    OpenSSL::SSL OpenSSL::Crypto PkgConfig::JSONCPP PkgConfig::OVPN_LIBNL)
 file(STRINGS "${openvpn3_SOURCE_DIR}/openvpn/common/version.hpp" OPENVPN3_VERSION_LINE REGEX "^#define OPENVPN_VERSION ")
 string(REGEX MATCH "[0-9]+\\.[0-9]+(\\.[0-9]+)?" OPENVPN3_VERSION "${OPENVPN3_VERSION_LINE}")
 find_program(CARGO_EXECUTABLE cargo REQUIRED)

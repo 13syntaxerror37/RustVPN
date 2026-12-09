@@ -18,7 +18,10 @@ impl Json {
     }
 }
 pub fn parse(text: &str) -> Result<Json, String> {
-    if text.len() > 65536 { return Err("Provider metadata exceeds 64 KiB".into()); }
+    parse_bounded(text, 65_536)
+}
+pub fn parse_bounded(text: &str, maximum: usize) -> Result<Json, String> {
+    if text.len() > maximum { return Err(format!("JSON exceeds {maximum} bytes")); }
     let mut p = Parser { bytes: text.as_bytes(), pos: 0 };
     let result = p.value(0)?;
     p.space();

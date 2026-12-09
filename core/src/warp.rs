@@ -1,5 +1,8 @@
 //! WARP WireGuard enrollment. The API shape is documented by the wgcf project.
 use crate::{checked, json::{self, Json}, quote, user, Runner};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use gotatun::x25519::{PublicKey, StaticSecret};
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
@@ -7,42 +10,14 @@ const API: &str = "https://api.cloudflareclient.com/v0a5641/reg";
 const ERR: &str = "Cloudflare returned an invalid WARP registration or profile.";
 
 fn key_pair() -> Result<(String,String),String> {
-    use std::ffi::{c_char,c_int,c_void};
-    use std::ptr::null_mut;
-
-    #[link(name="crypto")]
-    extern "C" {
-        fn EVP_PKEY_Q_keygen(ctx: *mut c_void, propq: *const c_char, kind: *const c_char, ...) -> *mut c_void;
-        fn EVP_PKEY_get_raw_private_key(key: *const c_void, out: *mut u8, len: *mut usize) -> c_int;
-        fn EVP_PKEY_get_raw_public_key(key: *const c_void, out: *mut u8, len: *mut usize) -> c_int;
-        fn EVP_PKEY_free(key: *mut c_void);
-    }
-    let mut secret = [0u8;32];
-    let mut public = [0u8;32];
-    let (mut secret_len, mut public_len) = (32usize,32usize);
-    let valid = unsafe {
-        let pkey = EVP_PKEY_Q_keygen(null_mut(), std::ptr::null(), b"X25519\0".as_ptr().cast());
-        if pkey.is_null() { return Err("Could not generate a WireGuard key.".into()); }
-        let ok = EVP_PKEY_get_raw_private_key(pkey,secret.as_mut_ptr(),&mut secret_len) == 1 &&
-            EVP_PKEY_get_raw_public_key(pkey,public.as_mut_ptr(),&mut public_len) == 1;
-        EVP_PKEY_free(pkey);
-        ok
-    };
-    if !valid || secret_len!=32 || public_len!=32 { return Err("Invalid WireGuard key length.".into()); }
+    let mut secret = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut secret))
+        .map_err(|error| format!("Could not generate a WireGuard key: {error}"))?;
     // WireGuard uses the clamped representation of the X25519 private key.
     secret[0] &= 248;
     secret[31] = (secret[31] & 127) | 64;
-    Ok((base64_key(&secret),base64_key(&public)))
-}
-fn base64_key(bytes: &[u8;32]) -> String {
-    const ALPHABET: &[u8;64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(44);
-    for chunk in bytes.chunks(3) {
-        let n = ((chunk[0] as usize) << 16) | ((chunk[1] as usize) << 8) | chunk.get(2).copied().unwrap_or(0) as usize;
-        for shift in [18,12,6] { result.push(ALPHABET[(n >> shift) & 63] as char); }
-        result.push(if chunk.len()==3 { ALPHABET[n & 63] as char } else { '=' });
-    }
-    result
+    let public = PublicKey::from(&StaticSecret::from(secret));
+    Ok((STANDARD.encode(secret), STANDARD.encode(public.as_bytes())))
 }
 fn text<'a>(json: &'a Json, key: &str) -> Result<&'a str,&'static str> {
     json.get(key).and_then(Json::text).filter(|s| !s.is_empty()).ok_or(ERR)
