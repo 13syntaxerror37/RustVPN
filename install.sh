@@ -47,5 +47,4 @@ RUSTVPN_EXEC="$bindir/rustvpn" awk '
 chmod 644 "$entry"
 mv -fT -- "$tmp/rustvpn" "$bindir/rustvpn"
 mv -f -- "$entry" "$apps/rustvpn.desktop"
-sh packaging/retire-renew-helper.sh
 echo "Installed $bindir/rustvpn"

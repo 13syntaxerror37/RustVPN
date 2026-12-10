@@ -157,15 +157,9 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
     checked(&System, "ip", args, 4).map(|_| ())
 }
 
-fn remove_orphan_links() -> Result<(), String> {
-    let errors: Vec<_> = [crate::TUNNEL, "tunriseup", "rustwarp", "rustproton", "rustmasque"].into_iter()
-        .filter_map(|name| remove_orphan_link(name).err()).collect();
-    if errors.is_empty() { Ok(()) } else { Err(errors.join(". ")) }
-}
-
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
-    let links = remove_orphan_links();
+    let links = remove_orphan_link(crate::TUNNEL);
     let tunnels = stop_tunnels();
     let dns = cleanup();
     let firewall = kill_switch::restore();

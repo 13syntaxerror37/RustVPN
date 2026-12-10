@@ -30,41 +30,24 @@ fi
     [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
 [ -d "$directory" ] || die "Expected a directory: $directory"
 binary=$directory/rustvpn-service
-legacy_binary=/usr/local/libexec/rustvpn-service
 unit=/etc/systemd/system/rustvpn.service
-old_unit=/etc/systemd/system/rustvpn-dns.service
-old_worker=/etc/systemd/system/rustvpn-dns-worker@.service
-for path in "$binary" "$unit" "$old_unit" "$old_worker" /etc/rustvpn-firewall-owner; do
+for path in "$binary" "$unit" /etc/rustvpn-firewall-owner; do
     [ ! -L "$path" ] || die "Refusing symbolic link: $path"
 done
-migrate_legacy_binary=no
-for path in "$unit" "$old_unit"; do
-    if [ -e "$path" ]; then
-        if grep -Fxq "ExecStart=$legacy_binary --dns-router" "$path"; then
-            migrate_legacy_binary=yes
-        elif ! grep -Fxq "ExecStart=$binary --dns-router" "$path"; then
-            die "Existing unit does not belong to RustVPN: $path"
-        fi
-    fi
-done
-if [ -e "$binary" ] && [ ! -f "$unit" ] && [ ! -f "$old_unit" ]; then
+if [ -e "$unit" ]; then
+    [ -f "$unit" ] && grep -Fxq "ExecStart=$binary --dns-router" "$unit" ||
+        die "Existing unit does not use the current RustVPN layout: $unit"
+elif [ -e "$binary" ]; then
     die "Existing unrecognized service executable: $binary"
 fi
-if [ -e "$old_worker" ]; then
-    grep -Fxq 'ExecStart=/usr/local/libexec/rustvpn-service --dns-worker %i' "$old_worker" ||
-        die "Existing worker unit does not belong to RustVPN: $old_worker"
-fi
-for path in "$unit" "$old_unit"; do
-    if [ -f "$path" ] && systemctl is-active --quiet "${path##*/}"; then
-        [ ! -e /run/rustvpn-riseup-ipv6 ] || die 'Disconnect Riseup before updating the RustVPN service.'
-        [ ! -e /run/rustvpn-wireguard-status ] && [ ! -e /run/rustvpn-masque ] || die 'Disconnect the VPN before updating the RustVPN service.'
+if [ -f "$unit" ]; then
+    if systemctl is-active --quiet rustvpn.service; then
+        [ ! -e /run/rustvpn-openvpn-status ] && [ ! -e /run/rustvpn-riseup-ipv6 ] &&
+            [ ! -e /run/rustvpn-wireguard-status ] && [ ! -e /run/rustvpn-masque ] ||
+            die 'Disconnect the VPN before updating the RustVPN service.'
         [ ! -e /run/rustvpn-killswitch-armed ] || die 'Release the kill switch before updating the RustVPN service.'
     fi
-done
-if [ -f "$unit" ]; then systemctl stop rustvpn.service; fi
-if [ -f "$old_unit" ]; then
-    systemctl disable --now rustvpn-dns.service
-    rm -- "$old_unit"
+    systemctl stop rustvpn.service
 fi
 staged_binary=$(mktemp "$directory/.rustvpn-service.XXXXXXXX")
 install -o root -g root -m 0755 "$temp/service" "$staged_binary"
@@ -72,16 +55,5 @@ mv -fT -- "$staged_binary" "$binary"
 install -o root -g root -m 0644 "$temp/router-unit" "$unit"
 printf '%s\n' "$uid" > "$temp/firewall-owner"
 install -o root -g root -m 0644 "$temp/firewall-owner" /etc/rustvpn-firewall-owner
-if [ -e "$old_worker" ]; then rm -- "$old_worker"; fi
 systemctl daemon-reload
 systemctl enable --now rustvpn.service
-if [ "$migrate_legacy_binary" = yes ] && [ ! -L "${legacy_binary%/*}" ] &&
-   [ -f "$legacy_binary" ] && [ ! -L "$legacy_binary" ] &&
-   [ "$(stat -c %u "$legacy_binary")" = 0 ]; then
-    if { command -v pacman >/dev/null && pacman -Qo -- "$legacy_binary" >/dev/null 2>&1; } ||
-       { command -v dpkg-query >/dev/null && dpkg-query -S "$legacy_binary" >/dev/null 2>&1; }; then
-        printf 'Kept package-owned legacy executable: %s\n' "$legacy_binary"
-    else
-        rm -- "$legacy_binary"
-    fi
-fi

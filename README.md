@@ -27,7 +27,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **About** shows the bundled versions.
 
-Quit RustVPN before uninstalling. To preview the files and profiles the uninstaller recognizes, run `bash uninstall.sh --audit`. Run `bash uninstall.sh` to remove the app and its managed configuration. Independent VPN profiles, source checkouts, and shared system packages are kept.
+Quit RustVPN before uninstalling. Run `bash uninstall.sh --audit` to list current installation paths, or `bash uninstall.sh` to remove the app, its service, and its saved settings and credentials. The uninstaller covers the layout created by this installer. Earlier layouts can be removed with their matching uninstaller.
 
 ## DNS and traffic protection
 

@@ -99,7 +99,7 @@ jobs:
           ./build/rustvpn --recover-network
           ./build/rustvpn --recover-network
           test ! -e /sys/class/net/rustvpn0
-          test ! -e /sys/class/net/tunriseup
+          test -e /sys/class/net/tunriseup
           test ! -e /run/rustvpn-openvpn
           test ! -e /run/rustvpn-killswitch-armed
           test -z "$(nft list tables)"
