@@ -165,8 +165,17 @@ struct Selection { transport: Transport, device: &'static str, generation: u64 }
 pub struct Forwarder {
     selection: Arc<RwLock<Option<Selection>>>,
     generation: AtomicU64,
+    stats: Arc<Stats>,
 }
 impl Forwarder {
+    pub fn report_stats(&self, previous: &mut u64) {
+        let current = self.stats.queries.load(Ordering::Relaxed);
+        if current == *previous { return; }
+        *previous = current;
+        eprintln!("RustVPN DNS: {current} queries, {} DoH3, {} HTTP/2, {} DoQ, {} errors",
+            self.stats.h3.load(Ordering::Relaxed), self.stats.h2.load(Ordering::Relaxed),
+            self.stats.doq.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed));
+    }
     pub fn select(&self, device: &'static str, mode: &str) -> Result<(), String> {
         let transport=transport(mode).ok_or("Invalid DNS mode.")?;
         if !transport.fallback && transport.protocol==0 && !available() {return Err("HTTP/3 is unavailable.".into());}
@@ -238,19 +247,6 @@ impl Forwarder {
                 } else {job.reject();}
             });
         }
-        let telemetry = Arc::clone(&stats);
-        std::thread::spawn(move || {
-            let mut previous=0;
-            loop {
-                std::thread::sleep(Duration::from_secs(30));
-                let current=telemetry.queries.load(Ordering::Relaxed);
-                if current==previous {continue;}
-                previous=current;
-                eprintln!("RustVPN DNS: {current} queries, {} DoH3, {} HTTP/2, {} DoQ, {} errors",
-                    telemetry.h3.load(Ordering::Relaxed),telemetry.h2.load(Ordering::Relaxed),
-                    telemetry.doq.load(Ordering::Relaxed),telemetry.errors.load(Ordering::Relaxed));
-            }
-        });
         let tcp_sender = sender.clone();
         let connections = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
@@ -278,7 +274,7 @@ impl Forwarder {
                 Err(_) => break,
             }
         });
-        Ok(Self {selection,generation:AtomicU64::new(0)})
+        Ok(Self {selection,generation:AtomicU64::new(0),stats})
     }
 }
 

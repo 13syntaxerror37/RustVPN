@@ -1,6 +1,6 @@
 //! Privileged control plane. It accepts only active RustVPN profile metadata.
 use crate::{checked, dns, ipv6, kill_switch, System};
-use std::{fs, sync::atomic::{AtomicBool,Ordering}, thread, time::Duration};
+use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/rustvpn-dns-status";
 const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf";
@@ -180,21 +180,27 @@ pub fn serve() -> Result<(),String> {
     if unsafe {signal(15,stop)}==usize::MAX {return Err("Could not install the DNS service shutdown handler.".into());}
     let r=System;
     recover_network()?;
-    let resolver=dns::Forwarder::start()?;
+    let mut resolver: Option<dns::Forwarder> = None;
     let firewall=kill_switch::start(&STOP)?;
     fs::write(VERSION,env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
         let mut previous_error=String::new();
+        let mut reported_queries=0;
+        let mut last_report=Instant::now();
         while !STOP.load(Ordering::Relaxed) {
             crate::openvpn::reap()?;
             let requested=selected(&r);
             if active!=requested {
                 cleanup()?;
-                resolver.clear();
+                if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
                 if let Some(choice)=requested {
-                    match activate(&r,&choice,&resolver) {
+                    let setup = (|| {
+                        if resolver.is_none() { resolver=Some(dns::Forwarder::start()?); }
+                        activate(&r,&choice,resolver.as_ref().unwrap())
+                    })();
+                    match setup {
                         Ok(()) => {
                             eprintln!("RustVPN DNS applied on {} ({})",choice.device,choice.mode);
                             previous_error.clear();
@@ -209,6 +215,10 @@ pub fn serve() -> Result<(),String> {
                     }
                 }
             }
+            if last_report.elapsed() >= Duration::from_secs(30) {
+                if let Some(resolver) = &resolver { resolver.report_stats(&mut reported_queries); }
+                last_report=Instant::now();
+            }
             thread::sleep(Duration::from_millis(400));
         }
         Ok::<(),String>(())
@@ -216,7 +226,7 @@ pub fn serve() -> Result<(),String> {
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { kill_switch::stop(handle); }
     let restored = cleanup();
-    resolver.clear();
+    if let Some(resolver) = &resolver { resolver.clear(); }
     let _ = fs::remove_file(VERSION);
     let tunnels = stop_tunnels();
     let unblocked = if stopping { ipv6::sync(&r, &[]) } else { ipv6::clear_confirmation() };

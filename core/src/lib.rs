@@ -14,6 +14,7 @@ mod legacy;
 mod wireguard;
 mod warp;
 mod gota;
+mod riseup_pem;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
 use std::io::Read;

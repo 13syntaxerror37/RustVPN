@@ -17,11 +17,11 @@ sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.se
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 install -d "$bindir" "$apps"
-# Preserve running executable mappings during upgrades.
-tmp=$(mktemp "$bindir/.rustvpn.XXXXXXXX")
+# The desktop and service can share executable pages from one root-owned file.
+tmp=$(mktemp -d "$bindir/.rustvpn.XXXXXXXX")
 entry=$(mktemp "$apps/.rustvpn.XXXXXXXX")
-trap 'rm -f -- "$tmp" "$entry"' EXIT
-install -m 0755 build/rustvpn "$tmp"
+trap 'rm -f -- "$tmp/rustvpn" "$entry"; rmdir -- "$tmp"' EXIT
+ln -s /usr/local/libexec/rustvpn-service "$tmp/rustvpn"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
 RUSTVPN_EXEC="$bindir/rustvpn" awk '
 /^Exec=/ {
@@ -40,6 +40,7 @@ RUSTVPN_EXEC="$bindir/rustvpn" awk '
 }
 {print}' packaging/rustvpn.desktop > "$entry"
 chmod 644 "$entry"
-mv -f -- "$tmp" "$bindir/rustvpn"
+mv -fT -- "$tmp/rustvpn" "$bindir/rustvpn"
 mv -f -- "$entry" "$apps/rustvpn.desktop"
+sh packaging/retire-renew-helper.sh
 echo "Installed $bindir/rustvpn"

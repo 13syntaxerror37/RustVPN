@@ -14,7 +14,8 @@ systemctl is-active --quiet systemd-resolved || die 'Start systemd-resolved befo
 exec 9>/run/rustvpn-dns-install.lock
 flock -x 9
 temp=$(mktemp -d)
-trap 'rm -rf -- "$temp"' EXIT
+staged_binary=
+trap 'rm -rf -- "$temp"; if [ -n "$staged_binary" ]; then rm -f -- "$staged_binary"; fi' EXIT
 install -m 0700 "$1" "$temp/service"
 install -m 0600 "$2" "$temp/router-unit"
 for directory in /usr/local /etc/systemd /etc/systemd/system; do
@@ -57,7 +58,9 @@ if [ -f "$old_unit" ]; then
     systemctl disable --now rustvpn-dns.service
     rm -- "$old_unit"
 fi
-install -o root -g root -m 0755 "$temp/service" "$binary"
+staged_binary=$(mktemp "$directory/.rustvpn-service.XXXXXXXX")
+install -o root -g root -m 0755 "$temp/service" "$staged_binary"
+mv -fT -- "$staged_binary" "$binary"
 install -o root -g root -m 0644 "$temp/router-unit" "$unit"
 printf '%s\n' "$uid" > "$temp/firewall-owner"
 install -o root -g root -m 0644 "$temp/firewall-owner" /etc/rustvpn-firewall-owner

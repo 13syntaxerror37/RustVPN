@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
 
 struct Memo<T> { key:String, since:Instant, value:T }
 fn cached<T:Clone>(slot:&Mutex<Option<Memo<T>>>,key:&str,seconds:u64)->Option<T> {
@@ -38,16 +38,6 @@ fn network_key()->String {
     }
     key
 }
-fn credential_key(dir:&std::path::Path)->Option<String> {
-    let mut key=dir.to_str()?.to_string();
-    for name in ["ca.pem","client.pem"] {
-        let meta=fs::metadata(dir.join(name)).ok()?;
-        key.push_str(&format!("/{}/{}/{}/{}/{}",meta.ino(),meta.len(),meta.mtime(),meta.mtime_nsec(),meta.mode()));
-    }
-    Some(key)
-}
-
-
 pub const IFACE: &str = crate::TUNNEL;
 pub(crate) const NAME: &str = "RustVPN Riseup";
 pub fn valid_region(s: &str) -> bool {
@@ -258,49 +248,34 @@ fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
         result=>result
     }.map_err(|e|format!("Riseup HTTPS {url}: {e}"))
 }
-fn validate_client<R: Runner>(r: &R, pem: &str) -> Result<(), String> {
-    // Riseup deliberately uses different CAs for client and server certificates.
-    // The HTTPS-authenticated API supplies these client credentials. Check their
-    // usability here; the VPN server validates their issuing CA during TLS.
-    // CA remains the trust anchor for authenticating the remote VPN server.
-    checked(r, "openssl", &["x509", "-in", pem, "-noout", "-checkend", "604800"], 5)?;
-    checked(r, "openssl", &["pkey", "-in", pem, "-passin", "pass:", "-check", "-noout"], 5)?;
-    let cert_pub = checked(r, "openssl", &["x509", "-in", pem, "-noout", "-pubkey"], 5)?;
-    let key_pub = checked(r, "openssl", &["pkey", "-in", pem, "-passin", "pass:", "-pubout"], 5)?;
-    if cert_pub != key_pub { return Err("Downloaded certificate/key mismatch".into()); }
-    Ok(())
+fn read_credential(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).and_then(|file| file.take(65_537).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > 65_536 { return Err("Riseup credential file is too large.".into()); }
+    Ok(bytes)
 }
+
 fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
-    let ca_path = dir.join("ca.pem"); let pem_path = dir.join("client.pem");
-    let ca_file = user::text(&ca_path)?; let pem = user::text(&pem_path)?;
-    static VERIFIED:OnceLock<Mutex<Option<Memo<()>>>>=OnceLock::new();
-    let cache=VERIFIED.get_or_init(||Mutex::new(None));
-    if credential_key(dir).and_then(|key|cached(cache,&key,300)).is_some() {return Ok(());}
-    // The first-party HTTPS endpoint is verified against the OS Web PKI.
-    // The provider CA is used for OpenVPN, not incorrectly substituted for the API's Web PKI.
-    let fresh_ca=fs::metadata(&ca_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok())
-        .map(|age|age<Duration::from_secs(86400)).unwrap_or(false);
-    if (!fresh_ca && !crate::kill_switch::armed()) || checked(r,"openssl", &["x509","-in",ca_file,"-noout","-checkend","604800"],5).is_err() {
-        let ca=download(r,"riseup-ca")?;
-        let pending=dir.join("ca.pending"); let file=user::text(&pending)?;
-        user::write_private(&pending,ca.as_bytes())?;
-        checked(r,"openssl", &["x509","-in",file,"-noout","-checkend","604800"],5)?;
-        fs::rename(&pending,&ca_path).map_err(|e|e.to_string())?;
+    use crate::riseup_pem::{validate_ca, validate_client};
+
+    let ca_path = dir.join("ca.pem");
+    let client_path = dir.join("client.pem");
+    let fresh_ca = fs::metadata(&ca_path).ok().and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
+    if (!fresh_ca && !crate::kill_switch::armed())
+        || read_credential(&ca_path).and_then(|bytes| validate_ca(&bytes)).is_err()
+    {
+        let ca = download(r, "riseup-ca")?;
+        validate_ca(ca.as_bytes())?;
+        user::write_private(&ca_path, ca.as_bytes())?;
     }
-    if validate_client(r,pem).is_ok() {
-        if let Some(key)=credential_key(dir) {remember(cache,key,());} return Ok(());
+    if read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_ok() {
+        return Ok(());
     }
-    let combined = download(r, "riseup-cert")?;
-    let pending_path = dir.join("client.pending"); let pending = user::text(&pending_path)?;
-    user::write_private(&pending_path, combined.as_bytes())?;
-    let validate = (|| {
-        validate_client(r, pending)?;
-        fs::rename(pending, pem).map_err(|e| e.to_string())
-    })();
-    let _ = fs::remove_file(&pending_path);
-    validate?;
-    if let Some(key)=credential_key(dir) {remember(cache,key,());}
-    Ok(())
+    let client = download(r, "riseup-cert")?;
+    validate_client(client.as_bytes())?;
+    user::write_private(&client_path, client.as_bytes())
 }
 
 fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
@@ -563,8 +538,8 @@ mod tests {
         // Demonstrate that this is a valid client certificate under its own CA.
         run(&["verify", "-purpose", "sslclient", "-CAfile", &path("client.pem"), &path("combined.pem")]);
         // Exercise the actual corrected validation function, not a copy of it.
-        validate_client(&System, &path("combined.pem")).unwrap();
-        // Warm reconnects skip subprocess validation only for unchanged files.
+        crate::riseup_pem::validate_client(&fs::read(path("combined.pem")).unwrap()).unwrap();
+        // A reconnect checks the saved credentials without spawning a subprocess.
         let prepared=dir.0.join("prepared"); fs::create_dir(&prepared).unwrap();
         fs::copy(path("server.pem"),prepared.join("ca.pem")).unwrap();
         fs::copy(path("combined.pem"),prepared.join("client.pem")).unwrap();
@@ -578,10 +553,10 @@ mod tests {
         assert!(credentials(&NoCommands,&prepared).is_err());
         let wrong_key = fs::read_to_string(path("server.key")).unwrap();
         fs::write(path("mismatch.pem"), format!("{wrong_key}{certificate}")).unwrap();
-        assert!(validate_client(&System, &path("mismatch.pem")).is_err());
+        assert!(crate::riseup_pem::validate_client(&fs::read(path("mismatch.pem")).unwrap()).is_err());
         run(&["x509", "-req", "-in", &path("leaf.csr"), "-CA", &path("client.pem"),
             "-CAkey", &path("client.key"), "-set_serial", "2", "-days", "1", "-out", &path("short.pem")]);
         fs::write(path("renew.pem"), format!("{private_key}{}", fs::read_to_string(path("short.pem")).unwrap())).unwrap();
-        assert!(validate_client(&System, &path("renew.pem")).is_err());
+        assert!(crate::riseup_pem::validate_client(&fs::read(path("renew.pem")).unwrap()).is_err());
     }
 }

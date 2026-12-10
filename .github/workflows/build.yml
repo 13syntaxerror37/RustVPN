@@ -49,6 +49,20 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target masque_archive
           test "$before" = "$(stat -c '%y' "$archive")"
+      - name: Verify the staged single-binary installation
+        id: installed
+        run: |
+          stage=$(mktemp -d)
+          DESTDIR="$stage" cmake --install build --prefix /opt/rustvpn
+          prefix="$stage/opt/rustvpn"
+          test -L "$prefix/bin/rustvpn"
+          test "$prefix/bin/rustvpn" -ef "$prefix/libexec/rustvpn-service"
+          grep -Fxq 'ExecStart=/opt/rustvpn/libexec/rustvpn-service --dns-router' "$prefix/lib/systemd/system/rustvpn.service"
+          test -f "$prefix/share/applications/rustvpn.desktop"
+          bytes=$(stat -c '%s' "$prefix/libexec/rustvpn-service")
+          printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
+      - name: Release executable size ${{ steps.installed.outputs.size }}
+        run: stat -c '%s bytes' build/rustvpn
       - name: Headless UI smoke test
         env:
           QT_QPA_PLATFORM: offscreen
