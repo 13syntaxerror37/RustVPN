@@ -57,6 +57,8 @@ jobs:
           prefix="$stage/opt/rustvpn"
           test -L "$prefix/bin/rustvpn"
           test "$prefix/bin/rustvpn" -ef "$prefix/libexec/rustvpn-service"
+          chmod o+x "$stage"
+          sudo -u nobody test -x "$prefix/bin/rustvpn"
           grep -Fxq 'ExecStart=/opt/rustvpn/libexec/rustvpn-service --dns-router' "$prefix/lib/systemd/system/rustvpn.service"
           test -f "$prefix/share/applications/rustvpn.desktop"
           bytes=$(stat -c '%s' "$prefix/libexec/rustvpn-service")

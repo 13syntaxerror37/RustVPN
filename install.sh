@@ -14,6 +14,11 @@ fi
 build/engine-versions "$@"
 sh build.sh
 sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.service "$(id -u)"
+shared_binary=/usr/local/libexec/rustvpn-service
+if [ ! -x "$shared_binary" ]; then
+    printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
+    exit 1
+fi
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 install -d "$bindir" "$apps"
@@ -21,7 +26,7 @@ install -d "$bindir" "$apps"
 tmp=$(mktemp -d "$bindir/.rustvpn.XXXXXXXX")
 entry=$(mktemp "$apps/.rustvpn.XXXXXXXX")
 trap 'rm -f -- "$tmp/rustvpn" "$entry"; rmdir -- "$tmp"' EXIT
-ln -s /usr/local/libexec/rustvpn-service "$tmp/rustvpn"
+ln -s "$shared_binary" "$tmp/rustvpn"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
 RUSTVPN_EXEC="$bindir/rustvpn" awk '
 /^Exec=/ {

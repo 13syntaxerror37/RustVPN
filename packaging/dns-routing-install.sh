@@ -22,10 +22,16 @@ for directory in /usr/local /etc/systemd /etc/systemd/system; do
     [ ! -L "$directory" ] && [ "$(stat -c %u "$directory")" = 0 ] &&
         [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
 done
-mkdir -p /usr/local/libexec
 directory=/usr/local/libexec
+if [ ! -e "$directory" ] && [ ! -L "$directory" ]; then
+    install -d -m 0755 "$directory"
+fi
 [ ! -L "$directory" ] && [ "$(stat -c %u "$directory")" = 0 ] &&
     [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
+[ -d "$directory" ] || die "Expected a directory: $directory"
+# Older installers created libexec under umask 077. Preserve its read bits
+# while allowing desktop users to traverse it to the shared executable.
+chmod a+x -- "$directory"
 binary=/usr/local/libexec/rustvpn-service
 unit=/etc/systemd/system/rustvpn.service
 old_unit=/etc/systemd/system/rustvpn-dns.service
