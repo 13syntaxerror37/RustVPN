@@ -311,6 +311,31 @@ pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),St
     credentials(r,&dir)?;
     prepare_gateways(r,region,protocol).map(drop)
 }
+
+fn gateway_hint(dir: &std::path::Path, region: &str, mode: &str) -> std::path::PathBuf {
+    dir.join(format!("last-udp-{region}-{mode}"))
+}
+
+fn prefer_saved_gateway(endpoints: &mut [std::net::SocketAddr], saved: Option<Ipv4Addr>) {
+    let Some(saved) = saved else { return; };
+    if let Some(index) = endpoints.iter().position(|endpoint| {
+        matches!(endpoint, std::net::SocketAddr::V4(address) if *address.ip() == saved)
+    }) {
+        endpoints[..=index].rotate_right(1);
+    }
+}
+
+pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &str) {
+    if protocol != "udp" || !valid_region(region) || (mode != "default" && !crate::dns::valid_mode(mode)) {
+        return;
+    }
+    let Some(endpoint) = crate::openvpn::connected_gateway(uuid) else { return; };
+    if let Err(error) = user::data_dir().and_then(|dir| {
+        user::write_private(&gateway_hint(&dir.join("riseup"), region, mode), endpoint.to_string().as_bytes())
+    }) {
+        crate::diagnostic("WARN", &format!("Could not save the working Riseup gateway: {error}"));
+    }
+}
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     if legacy_running(r) { return Err("Stop the previous tunnel-riseup service before connecting.".into()); }
@@ -347,9 +372,14 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
         let port_count = ranked.iter().map(|(gateway, _)| gateway.ports.len()).max().unwrap_or(0);
-        let endpoints: Vec<_> = (0..port_count).flat_map(|index| ranked.iter()
+        let mut endpoints: Vec<_> = (0..port_count).flat_map(|index| ranked.iter()
             .filter_map(move |(gateway, _)| gateway.ports.get(index)
                 .map(|port| std::net::SocketAddr::from((gateway.ip, *port))))).collect();
+        if guard {
+            let saved = fs::read_to_string(gateway_hint(&dir, region, mode.unwrap_or("default")))
+                .ok().and_then(|value| value.parse().ok());
+            prefer_saved_gateway(&mut endpoints, saved);
+        }
         crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
         endpoints
     };
@@ -367,7 +397,11 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     }
     let (uuid, _) = crate::openvpn::active().ok_or("OpenVPN stopped during activation.")?;
     lease.0=false;
-    Ok((format!("VPN activated. First ranked gateway: {} ({}).",ranked[0].0.host,ranked[0].0.ip), uuid))
+    let remote = crate::openvpn::connected_gateway(&uuid)
+        .and_then(|endpoint| ranked.iter().find(|(gateway, _)| gateway.ip == endpoint)
+            .map(|(gateway, _)| format!(" Connected to {} ({endpoint}).", gateway.host)))
+        .unwrap_or_default();
+    Ok((format!("VPN activated.{remote}"), uuid))
 }
 pub fn disconnect<R: Runner>(r: &R) -> Result<String, String> {
     if crate::openvpn::active().is_some() {
@@ -411,6 +445,15 @@ mod tests {
         }
         assert_eq!(phase("deactivating"),State::Disconnecting);
         assert_eq!(phase("activated"),State::Connected);
+    }
+    #[test] fn guarded_reconnect_prefers_a_saved_gateway_still_in_the_directory() {
+        let mut endpoints = ["51.159.197.108:1194", "199.58.83.11:1194", "51.159.197.108:80"]
+            .map(|address| address.parse().unwrap());
+        let original = endpoints;
+        prefer_saved_gateway(&mut endpoints, Some("199.58.83.9".parse().unwrap()));
+        assert_eq!(endpoints, original);
+        prefer_saved_gateway(&mut endpoints, Some("199.58.83.11".parse().unwrap()));
+        assert_eq!(endpoints, [original[1], original[0], original[2]]);
     }
     #[test] fn cached_preparation_expires_and_is_scoped_to_context() {
         let cache=Mutex::new(None);

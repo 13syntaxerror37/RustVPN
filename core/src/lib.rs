@@ -289,10 +289,14 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         };
         if custom {
             match session::wait_for_service(runner, &uuid, mode) {
-                Ok(()) => Ok(success(&format!("{message} RustVPN DNS service applied {mode}."))),
+                Ok(()) => {
+                    if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
+                    Ok(success(&format!("{message} RustVPN DNS service applied {mode}.")))
+                }
                 Err(error) => Ok(object(&[("ok", "true".into()), ("message", quote(&message)), ("dns_error", quote(&error))])),
             }
         } else {
+            if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
             Ok(success(&message))
         }
     } else {

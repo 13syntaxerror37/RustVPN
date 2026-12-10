@@ -21,9 +21,18 @@ static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 pub fn active() -> Option<(String, String)> {
     if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
     let state = fs::read_to_string(STATUS).ok()?;
-    let (id, mode) = state.split_once(' ')?;
+    let mut fields = state.split_whitespace();
+    let id = fields.next()?;
+    let mode = fields.next()?;
     (crate::valid_uuid(id) && (mode == "default" || dns::valid_mode(mode)))
         .then(|| (id.into(), mode.into()))
+}
+
+pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
+    let state = fs::read_to_string(STATUS).ok()?;
+    let mut fields = state.split_whitespace();
+    if fields.next()? != uuid { return None; }
+    fields.nth(1)?.parse().ok()
 }
 
 fn credentials(bytes: &str) -> Result<Vec<u8>, String> {
@@ -96,7 +105,7 @@ pub fn start(request: &str) -> Result<(), String> {
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
     if protocol == "udp" { config.push_str("server-poll-timeout 5\n"); }
-    for endpoint in endpoints {
+    for endpoint in &endpoints {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
     }
@@ -121,7 +130,12 @@ pub fn start(request: &str) -> Result<(), String> {
                     checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN 3"], 4)?;
                     if mode == "default" { provider_dns(&servers)?; }
                     crate::attempt::check()?;
-                    fs::write(STATUS, format!("{id} {mode}")).map_err(|e| e.to_string())?;
+                    let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
+                        .and_then(|value| value.parse::<Ipv4Addr>().ok())
+                        .filter(|address| endpoints.iter().any(|endpoint| endpoint.ip() == address));
+                    let mut status = format!("{id} {mode}");
+                    if let Some(endpoint) = remote { status.push_str(&format!(" {endpoint}")); }
+                    fs::write(STATUS, status).map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }

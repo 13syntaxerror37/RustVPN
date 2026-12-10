@@ -99,6 +99,7 @@ public:
                 return;
             }
             std::ofstream ready(pendingPath);
+            ready << "remote " << session.serverIp << '\n';
             // Riseup advertises its VPN gateway as DNS. The native DCO path
             // currently supplies the gateway but may omit a DNS capture event.
             if (dnsServers.empty() && !session.gw4.empty()) ready << session.gw4 << '\n';

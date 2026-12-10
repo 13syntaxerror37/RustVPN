@@ -82,6 +82,8 @@ for _ in $(seq 1 100); do
 done
 stage=provider-DNS
 grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready
+stage=connected-gateway
+grep -Fx 'remote 192.0.2.1' /run/rustvpn-openvpn/core-ready
 stage=full-tunnel-route
 ip route get 198.51.100.1 | grep -F 'dev rustvpn0'
 stage=data-channel-offload
