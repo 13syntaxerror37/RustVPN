@@ -23,6 +23,7 @@ pub(crate) fn available() -> bool {
 }
 
 pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
+pub(crate) fn offline_armed() -> bool { fs::read_to_string(ARMED).as_deref().ok() == Some("offline") }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
@@ -32,15 +33,19 @@ pub(crate) fn warp_profile() -> Result<String, String> {
     exchange("warp-enroll", true)
 }
 
+pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
+    exchange(&format!("https {resource}"), true)
+}
+
 fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare", "warp-enroll"]
+        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare", "warp-enroll", "https "]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
     let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    let seconds = if message == "sync" || cancellable || message == "masque-prepare"
+    let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
     stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
@@ -60,7 +65,8 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
         }
         match stream.read(&mut buffer) {
             Ok(0) => break,
-            Ok(size) if output.len() + size <= 4096 => output.extend_from_slice(&buffer[..size]),
+            Ok(size) if output.len() + size <= (if fetch_profile { 65_544 } else { 4096 }) =>
+                output.extend_from_slice(&buffer[..size]),
             Ok(_) => return Err("RustVPN service response is too long.".into()),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
                 && Instant::now() < deadline => {},
@@ -71,6 +77,7 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     match reply.as_ref() {
         "ok" if !fetch_profile => Ok(String::new()),
         profile if fetch_profile && profile.starts_with("profile\n") => Ok(profile[8..].into()),
+        data if fetch_profile && data.starts_with("data\n") => Ok(data[5..].into()),
         "" => Err("No response from the RustVPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
@@ -101,9 +108,9 @@ pub(crate) fn restore() -> Result<(), String> {
     after_disconnect_service()
 }
 
-fn idle_rules(register_warp: bool) -> String {
-    // SO_MARK requires privilege and is set only on the registration client's TLS sockets.
-    let enrollment = if register_warp { "meta skuid 0 meta mark 42428 tcp dport 443 accept;" } else { "" };
+fn idle_rules(control_https: bool) -> String {
+    // SO_MARK requires privilege and is set only on the control client's TLS sockets.
+    let enrollment = if control_https { "meta skuid 0 meta mark 42428 tcp dport 443 accept;" } else { "" };
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -115,18 +122,18 @@ fn idle_rules(register_warp: bool) -> String {
 }}"#)
 }
 
-fn idle<R: Runner>(r: &R, register_warp: bool) -> Result<(), String> {
-    let mut script = idle_rules(register_warp);
+fn idle<R: Runner>(r: &R, control_https: bool) -> Result<(), String> {
+    let mut script = idle_rules(control_https);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(ARMED, "offline").map_err(|e| e.to_string())
 }
 
-pub(crate) fn with_warp_registration<T>(enroll: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_control_https<T>(enroll: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     if !armed() { return enroll(); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
-    if !locked() || fs::read_to_string(ARMED).as_deref().ok() != Some("offline") {
-        return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
+    if !locked() || !offline_armed() {
+        return Err("Direct VPN control requests are only allowed while the kill switch is idle.".into());
     }
     crate::attempt::check()?;
     crate::attempt::scoped(-1, || idle(&System, true))?;
@@ -134,6 +141,48 @@ pub(crate) fn with_warp_registration<T>(enroll: impl FnOnce() -> Result<T, Strin
     // Restore the original block even when the desktop cancels the request.
     crate::attempt::scoped(-1, || idle(&System, false))?;
     result
+}
+
+pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
+    Some(match resource {
+        "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
+        "riseup-cert" => "https://api.black.riseup.net/3/cert",
+        "riseup-ca" => "https://black.riseup.net/ca.crt",
+        "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
+        "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
+        "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",
+        _ => return None,
+    })
+}
+
+#[cfg(not(test))]
+fn control_get(resource: &str) -> Result<String, String> {
+    use std::ffi::{c_char, c_void, CStr, CString};
+    extern "C" {
+        fn rustvpn_control_get(target: *const c_char) -> *mut c_char;
+        fn free(pointer: *mut c_void);
+    }
+    let url = CString::new(control_url(resource).ok_or("Unknown VPN control request.")?).map_err(|_| "Invalid URL.")?;
+    with_control_https(|| {
+        let reply = unsafe {
+            let pointer = rustvpn_control_get(url.as_ptr());
+            if pointer.is_null() { return Err("VPN control request returned no response.".into()); }
+            let result = CStr::from_ptr(pointer).to_string_lossy().into_owned();
+            free(pointer.cast());
+            result
+        };
+        crate::attempt::check()?;
+        match reply.strip_prefix("ok\n") {
+            Some(body) => Ok(body.to_owned()),
+            None => Err(reply),
+        }
+    })
+}
+
+#[cfg(test)]
+fn control_get(resource: &str) -> Result<String, String> {
+    control_url(resource).ok_or("Unknown VPN control request.")?;
+    Err("VPN control HTTPS is unavailable in unit tests.".into())
 }
 
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
@@ -326,6 +375,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|profile| format!("profile\n{profile}"));
                             }
+                            if let Some(resource) = message.strip_prefix("https ") {
+                                return control_get(resource).map(|body| format!("data\n{body}"));
+                            }
                             apply(&System, &message).map(|()| String::from("ok"))
                         });
                         let result = result.and_then(|reply| {
@@ -362,6 +414,13 @@ mod tests {
         assert!(guarded.contains("policy drop"));
         assert!(guarded.contains("meta skuid 0 meta mark 42428 tcp dport 443 accept"));
         assert!(!guarded.contains("udp dport 53"));
+    }
+    #[test]
+    fn control_requests_use_only_fixed_provider_resources() {
+        assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
+        for target in ["https://example.com/", "riseup-cert/other", "engine-usque\nanything"] {
+            assert!(control_url(target).is_none());
+        }
     }
     #[test]
     fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {

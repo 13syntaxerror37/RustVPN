@@ -50,7 +50,13 @@ fn credential_key(dir:&std::path::Path)->Option<String> {
 
 pub const IFACE: &str = crate::TUNNEL;
 pub(crate) const NAME: &str = "RustVPN Riseup";
-pub fn valid_region(s: &str) -> bool { ["auto", "mtl", "mia", "par", "ams"].contains(&s) }
+pub fn valid_region(s: &str) -> bool {
+    if let Some(id) = s.strip_prefix("loc-") {
+        return (2..=96).contains(&id.len()) && id.len()%2==0 &&
+            id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    }
+    (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
 fn phase(text: &str) -> State {
     match text.trim() {
         "activated" => State::Connected,
@@ -134,7 +140,24 @@ fn offload<R:Runner>(r:&R)->String {
     remember(cache,key,text.clone()); text
 }
 #[derive(Clone, Debug, PartialEq)]
-struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, bridge: Option<(String,String)> }
+struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, bridge: Option<(String,String)>, region: String, label: String, legacy_region: String }
+
+fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String, String) {
+    let hostname = host.split('.').next().unwrap_or(host);
+    let legacy = hostname.rsplit_once('-').map_or(hostname, |(_, suffix)| suffix).to_ascii_lowercase();
+    let valid = |value: &str| !value.is_empty() && value.len() <= 48 && !value.chars().any(char::is_control);
+    if let Some(location) = g.get("location").and_then(Json::text).map(str::trim).filter(|name| valid(name)) {
+        let id = location.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let name = directory.get("locations").and_then(|locs| locs.get(location))
+            .and_then(|entry| entry.get("name")).and_then(Json::text).map(str::trim)
+            .filter(|name| valid(name));
+        let label = if location.len() <= 4 { name.unwrap_or(location) } else { location };
+        return (format!("loc-{id}"), label.to_owned(), legacy);
+    }
+    let fallback = if valid_region(&legacy) && legacy != "auto" { legacy.as_str() } else { hostname };
+    let id = fallback.as_bytes().iter().take(48).map(|byte| format!("{byte:02x}")).collect::<String>();
+    (format!("loc-{id}"), fallback.to_ascii_uppercase(), legacy)
+}
 pub(crate) fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
     !(a == 0 || a == 10 || a == 127 || a >= 224 ||
@@ -159,7 +182,8 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
             !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
             return Err("Unexpected Riseup gateway host".into());
         }
-        if region != "auto" && !host.contains(&format!("-{region}.")) { continue; }
+        let (id, label, legacy_region) = gateway_region(g, &root, host);
+        if region != "auto" && region != id && region != legacy_region { continue; }
         let ip: Ipv4Addr = g.get("ip_address").and_then(Json::text).ok_or("Missing IPv4 gateway")?
             .parse().map_err(|_| "Invalid IPv4 gateway")?;
         if !public_ipv4(ip) { return Err("Riseup advertised a non-public gateway address".into()); }
@@ -187,13 +211,14 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
                 if ports.len() > 16 { return Err("Too many gateway ports".into()); }
             }
             if bridge_mode && !ports.is_empty() {
-                out.push(Gateway {host:host.into(),ip,ports:std::mem::take(&mut ports),bridge:bridge.take()});
+                out.push(Gateway {host:host.into(),ip,ports:std::mem::take(&mut ports),bridge:bridge.take(),
+                    region:id.clone(),label:label.clone(),legacy_region:legacy_region.clone()});
             }
         }
         // Prefer the usual OpenVPN port, followed by the other advertised ports.
         ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
         if !ports.is_empty() && !out.iter().any(|g: &Gateway| g.ip == ip) {
-            out.push(Gateway { host: host.into(), ip, ports, bridge });
+            out.push(Gateway { host: host.into(), ip, ports, bridge, region:id, label, legacy_region });
         }
     }
     if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
@@ -217,7 +242,11 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     results
 }
 fn escape_data(value: &str) -> String { value.replace('\\', "\\\\").replace(',', "\\,") }
-fn download<R: Runner>(r: &R, url: &str) -> Result<String, String> {
+fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
+    let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
+    if crate::kill_switch::offline_armed() {
+        return crate::kill_switch::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
+    }
     let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
         "--proto", "=https", "--tlsv1.2", "--connect-timeout", "5", "--max-time", "25",
         "--max-filesize", "65536", url], 28);
@@ -252,7 +281,7 @@ fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
     let fresh_ca=fs::metadata(&ca_path).ok().and_then(|m|m.modified().ok()).and_then(|t|t.elapsed().ok())
         .map(|age|age<Duration::from_secs(86400)).unwrap_or(false);
     if (!fresh_ca && !crate::kill_switch::armed()) || checked(r,"openssl", &["x509","-in",ca_file,"-noout","-checkend","604800"],5).is_err() {
-        let ca=download(r,"https://black.riseup.net/ca.crt")?;
+        let ca=download(r,"riseup-ca")?;
         let pending=dir.join("ca.pending"); let file=user::text(&pending)?;
         user::write_private(&pending,ca.as_bytes())?;
         checked(r,"openssl", &["x509","-in",file,"-noout","-checkend","604800"],5)?;
@@ -261,7 +290,7 @@ fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
     if validate_client(r,pem).is_ok() {
         if let Some(key)=credential_key(dir) {remember(cache,key,());} return Ok(());
     }
-    let combined = download(r, "https://api.black.riseup.net/3/cert")?;
+    let combined = download(r, "riseup-cert")?;
     let pending_path = dir.join("client.pending"); let pending = user::text(&pending_path)?;
     user::write_private(&pending_path, combined.as_bytes())?;
     let validate = (|| {
@@ -274,24 +303,46 @@ fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
+    static METADATA:Mutex<Option<(Instant,String)>>=Mutex::new(None);
+    let mut cache = METADATA.lock().map_err(|_| "Riseup directory cache is unavailable.")?;
+    if let Some((last, text)) = cache.as_ref() {
+        if last.elapsed() < Duration::from_secs(300) { return Ok(text.clone()); }
+    }
+    let file=user::data_dir()?.join("riseup").join("gateways.json");
+    let result=download(r,"riseup-gateways").and_then(|text| {
+        gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","obfs4"))?;
+        user::write_private(&file,text.as_bytes())?;
+        Ok(text)
+    });
+    let text=match result {
+        Ok(text) => text,
+        Err(error) => {
+            crate::attempt::check()?;
+            fs::read_to_string(&file).map_err(|_|error)?
+        }
+    };
+    *cache=Some((Instant::now(),text.clone()));
+    Ok(text)
+}
+
+pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
+    if !matches!(protocol,"udp"|"obfs4") { return Err("Unknown Riseup protocol.".into()); }
+    let data = gateway_directory(r)?;
+    let mut entries = gateways(&data,"auto",protocol)?;
+    entries.sort_by(|a,b| a.label.cmp(&b.label).then(a.region.cmp(&b.region)));
+    entries.dedup_by(|a,b| a.region==b.region);
+    let rows = entries.iter().map(|entry| crate::object(&[
+        ("id",crate::quote(&entry.region)), ("name",crate::quote(&entry.label)),
+        ("legacy",crate::quote(&entry.legacy_region)),
+    ])).collect::<Vec<_>>().join(",");
+    Ok(crate::object(&[("ok","true".into()),("regions",format!("[{rows}]"))]))
+}
+
 fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(Gateway,Option<f64>)>,String> {
-    static METADATA:OnceLock<Mutex<Option<Memo<String>>>>=OnceLock::new();
     static ORDER:OnceLock<Mutex<Option<Memo<Vec<(Gateway,Option<f64>)>>>>>=OnceLock::new();
     let network=network_key();
-    let meta=METADATA.get_or_init(||Mutex::new(None));
-    let metadata=if let Some(text)=cached(meta,&network,300) {text} else {
-        let file=user::data_dir()?.join("riseup").join("gateways.json");
-        let text=if crate::kill_switch::armed() {
-            fs::read_to_string(&file).map_err(|_|"Connect to Riseup once before enabling Block without VPN.")?
-        } else {
-            let text=download(r,"https://api.black.riseup.net/3/config/eip-service.json")?;
-            json::parse(&text)?;
-            user::write_private(&file,text.as_bytes())?;
-            text
-        };
-        gateways(&text,region,protocol)?; // Cache only validated, HTTPS-authenticated provider data.
-        remember(meta,network.clone(),text.clone()); text
-    };
+    let metadata=gateway_directory(r)?;
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
@@ -430,6 +481,15 @@ mod tests {
         assert_eq!(list[0].ports, vec![1194, 53, 80]);
         assert!(gateways(&metadata("199.58.83.11", "tcp"), "mtl", "udp").is_err());
         assert!(gateways(&metadata("199.58.83.11", "udp"), "par", "udp").is_err());
+    }
+    #[test] fn new_provider_location_is_discovered_and_selectable() {
+        let directory = metadata("199.58.83.11","udp")
+            .replace("\"host\":", "\"location\":\"New City\",\"host\":");
+        let entries=gateways(&directory,"auto","udp").unwrap();
+        assert_eq!(entries[0].label,"New City");
+        assert!(valid_region(&entries[0].region));
+        assert_eq!(gateways(&directory,&entries[0].region,"udp").unwrap(), entries);
+        assert!(gateways(&directory,&entries[0].region,"obfs4").is_err());
     }
     #[test] fn refuses_private_addresses_and_config_injection() {
         for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "100.100.100.100", "1.1.1.1\nup evil"] {

@@ -63,7 +63,7 @@ pub fn stop() -> Result<(),String> {
 
 pub fn endpoint()->Result<SocketAddr,String>{
     let peer = if Path::new("/var/lib/rustvpn/masque.json").is_file() { native::endpoint()? }
-        else { kill_switch::with_warp_registration(native::endpoint)? };
+        else { kill_switch::with_control_https(native::endpoint)? };
     if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
     peer.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
 }

@@ -29,7 +29,9 @@ Other Linux distributions need Qt Widgets 6.4+, Rust/Cargo 1.95+, Go 1.26.3+ wit
 
 **Kill switch** blocks internet access while disconnected, during activation, and after a tunnel failure. The service restores this policy at boot. Turn the switch off to restore ordinary internet access. Loopback and DHCP remain available. During connection, the selected provider endpoint is allowed through the firewall. The switch applies to the entire machine, including LAN and Tailscale traffic.
 
-You can toggle the kill switch on a connected tunnel. When you enable it offline, RustVPN prepares the selected provider before applying the block. The switch takes effect after preparation succeeds. WARP can register while offline blocking is active through a temporary service-only HTTPS allowance. Expired Riseup credentials and changes to provider endpoints can require temporarily turning blocking off.
+You can toggle the kill switch on a connected tunnel. When you enable it offline, RustVPN prepares the selected provider before applying the block. The switch takes effect after preparation succeeds. While blocking is active and the tunnel is disconnected, the service can briefly allow its own marked HTTPS traffic for WARP registration, Riseup gateway discovery and certificate renewal, and GitHub engine-version checks. This includes the service's HTTPS DNS bootstrap. Ordinary application traffic stays blocked.
+
+Riseup regions come from the provider's gateway directory and are filtered by the selected protocol. RustVPN refreshes the directory as needed, at most once every five minutes, and can use the last saved directory if a refresh fails.
 
 ### Troubleshooting
 

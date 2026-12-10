@@ -357,13 +357,15 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     Ok(success("Kill switch enabled."))
 }
 fn engine_updates<R: Runner + Sync>(r: &R) -> String {
-    let upstream = |path: &str, branch: bool| -> String {
-        let url = format!("https://api.github.com/repos/{path}");
-        let response = checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error",
-            "--proto", "=https", "--max-time", "8", &url], 9);
+    let upstream = |resource: &str, branch: bool| -> String {
+        let url = kill_switch::control_url(resource).expect("known engine resource");
+        let response = if kill_switch::offline_armed() { kill_switch::fetch_https(resource) } else {
+            checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error",
+                "--proto", "=https", "--max-time", "8", url], 9)
+        };
         let version = response.ok().and_then(|response| {
             let result = json::parse(&response).ok()?;
-            let value = if branch { result.get("commit")?.get("sha")? }
+            let value = if branch { result.get("object")?.get("sha")? }
                 else { result.get("tag_name")? };
             Some(value.text()?.to_owned())
         }).filter(|value| value.len() <= 48 && value.bytes().all(|byte|
@@ -371,9 +373,9 @@ fn engine_updates<R: Runner + Sync>(r: &R) -> String {
         quote(version.as_deref().unwrap_or(""))
     };
     thread::scope(|scope| {
-        let openvpn = scope.spawn(|| upstream("OpenVPN/openvpn3/branches/released", true));
-        let gotatun = scope.spawn(|| upstream("mullvad/gotatun/releases/latest", false));
-        let usque = upstream("Diniboy1123/usque/releases/latest", false);
+        let openvpn = scope.spawn(|| upstream("engine-openvpn3", true));
+        let gotatun = scope.spawn(|| upstream("engine-gotatun", false));
+        let usque = upstream("engine-usque", false);
         object(&[("ok", "true".into()), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
             ("gotatun", gotatun.join().unwrap_or_else(|_| quote(""))), ("usque", usque)])
     })
@@ -387,6 +389,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "engine_updates" => return engine_updates(runner),
+        "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),

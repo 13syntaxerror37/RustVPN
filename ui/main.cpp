@@ -24,6 +24,7 @@
 #include <QImage>
 #include <QHash>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLockFile>
@@ -36,6 +37,7 @@
 #include <QMessageBox>
 #include <QSettings>
 #include <QSizePolicy>
+#include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStackedWidget>
 #include <QStyle>
@@ -241,6 +243,7 @@ public:
             pages->setCurrentIndex(index);
             pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):QStringLiteral("RustVPN"));
+            if (index==1) refreshRegions();
         });
         root->addWidget(pages,1);
         for (auto *widget : findChildren<QWidget *>()) widget->setFocusPolicy(Qt::NoFocus);
@@ -259,7 +262,10 @@ public:
         autoConnectPending=!smoke && settings.value(QStringLiteral("autoConnect"),false).toBool();
         jobs.setMaxThreadCount(2);
         connect(&timer,&QTimer::timeout,this,[this]{poll();});
-        if (!smoke) { timer.start(5000); QTimer::singleShot(0,this,[this]{run(QStringLiteral("startup"),{},{});}); }
+        if (!smoke) { timer.start(5000); QTimer::singleShot(0,this,[this]{
+            run(QStringLiteral("startup"),{},{});
+            refreshRegions();
+        }); }
         render();
     }
     ~Window() override {
@@ -378,6 +384,8 @@ private:
     QMap<QString,ProviderCard *> vpnCards;
     QPushButton *power=nullptr;
     QComboBox *region=nullptr, *protocol=nullptr;
+    QElapsedTimer regionsRefreshed;
+    QString regionsProtocol, regionsRequested;
     QComboBox *dnsMode=nullptr;
     QMap<QString,ProviderCard *> dnsChoices;
     QString dnsProvider;
@@ -517,9 +525,7 @@ private:
         protocol=addOption(QStringLiteral("VPN protocol"));
         protocol->setToolTip(QStringLiteral("Choose obfs4 to connect through a Riseup censorship bridge."));
         vpnOptions->addWidget(riseupOptions);
-        const char *regions[][2]={{"Automatic","auto"},{"Montreal","mtl"},{"Miami","mia"},{"Paris","par"},{"Amsterdam","ams"}};
-        for (const auto &choice : regions)
-            region->addItem(QString::fromLatin1(choice[0]),QString::fromLatin1(choice[1]));
+        region->addItem(QStringLiteral("Automatic"),QStringLiteral("auto"));
         protocol->addItem(QStringLiteral("OpenVPN UDP"),QStringLiteral("udp"));
         protocol->addItem(QStringLiteral("Censorship bridge (obfs4)"),QStringLiteral("obfs4"));
         region->setCurrentIndex(qMax(0,region->findData(settings.value(QStringLiteral("region")))));
@@ -528,7 +534,8 @@ private:
             settings.setValue(QStringLiteral("region"),region->currentData()); render();
         });
         connect(protocol,&QComboBox::currentIndexChanged,this,[this]{
-            settings.setValue(QStringLiteral("riseupProtocol"),protocol->currentData()); render();
+            settings.setValue(QStringLiteral("riseupProtocol"),protocol->currentData());
+            refreshRegions(); render();
         });
         auto *warpOptions=new QWidget;
         rows=settingsLayout(warpOptions);
@@ -703,6 +710,7 @@ private:
         card->choice->setChecked(true);
         vpnOptions->setCurrentIndex(id==QStringLiteral("proton")?2:usingWireGuard()?1:0);
         if (initialized) {
+            if (id==QStringLiteral("riseup")) refreshRegions();
             vpnState=latest.value(id).toObject().value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
             render();
         }
@@ -756,7 +764,8 @@ private:
         protonImport->setText(protonReady?QStringLiteral("Replace profile…"):QStringLiteral("Import profile…"));
         wireguardSetupAction->setEnabled(!operationBusy && !choosingProfile);
         warpProtocol->setEnabled(!operationBusy && !engaged);
-        region->setEnabled(!operationBusy && !engaged); protocol->setEnabled(!operationBusy && !engaged);
+        region->setEnabled(!operationBusy && !engaged && region->count()>1 && regionsProtocol==protocol->currentData().toString());
+        protocol->setEnabled(!operationBusy && !engaged);
         for (auto *card : vpnCards) {
             card->choice->setEnabled(!operationBusy && !engaged);
             card->setDimmed(engaged);
@@ -789,8 +798,10 @@ private:
         qWarning().noquote()<<text; noticeText->setText(text.section('\n',0,0).left(150)); noticeText->setToolTip(text); notice->show();
     }
     QString connectionOptions() const {
+        const auto riseupRegion=regionsProtocol==protocol->currentData().toString()?region->currentData().toString():
+            settings.value(QStringLiteral("region"),QStringLiteral("auto")).toString();
         const auto transport=usingMasque()?QStringLiteral("endpoint/masque"):usingWireGuard()?QStringLiteral("endpoint/wireguard"):
-            region->currentData().toString()+QStringLiteral("/")+protocol->currentData().toString();
+            riseupRegion+QStringLiteral("/")+protocol->currentData().toString();
         return transport+QStringLiteral("/")+(defaultDns()?QStringLiteral("default"):dnsSelection())+
             ((offlineLock->isChecked())?QStringLiteral("/guard"):QString());
     }
@@ -814,8 +825,48 @@ private:
             QMetaObject::invokeMethod(this,[reply=work(),done] { done(reply); },Qt::QueuedConnection);
         });
     }
+    void refreshRegions() {
+        if (!region || !protocol || selectedProvider!=QStringLiteral("riseup")) return;
+        const auto transport=protocol->currentData().toString();
+        if (!regionsRequested.isEmpty() || (regionsProtocol==transport && regionsRefreshed.isValid() &&
+            regionsRefreshed.elapsed()<300000)) return;
+        regionsRequested=transport;
+        background([transport]{return invoke(QStringLiteral("riseup_regions"),transport);},[this,transport](const QJsonObject &reply){
+            regionsRequested.clear();
+            if (transport!=protocol->currentData().toString()) {
+                refreshRegions();
+                return;
+            }
+            if (!reply.value(QStringLiteral("ok")).toBool()) {
+                region->setToolTip(reply.value(QStringLiteral("message")).toString());
+                if (regionsProtocol==transport) regionsRefreshed.restart();
+                return;
+            }
+            {
+                const QSignalBlocker blocker(region);
+                const auto previous=settings.value(QStringLiteral("region")).toString();
+                region->clear();
+                region->addItem(QStringLiteral("Automatic"),QStringLiteral("auto"));
+                int selected=0;
+                for (const auto &entry:reply.value(QStringLiteral("regions")).toArray()) {
+                    const auto item=entry.toObject();
+                    const auto id=item.value(QStringLiteral("id")).toString();
+                    region->addItem(item.value(QStringLiteral("name")).toString(),id);
+                    if (id==previous || item.value(QStringLiteral("legacy")).toString()==previous)
+                        selected=region->count()-1;
+                }
+                region->setCurrentIndex(selected);
+                if (selected>0) settings.setValue(QStringLiteral("region"),region->currentData());
+            }
+            regionsProtocol=transport;
+            regionsRefreshed.restart();
+            region->setToolTip(QStringLiteral("Regions advertised by Riseup for the selected protocol."));
+            render();
+        });
+    }
     void poll() {
         if(polling || (operationBusy && intent!=Intent::None)) return;
+        if (isVisible() && tabs->currentIndex()==1) refreshRegions();
         polling=true; const auto epoch=generation;
         background([]{return invoke(QStringLiteral("snapshot"));},[this,epoch](const QJsonObject &reply){
             polling=false;

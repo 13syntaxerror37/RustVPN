@@ -23,7 +23,7 @@ const (
 	registrationMark = 42428
 )
 
-func registrationClient() (*http.Client, func()) {
+func controlClient(host string) (*http.Client, func()) {
 	dialer := net.Dialer{
 		Timeout: 4 * time.Second,
 		Control: func(_, _ string, conn syscall.RawConn) error {
@@ -48,18 +48,18 @@ func registrationClient() (*http.Client, func()) {
 	resolver := &http.Client{Transport: bootstrap, Timeout: 4 * time.Second, CheckRedirect: noRedirect}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
-			if address != warpAPI+":443" {
-				return nil, fmt.Errorf("unexpected WARP registration host")
+			if address != host+":443" {
+				return nil, fmt.Errorf("unexpected VPN control host")
 			}
 			request, err := http.NewRequestWithContext(ctx, http.MethodGet,
-				"https://cloudflare-dns.com/dns-query?name="+warpAPI+"&type=A", nil)
+				"https://cloudflare-dns.com/dns-query?name="+url.QueryEscape(host)+"&type=A", nil)
 			if err != nil {
 				return nil, err
 			}
 			request.Header.Set("Accept", "application/dns-json")
 			response, err := resolver.Do(request)
 			if err != nil {
-				return nil, fmt.Errorf("WARP API DNS bootstrap: %w", err)
+				return nil, fmt.Errorf("VPN control DNS bootstrap: %w", err)
 			}
 			defer response.Body.Close()
 			var dns struct {
@@ -112,7 +112,7 @@ func rustvpn_warp_http(path, token, payload *C.char) *C.char {
 	if bearer := C.GoString(token); bearer != "" {
 		request.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	client, close := registrationClient()
+	client, close := controlClient(warpAPI)
 	defer close()
 	reply, err := client.Do(request)
 	if err != nil {
@@ -129,6 +129,34 @@ func rustvpn_warp_http(path, token, payload *C.char) *C.char {
 	data, err := io.ReadAll(io.LimitReader(reply.Body, 65537))
 	if err != nil || len(data) > 65536 || strings.ContainsRune(string(data), 0) {
 		return C.CString("Could not read Cloudflare WARP API response")
+	}
+	return C.CString("ok\n"+string(data))
+}
+
+//export rustvpn_control_get
+func rustvpn_control_get(target *C.char) *C.char {
+	addr, err := url.Parse(C.GoString(target))
+	if err != nil || addr.Scheme != "https" {
+		return C.CString("Invalid VPN control URL")
+	}
+	switch addr.Host {
+	case "api.black.riseup.net", "black.riseup.net", "api.github.com":
+	default:
+		return C.CString("Unexpected VPN control host")
+	}
+	client, close := controlClient(addr.Host)
+	defer close()
+	reply, err := client.Get(addr.String())
+	if err != nil {
+		return C.CString(err.Error())
+	}
+	defer reply.Body.Close()
+	if reply.StatusCode != http.StatusOK {
+		return C.CString(fmt.Sprintf("VPN control endpoint returned HTTP %d", reply.StatusCode))
+	}
+	data, err := io.ReadAll(io.LimitReader(reply.Body, 65537))
+	if err != nil || len(data) > 65536 || strings.ContainsRune(string(data), 0) {
+		return C.CString("Invalid VPN control response")
 	}
 	return C.CString("ok\n"+string(data))
 }

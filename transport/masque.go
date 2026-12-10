@@ -42,7 +42,7 @@ func loadIdentity() (identity,error) {
     if err != nil { return id,err }
     pub,err := x509.MarshalPKIXPublicKey(&key.PublicKey)
     if err != nil { return id,err }
-    client,closeClient:=registrationClient()
+    client,closeClient:=controlClient(warpAPI)
     previousClient:=http.DefaultClient
     http.DefaultClient=client
     defer func(){http.DefaultClient=previousClient;closeClient()}()
