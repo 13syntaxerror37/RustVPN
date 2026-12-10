@@ -19,7 +19,7 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl a
 ./install.sh
 ```
 
-Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install `rustvpn.service`, and adds a launcher to your application menu. The desktop launcher and service share one installed executable. The service authorizes privileged requests from the installing account.
+Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install `rustvpn.service`, and adds a launcher to your application menu. The desktop launcher and service share one executable in the root-owned `/usr/local/rustvpn` directory. The service authorizes privileged requests from the installing account.
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, libcurl, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, and iputils.
 

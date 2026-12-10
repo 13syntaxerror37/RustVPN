@@ -14,7 +14,7 @@ fi
 build/engine-versions "$@"
 sh build.sh
 sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.service "$(id -u)"
-shared_binary=/usr/local/libexec/rustvpn-service
+shared_binary=/usr/local/rustvpn/rustvpn-service
 if [ ! -x "$shared_binary" ]; then
     printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
     exit 1

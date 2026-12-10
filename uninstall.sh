@@ -50,7 +50,7 @@ system_paths=(
     /etc/systemd/system/rustvpn.service /etc/systemd/system/rustvpn-dns.service /etc/systemd/system/rustvpn-dns-worker@.service
     /etc/systemd/system/tunnel-riseup.service
     "/etc/sudoers.d/95-rustvpn-dns-$EUID"
-    /usr/local/libexec/rustvpn-service /usr/local/libexec/rustvpn-dns-routing
+    /usr/local/rustvpn/rustvpn-service /usr/local/libexec/rustvpn-service /usr/local/libexec/rustvpn-dns-routing
     /etc/systemd/resolved.conf.d/95-rustvpn-routing.conf
     /etc/NetworkManager/conf.d/95-rustvpn-resolved.conf
     /run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf
@@ -121,7 +121,11 @@ rm -f -- /etc/systemd/system/rustvpn.service /etc/systemd/system/rustvpn-dns.ser
 if ! compgen -G '/etc/sudoers.d/95-rustvpn-dns-*' >/dev/null; then
     rm -f -- /usr/local/libexec/rustvpn-dns-routing
 fi
-for file in /usr/local/libexec/tunnel-dns-select /usr/local/libexec/rustvpn-dns-select /usr/local/libexec/rustvpn-service /usr/local/bin/rustvpn /usr/local/bin/rust-qt-vpn \
+rustvpn_files=()
+if [[ ! -L /usr/local/rustvpn ]]; then
+    rustvpn_files+=(/usr/local/rustvpn/rustvpn-service)
+fi
+for file in "${rustvpn_files[@]}" /usr/local/libexec/tunnel-dns-select /usr/local/libexec/rustvpn-dns-select /usr/local/libexec/rustvpn-service /usr/local/bin/rustvpn /usr/local/bin/rust-qt-vpn \
     /usr/local/share/applications/rustvpn.desktop /usr/local/share/applications/rust-qt-vpn.desktop \
     /usr/local/lib/systemd/system/rustvpn.service /usr/local/lib/systemd/system/rustvpn-dns.service /usr/local/lib/systemd/system/rustvpn-dns-worker@.service \
     /usr/local/lib/systemd/user/rustvpn-dns-user.service /usr/local/lib/systemd/user/tunnel-dns-user.service; do
@@ -131,6 +135,9 @@ for file in /usr/local/libexec/tunnel-dns-select /usr/local/libexec/rustvpn-dns-
         rm -f -- "$file"
     fi
 done
+if [[ -d /usr/local/rustvpn && ! -L /usr/local/rustvpn ]]; then
+    rmdir -- /usr/local/rustvpn 2>/dev/null || :
+fi
 # A crashed service can leave kernel routes even when no profile exists.
 # Remove only RustVPN's reserved interface names with a VPN link type.
 if command -v ip >/dev/null; then

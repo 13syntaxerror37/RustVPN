@@ -22,27 +22,29 @@ for directory in /usr/local /etc/systemd /etc/systemd/system; do
     [ ! -L "$directory" ] && [ "$(stat -c %u "$directory")" = 0 ] &&
         [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
 done
-directory=/usr/local/libexec
+directory=/usr/local/rustvpn
 if [ ! -e "$directory" ] && [ ! -L "$directory" ]; then
     install -d -m 0755 "$directory"
 fi
 [ ! -L "$directory" ] && [ "$(stat -c %u "$directory")" = 0 ] &&
     [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
 [ -d "$directory" ] || die "Expected a directory: $directory"
-# Older installers created libexec under umask 077. Preserve its read bits
-# while allowing desktop users to traverse it to the shared executable.
-chmod a+x -- "$directory"
-binary=/usr/local/libexec/rustvpn-service
+binary=$directory/rustvpn-service
+legacy_binary=/usr/local/libexec/rustvpn-service
 unit=/etc/systemd/system/rustvpn.service
 old_unit=/etc/systemd/system/rustvpn-dns.service
 old_worker=/etc/systemd/system/rustvpn-dns-worker@.service
 for path in "$binary" "$unit" "$old_unit" "$old_worker" /etc/rustvpn-firewall-owner; do
     [ ! -L "$path" ] || die "Refusing symbolic link: $path"
 done
+migrate_legacy_binary=no
 for path in "$unit" "$old_unit"; do
     if [ -e "$path" ]; then
-        grep -Fxq 'ExecStart=/usr/local/libexec/rustvpn-service --dns-router' "$path" ||
+        if grep -Fxq "ExecStart=$legacy_binary --dns-router" "$path"; then
+            migrate_legacy_binary=yes
+        elif ! grep -Fxq "ExecStart=$binary --dns-router" "$path"; then
             die "Existing unit does not belong to RustVPN: $path"
+        fi
     fi
 done
 if [ -e "$binary" ] && [ ! -f "$unit" ] && [ ! -f "$old_unit" ]; then
@@ -73,3 +75,13 @@ install -o root -g root -m 0644 "$temp/firewall-owner" /etc/rustvpn-firewall-own
 if [ -e "$old_worker" ]; then rm -- "$old_worker"; fi
 systemctl daemon-reload
 systemctl enable --now rustvpn.service
+if [ "$migrate_legacy_binary" = yes ] && [ ! -L "${legacy_binary%/*}" ] &&
+   [ -f "$legacy_binary" ] && [ ! -L "$legacy_binary" ] &&
+   [ "$(stat -c %u "$legacy_binary")" = 0 ]; then
+    if { command -v pacman >/dev/null && pacman -Qo -- "$legacy_binary" >/dev/null 2>&1; } ||
+       { command -v dpkg-query >/dev/null && dpkg-query -S "$legacy_binary" >/dev/null 2>&1; }; then
+        printf 'Kept package-owned legacy executable: %s\n' "$legacy_binary"
+    else
+        rm -- "$legacy_binary"
+    fi
+fi

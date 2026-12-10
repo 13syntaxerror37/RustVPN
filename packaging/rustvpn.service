@@ -6,9 +6,9 @@ Wants=network-pre.target
 
 [Service]
 StateDirectory=rustvpn
-ExecStartPre=/usr/local/libexec/rustvpn-service --restore-firewall
-ExecStart=/usr/local/libexec/rustvpn-service --dns-router
-ExecStopPost=/usr/local/libexec/rustvpn-service --recover-network
+ExecStartPre=/usr/local/rustvpn/rustvpn-service --restore-firewall
+ExecStart=/usr/local/rustvpn/rustvpn-service --dns-router
+ExecStopPost=/usr/local/rustvpn/rustvpn-service --recover-network
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30

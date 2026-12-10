@@ -53,15 +53,19 @@ jobs:
         id: installed
         run: |
           stage=$(mktemp -d)
-          DESTDIR="$stage" cmake --install build --prefix /opt/rustvpn
-          prefix="$stage/opt/rustvpn"
+          mkdir -p -m 0700 "$stage/opt/packaging-test/libexec"
+          touch "$stage/opt/packaging-test/libexec/unrelated"
+          DESTDIR="$stage" cmake --install build --prefix /opt/packaging-test
+          prefix="$stage/opt/packaging-test"
           test -L "$prefix/bin/rustvpn"
-          test "$prefix/bin/rustvpn" -ef "$prefix/libexec/rustvpn-service"
+          test "$prefix/bin/rustvpn" -ef "$prefix/rustvpn/rustvpn-service"
           chmod o+x "$stage"
           sudo -u nobody test -x "$prefix/bin/rustvpn"
-          grep -Fxq 'ExecStart=/opt/rustvpn/libexec/rustvpn-service --dns-router' "$prefix/lib/systemd/system/rustvpn.service"
+          test "$(stat -c '%a' "$prefix/libexec")" = 700
+          test -f "$prefix/libexec/unrelated"
+          grep -Fxq 'ExecStart=/opt/packaging-test/rustvpn/rustvpn-service --dns-router' "$prefix/lib/systemd/system/rustvpn.service"
           test -f "$prefix/share/applications/rustvpn.desktop"
-          bytes=$(stat -c '%s' "$prefix/libexec/rustvpn-service")
+          bytes=$(stat -c '%s' "$prefix/rustvpn/rustvpn-service")
           printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
       - name: Release executable size ${{ steps.installed.outputs.size }}
         run: stat -c '%s bytes' build/rustvpn
