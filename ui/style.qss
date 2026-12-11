@@ -21,7 +21,6 @@ QFrame#headerPill { background:palette(alternate-base); border:0; border-radius:
 QPushButton#power:disabled { background:palette(button); border-color:@cardBorder@; }
 QPushButton#power[phase="online"]:disabled { background:@accent@; border-color:@accent@; }
 QPushButton#power[phase="connecting"]:disabled { background:#f3dda3; border-color:#f3dda3; }
-QLabel#providerTags { color:@muted@; font-size:11px; }
 QLabel#settingsLabel { color:@settingsText@; }
 QLabel#providerTitle[dimmed="true"] { color:@muted@; }
 
@@ -39,12 +38,17 @@ QPushButton:disabled, QComboBox:disabled { color:palette(mid); }
 QComboBox { padding-right:30px; }
 QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:top right; width:26px; border:0; }
 QComboBox::down-arrow { image:none; }
-QComboBox QAbstractItemView {
+QMenu#comboPopup {
     background:palette(base);
-    color:palette(text);
     border:1px solid @cardBorder@;
-    border-radius:8px;
-    padding:3px;
-    selection-background-color:@accent@;
-    selection-color:@accentInk@;
+    border-radius:12px;
+    padding:4px;
 }
+QMenu#comboPopup::item {
+    background:transparent;
+    border-radius:8px;
+    padding:7px 12px;
+}
+QMenu#comboPopup::item:checked { background:palette(alternate-base); }
+QMenu#comboPopup::item:selected { background:@accent@; color:@accentInk@; }
+QMenu#comboPopup::indicator { width:0; }

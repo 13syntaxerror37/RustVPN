@@ -3,6 +3,7 @@
 #include "diagnostics.h"
 #include "icons.h"
 #include <QAbstractButton>
+#include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
@@ -133,6 +134,33 @@ private:
 };
 
 class RoundedCombo final : public QComboBox {
+public:
+    RoundedCombo() {
+        popup.setObjectName(QStringLiteral("comboPopup"));
+        popup.setWindowFlag(Qt::NoDropShadowWindowHint);
+        popup.setAttribute(Qt::WA_TranslucentBackground);
+        connect(&popup,&QMenu::triggered,this,[this](QAction *action){
+            setCurrentIndex(action->data().toInt());
+        });
+    }
+
+    void showPopup() override {
+        popup.clear();
+        popup.setMinimumWidth(width());
+        for (int index=0; index<count(); ++index) {
+            auto *item=popup.addAction(itemText(index));
+            item->setData(index);
+            item->setCheckable(true);
+            item->setChecked(index==currentIndex());
+            item->setEnabled(model()->flags(model()->index(index,modelColumn(),rootModelIndex())).testFlag(Qt::ItemIsEnabled));
+        }
+        if (!popup.isEmpty()) popup.popup(mapToGlobal(QPoint(0,height()+4)));
+    }
+
+    void hidePopup() override {
+        popup.hide();
+        QComboBox::hidePopup();
+    }
 protected:
     void paintEvent(QPaintEvent *event) override {
         QComboBox::paintEvent(event);
@@ -148,6 +176,8 @@ protected:
         chevron.lineTo(center+QPointF(3,-1));
         painter.drawPath(chevron);
     }
+private:
+    QMenu popup{this};
 };
 
 static QIcon brand(const char *name) {
@@ -193,8 +223,13 @@ public:
         image->setFixedSize(32,32);
         content->addWidget(image);
         name=label(title,"providerTitle");
+        if (!tags.isEmpty()) {
+            const auto muted=palette().color(QPalette::PlaceholderText).name();
+            name->setTextFormat(Qt::RichText);
+            name->setText(title.toHtmlEscaped()+QStringLiteral("  <span style='font-size:11px; font-weight:normal; color:%1'>%2</span>")
+                .arg(muted,tags.join(QStringLiteral(" · ")).toHtmlEscaped()));
+        }
         content->addWidget(name);
-        if (!tags.isEmpty()) content->addWidget(label(tags.join(QStringLiteral(" · ")),"providerTags"));
         content->addStretch();
         for (auto *child : choice->findChildren<QWidget *>()) child->setAttribute(Qt::WA_TransparentForMouseEvents);
         row->addWidget(choice,1);
@@ -402,6 +437,20 @@ public:
                 }
             }
         }
+        tabs->setCurrentIndex(2);
+        dnsMode->showPopup();
+        QApplication::processEvents();
+        auto *dnsPopup=dnsMode->findChild<QMenu *>(QStringLiteral("comboPopup"));
+        if (!dnsPopup || !dnsPopup->isVisible() || dnsPopup->actions().size()!=dnsMode->count()) {
+            qCritical()<<"DNS dropdown did not open its selection menu";
+            return false;
+        }
+        const int alternate=(dnsMode->currentIndex()+1)%dnsMode->count();
+        dnsPopup->actions().at(alternate)->trigger();
+        dnsMode->hidePopup();
+        if (dnsMode->currentIndex()!=alternate) return false;
+        tabs->setCurrentIndex(3);
+        QApplication::processEvents();
         const auto activeTab=tabs->tabRect(tabs->currentIndex());
         const auto navigation=tabs->grab().toImage();
         const auto dpr=navigation.devicePixelRatio();
@@ -657,6 +706,11 @@ private:
         transport->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " MUSTELA_USQUE_VERSION),"settingsLabel"));
         setup->addRow(QStringLiteral("Mustela VPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
         setup->addRow(QStringLiteral("Arti"),label(QStringLiteral(MUSTELA_ARTI_VERSION),"settingsLabel"));
+        auto *dnsVersions=label(QStringLiteral("Built-in · Quinn " MUSTELA_QUINN_VERSION),"settingsLabel");
+        dnsVersions->setToolTip(QStringLiteral("DoQ: Quinn " MUSTELA_QUINN_VERSION
+            "\nDoH3: h3 " MUSTELA_H3_VERSION " + h3-quinn " MUSTELA_H3_QUINN_VERSION
+            "\nDoH2: Hyper " MUSTELA_HYPER_VERSION));
+        transport->addRow(QStringLiteral("Encrypted DNS"),dnsVersions);
         auto *lyrebird=label(QStringLiteral(MUSTELA_LYREBIRD_REVISION),"settingsLabel");
         lyrebird->setToolTip(QStringLiteral(MUSTELA_LYREBIRD_VERSION));
         setup->addRow(QStringLiteral("Lyrebird"),lyrebird);
@@ -686,22 +740,47 @@ private:
                     results.addAction(QStringLiteral("Mustela VPN • Release check unavailable"))->setEnabled(false);
                 }
                 const auto add = [this,&results,&reply](const QString &id,const QString &name,
-                    const QString &installed,bool revision) {
+                    const QString &installed,const QString &option,const QString &package = {},
+                    bool revision = false) {
                     const auto latest=reply.value(id).toString();
-                    if (latest.isEmpty() || latest==installed) {
+                    const bool crate=option==QStringLiteral("--update-crate");
+                    const auto installedVersion=QVersionNumber::fromString(installed);
+                    const auto latestVersion=QVersionNumber::fromString(latest);
+                    if (latest.isEmpty() || latest==installed || (crate && latestVersion<=installedVersion)) {
                         results.addAction(name+(latest.isEmpty()?QStringLiteral(" • Check unavailable"):
                             QStringLiteral(" • Current")))->setEnabled(false);
                         return;
                     }
-                    auto *item=results.addAction(name+QStringLiteral(" • ")+
-                        (revision?latest.left(8):latest)+QStringLiteral(" • Copy update command"));
-                    connect(item,&QAction::triggered,this,[this,id]{
-                        copySourceUpdate(QStringLiteral("--update-engine"),id);
+                    const auto version=revision?latest.left(8):latest;
+                    // Cargo only updates within the manifest's declared version requirements.
+                    const bool newSeries=crate && (latestVersion.majorVersion()!=installedVersion.majorVersion() ||
+                        (installedVersion.majorVersion()==0 &&
+                         (latestVersion.minorVersion()!=installedVersion.minorVersion() || installedVersion.minorVersion()==0)));
+                    if (newSeries) {
+                        auto *item=results.addAction(name+QStringLiteral(" • ")+version+QStringLiteral(" • Open upstream release"));
+                        connect(item,&QAction::triggered,this,[package,latest]{
+                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://crates.io/crates/%1/%2").arg(package,latest)));
+                        });
+                        item->setToolTip(QStringLiteral("This version requires changing the source manifest."));
+                        return;
+                    }
+                    auto *item=results.addAction(name+QStringLiteral(" • ")+version+QStringLiteral(" • Copy update command"));
+                    connect(item,&QAction::triggered,this,[this,option,package,id]{
+                        copySourceUpdate(option,package.isEmpty()?id:package);
                     });
                 };
-                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(MUSTELA_OPENVPN3_REV),true);
-                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" MUSTELA_GOTATUN_VERSION),false);
-                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(MUSTELA_USQUE_VERSION),false);
+                const auto engine=QStringLiteral("--update-engine");
+                const auto cargo=QStringLiteral("--update-crate");
+                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(MUSTELA_OPENVPN3_REV),engine,{},true);
+                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" MUSTELA_GOTATUN_VERSION),engine);
+                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(MUSTELA_USQUE_VERSION),engine);
+                add(QStringLiteral("arti"),QStringLiteral("Arti"),QStringLiteral(MUSTELA_ARTI_VERSION),cargo,QStringLiteral("arti-client"));
+                add(QStringLiteral("lyrebird"),QStringLiteral("Lyrebird"),QStringLiteral(MUSTELA_LYREBIRD_VERSION),
+                    QStringLiteral("--update-go-module"),QStringLiteral("gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird"));
+                add(QStringLiteral("quinn"),QStringLiteral("DNS · Quinn"),QStringLiteral(MUSTELA_QUINN_VERSION),cargo,QStringLiteral("quinn"));
+                add(QStringLiteral("h3"),QStringLiteral("DNS · h3"),QStringLiteral(MUSTELA_H3_VERSION),cargo,QStringLiteral("h3"));
+                add(QStringLiteral("h3-quinn"),QStringLiteral("DNS · h3-quinn"),QStringLiteral(MUSTELA_H3_QUINN_VERSION),cargo,QStringLiteral("h3-quinn"));
+                add(QStringLiteral("hyper"),QStringLiteral("DNS · Hyper"),QStringLiteral(MUSTELA_HYPER_VERSION),cargo,QStringLiteral("hyper"));
                 results.exec(updates->mapToGlobal(QPoint(0,updates->height())));
             });
         });

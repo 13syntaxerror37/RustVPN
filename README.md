@@ -21,7 +21,7 @@ Download the x86-64 AppImage from [GitHub Releases](../../releases), make it exe
 
 ```sh
 chmod +x MustelaVPN-v*-x86_64.AppImage
-./MustelaVPN-v0.9.5-x86_64.AppImage --install
+./MustelaVPN-v0.9.6-x86_64.AppImage --install
 ```
 
 Launch Mustela VPN from the application menu after setup. The installer copies the image to the root-owned service path and registers it with systemd. The same download supports `--uninstall` and `--uninstall --audit`. The host still needs systemd-resolved and the networking tools listed above.
@@ -41,7 +41,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ### Update or uninstall
 
-Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled engine versions, including Arti and Lyrebird. **Check for updates** checks Mustela VPN and its VPN engines. Source builds can update individual direct dependencies with `./install.sh --update-crate CRATE` or `./install.sh --update-go-module MODULE`.
+Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled engine versions, including Arti and Lyrebird. **Check for updates** checks Mustela VPN, the embedded VPN engines, Arti, Lyrebird, and the encrypted DNS transport libraries. Compatible component updates offer a source rebuild command. AppImage users can update the bundled components by installing a new AppImage. Source builds can update individual direct dependencies with `./install.sh --update-crate CRATE` or `./install.sh --update-go-module MODULE`.
 
 Quit Mustela VPN before uninstalling. Run `bash uninstall.sh --audit` to list current installation paths, or `bash uninstall.sh` to remove the app, its service, and its saved settings and credentials.
 
