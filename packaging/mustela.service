@@ -5,7 +5,6 @@ Before=network-pre.target NetworkManager.service
 Wants=network-pre.target
 
 [Service]
-StateDirectory=mustela
 ExecStartPre=/usr/local/mustela/mustela-service --restore-firewall
 ExecStart=/usr/local/mustela/mustela-service --dns-router
 ExecStopPost=/usr/local/mustela/mustela-service --recover-network
@@ -18,7 +17,7 @@ NoNewPrivileges=true
 CapabilityBoundingSet=CAP_NET_ADMIN
 ProtectKernelTunables=true
 ProtectSystem=strict
-ReadWritePaths=/run
+ReadWritePaths=/run /usr/local/mustela/state
 ProtectHome=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

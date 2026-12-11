@@ -160,9 +160,11 @@ fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &s
         quote(secret), quote(pin), quote(endpoint), quote(ipv4), quote(ipv6))
 }
 
+const MASQUE_IDENTITY: &str = "/usr/local/mustela/state/masque.json";
+
 pub(crate) fn prepare_masque() -> Result<(), String> {
     use p256::{pkcs8::EncodePublicKey, SecretKey};
-    let path = crate::sys::path("/var/lib/mustela/masque.json");
+    let path = crate::sys::path(MASQUE_IDENTITY);
     const REGISTER: &str = "/v0a4471/reg";
     let path = path.as_path();
     if path.is_file() { return Ok(()); }
@@ -203,7 +205,7 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
 /// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
 #[cfg(windows)]
 pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
-    let stored = std::fs::read_to_string(crate::sys::path("/var/lib/mustela/masque.json"))
+    let stored = std::fs::read_to_string(crate::sys::path(MASQUE_IDENTITY))
         .map_err(|error| format!("Could not read the saved MASQUE identity: {error}"))?;
     let identity = json::parse(&stored)?;
     let ipv4 = text(&identity, "IPv4")?.parse().map_err(|_| ERR)?;

@@ -14,7 +14,7 @@ import (
 
 const device = "mustela0"
 
-func credentials() string { return "/var/lib/mustela/masque.json" }
+func credentials() string { return "/usr/local/mustela/state/masque.json" }
 
 type tunFile struct { *os.File }
 func (t tunFile) ReadPacket(b []byte) (int, error) { return t.Read(b) }

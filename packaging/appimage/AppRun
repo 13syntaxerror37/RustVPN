@@ -2,54 +2,35 @@
 set -eu
 APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 case ${1-} in
-    --install|--install-gui|--update-gui)
+    --install|--install-gui)
         [ -n "${APPIMAGE:-}" ] || { echo 'Run installation from the AppImage file.' >&2; exit 1; }
-        source=$(readlink -f -- "$APPIMAGE")
+        case ${2-} in
+            '') approval=keep;;
+            --disconnect) approval=disconnect;;
+            --replace) echo 'Update the desktop AppImage through your package manager or open a new download.' >&2; exit 1;;
+            *) echo 'Unknown service installation option.' >&2; exit 1;;
+        esac
         scratch=$(mktemp -d)
-        update_dir=
-        trap 'rm -rf -- "$scratch"; if [ -n "$update_dir" ]; then rm -rf -- "$update_dir"; fi' EXIT
+        trap 'rm -rf -- "$scratch"' EXIT
         share=$APPDIR/usr/share/mustela
         repo=$(cat "$share/release-repository.txt")
-        . "$share/release-download.sh"
-        if [ "$1" = --update-gui ]; then
-            tag=${2-}
-            image=MustelaVPN-$tag-x86_64.AppImage
-            [ -O "$source" ] && [ -w "$(dirname -- "$source")" ] ||
-                { echo 'Update the AppImage from a user-owned file in a writable directory.' >&2; exit 1; }
-            update_dir=$(mktemp -d -- "$(dirname -- "$source")/.mustela-update.XXXXXXXX")
-            payload=$update_dir/update.AppImage
-            release_download "$repo" "$tag" "$image" "$payload" ||
-                { echo 'Could not verify or download the Mustela VPN release.' >&2; exit 1; }
-            chmod u+x "$payload"
-            env -u APPIMAGE -u APPDIR APPIMAGE_EXTRACT_AND_RUN=1 "$payload" --install-gui --replace "$source"
-            exit
-        fi
-        replacement=
-        disconnect=
-        case ${2-} in
-            --replace) replacement=${3:?Missing installed AppImage path};;
-            --disconnect) disconnect=--disconnect;;
-            '')
-                # Older updaters hand off a disposable download without its real destination.
-                if [ "${source##*/}" = update.AppImage ] &&
-                    [ "$(dirname -- "$(dirname -- "$source")")" = "$(realpath -m -- "${TMPDIR:-/tmp}")" ]; then
-                    echo 'Quit Mustela VPN, download the new AppImage to a folder you want to keep it in, and open it there.' >&2
-                    exit 1
-                fi
-                ;;
-            *) echo 'Unknown installation option.' >&2; exit 1;;
-        esac
         tag=v$(cat "$share/release-version.txt")
-        asset=MustelaService-$tag-x86_64.tar.gz
-        # Stage the separate service and installer outside the AppImage mount.
-        release_download "$repo" "$tag" "$asset" "$scratch/service.tar.gz" ||
+        . "$share/release-download.sh"
+        release_download "$repo" "$tag" "MustelaService-$tag-x86_64.tar.gz" "$scratch/service.tar.gz" ||
             { echo 'Could not verify or download the Mustela VPN system service.' >&2; exit 1; }
-        mkdir "$scratch/packaging"
-        cp "$share/install.sh" "$scratch/install.sh"
-        cp "$share/packaging/"* "$scratch/packaging/"
-        cp "$share/mustela.desktop" "$scratch/packaging/"
-        /bin/sh "$scratch/install.sh" --appimage "$source" "$1" "$scratch/service.tar.gz" "$disconnect" "$replacement"
+        install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
+        install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
+        if [ "$1" = --install-gui ]; then
+            command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to authorize service setup from the desktop.' >&2; exit 1; }
+            pkexec --disable-internal-agent "$scratch/install-service" "$scratch/service.tar.gz" "$approval"
+        else
+            sudo "$scratch/install-service" "$scratch/service.tar.gz" "$scratch/mustela.service" "$(id -u)" "$approval"
+        fi
         exit
+        ;;
+    --update-gui)
+        echo 'Update the desktop AppImage through your package manager or open a new download.' >&2
+        exit 1
         ;;
     --uninstall)
         shift

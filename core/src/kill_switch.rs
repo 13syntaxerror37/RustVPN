@@ -6,9 +6,10 @@ use crate::sys::{self, ipc};
 use std::{fs, io, net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
-pub(crate) const OWNER_FILE: &str = "/etc/mustela-firewall-owner";
-const TOR_OFF: &str = "/var/lib/mustela/tor-setup-off";
-const LOCK: &str = "/var/lib/mustela/block-offline";
+pub(crate) const OWNER_FILE: &str = "/usr/local/mustela/owner";
+const TOR_OFF: &str = "/usr/local/mustela/state/tor-setup-off";
+const LOCK: &str = "/usr/local/mustela/state/block-offline";
+const PREFERENCES: &str = "/run/mustela-preferences";
 const ARMED: &str = "/run/mustela-killswitch-armed";
 const TABLE: &str = "mustela_killswitch";
 const COMMENT: &str = "Mustela VPN kill switch";
@@ -34,17 +35,17 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
 }
 
-pub(crate) fn warp_profile() -> Result<String, String> {
-    exchange("warp-enroll", true)
+pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
+    exchange(request,true)
 }
 
 pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
     exchange(&format!("https {resource}"), true)
 }
 
-fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
+fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https "]
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint "]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -73,7 +74,7 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
         }
         match stream.read(&mut buffer) {
             Ok(0) => break,
-            Ok(size) if output.len() + size <= (if fetch_profile { 65_544 } else { 4096 }) =>
+            Ok(size) if output.len() + size <= (if expect_data { 65_544 } else { 4096 }) =>
                 output.extend_from_slice(&buffer[..size]),
             Ok(_) => return Err("Mustela VPN service response is too long.".into()),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
@@ -83,9 +84,8 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     }
     let reply = String::from_utf8_lossy(&output);
     match reply.as_ref() {
-        "ok" if !fetch_profile => Ok(String::new()),
-        profile if fetch_profile && profile.starts_with("profile\n") => Ok(profile[8..].into()),
-        data if fetch_profile && data.starts_with("data\n") => Ok(data[5..].into()),
+        "ok" if !expect_data => Ok(String::new()),
+        data if expect_data && data.starts_with("data\n") => Ok(data[5..].into()),
         "" => Err("No response from the Mustela VPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
@@ -102,9 +102,21 @@ pub(crate) fn release() -> Result<(), String> {
     if available() { request("release") } else { Ok(()) }
 }
 
-pub(crate) fn tor_setup_enabled() -> bool { !crate::sys::path(TOR_OFF).is_file() }
+fn preference(path: &str, marker: &str) -> bool {
+    if sys::is_admin() { return sys::path(path).is_file(); }
+    fs::read_to_string(sys::path(PREFERENCES)).is_ok_and(|settings| settings.lines().any(|line| line == marker))
+}
 
-pub(crate) fn locked() -> bool { crate::sys::path(LOCK).is_file() }
+pub(crate) fn tor_setup_enabled() -> bool { !preference(TOR_OFF,"tor-off") }
+
+pub(crate) fn locked() -> bool { preference(LOCK,"locked") }
+
+fn publish_preferences() -> Result<(),String> {
+    let mut preferences=String::new();
+    if locked() { preferences.push_str("locked\n"); }
+    if !tor_setup_enabled() { preferences.push_str("tor-off\n"); }
+    fs::write(sys::path(PREFERENCES),preferences).map_err(|error|error.to_string())
+}
 
 pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
     request(if enable { "lock" } else { "unlock" })
@@ -115,7 +127,7 @@ pub(crate) fn after_disconnect() -> Result<(), String> {
 }
 
 pub(crate) fn restore() -> Result<(), String> {
-    after_disconnect_service()
+    after_disconnect_service().and(publish_preferences())
 }
 
 #[derive(Clone, Copy)]
@@ -226,7 +238,7 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
     })
 }
 
-fn control_get(resource: &str) -> Result<String, String> {
+pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let reply = crate::control_http::request(host, &format!("/{path}"), http::Method::GET,
@@ -412,7 +424,26 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     let response = if let Some(message) = request {
                         let result = crate::attempt::scoped(stream.source(), || {
                             if message == "warp-enroll" {
-                                return crate::wireguard::service_enroll_warp().map(|profile| format!("profile\n{profile}"));
+                                return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
+                            }
+                            if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
+                                let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                return crate::wireguard::pinned_profile(provider,false)
+                                    .map(|(_,endpoint)| format!("data\n{endpoint}"));
+                            }
+                            for (prefix,legacy) in [("wireguard-import ",false),("wireguard-migrate ",true)] {
+                                if let Some(payload)=message.strip_prefix(prefix) {
+                                    let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
+                                    let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                    return crate::wireguard::service_import(provider,profile,legacy).map(|()| String::from("ok"));
+                                }
+                            }
+                            if message=="riseup-prepare" {
+                                return crate::riseup::service_credentials().map(|()| String::from("ok"));
+                            }
+                            if let Some(payload)=message.strip_prefix("riseup-migrate ") {
+                                let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
+                                return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
                             }
                             if let Some(resource) = message.strip_prefix("https ") {
                                 return control_get(resource).map(|body| format!("data\n{body}"));
@@ -420,6 +451,8 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             apply(&System, &message).map(|()| String::from("ok"))
                         });
                         let result = result.and_then(|reply| {
+                            if matches!(message.as_str(),"lock"|"unlock"|"tor-setup-on"|"tor-setup-off") ||
+                                message.starts_with("live ") || message.starts_with("live-masque ") { publish_preferences()?; }
                             if message == "unlock" && crate::openvpn::active().is_none()
                                 && crate::gota::active().is_none() && crate::masque::active().is_none() {
                                 crate::routing_service::cleanup()?;

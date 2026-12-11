@@ -15,10 +15,18 @@ launcher=$HOME/.local/bin/mustela
 binary=/usr/local/mustela/mustela-service
 unit=/etc/systemd/system/mustela.service
 user_paths=(
-    "$config/Mustela VPN/Mustela VPN.conf" "$config/autostart/mustela-login.desktop"
-    "$data/Mustela VPN/Mustela VPN" "$data/mustela" "$data/applications/mustela.desktop"
-    "$state/mustela" "$data/icons/hicolor/256x256/apps/mustela.png"
+    "$config/Mustela VPN/Mustela VPN.conf"
+    "$data/Mustela VPN/Mustela VPN" "$data/mustela" "$state/mustela"
 )
+
+entry=$data/applications/mustela.desktop
+icon=$data/icons/hicolor/256x256/apps/mustela.png
+if [[ -z ${MUSTELA_UNINSTALL_IMAGE:-} ]]; then
+    user_paths+=("$config/autostart/mustela-login.desktop")
+    if [[ -f $entry && ! -L $entry ]] && grep -Fxq "Exec=\"$launcher\"" "$entry"; then
+        user_paths+=("$entry" "$icon")
+    fi
+fi
 
 if [[ $# == 1 && $1 == --audit ]]; then
     for path in "$launcher" "${user_paths[@]}" "$binary" "$unit" \
@@ -69,13 +77,16 @@ policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
 override=/run/systemd/resolved.conf.d/zzzz-mustela-service.conf
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-for path in /usr/local /etc/systemd /etc/systemd/system "$directory" "$binary" "$unit"; do
+for path in /usr/local /etc/systemd /etc/systemd/system "$directory" "$binary" "$directory/mustela.service"; do
     [[ ! -L $path ]] || die "Unsafe installation path: $path"
     if [[ -e $path ]]; then
         [[ $(stat -c %u -- "$path") = 0 ]] &&
             (( (0$(stat -c %a -- "$path") & 022) == 0 )) || die "Unsafe installation path: $path"
     fi
 done
+if [[ -L $unit && $(readlink -- "$unit") != "$directory/mustela.service" ]]; then
+    die "Cannot identify the Mustela VPN unit at $unit."
+fi
 if [[ -e $unit ]]; then
     [[ -f $unit ]] && grep -Fxq "ExecStart=$binary --dns-router" "$unit" ||
         die "Cannot identify the Mustela VPN unit at $unit."
@@ -84,12 +95,12 @@ if [[ -e $directory ]]; then
     [[ -d $directory ]] || die "Expected a directory: $directory"
     unexpected=$(find "$directory" -mindepth 1 -maxdepth 1 \
         ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service ! -name lib \
-        ! -name '.mustela-service.*' -print -quit)
+        ! -name state ! -name owner ! -name mustela.service ! -name '.mustela-service.*' -print -quit)
     [[ -z $unexpected ]] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
 
 # Clear the persistent lock before systemd calls the service's recovery hook.
-rm -f -- /var/lib/mustela/block-offline
+rm -f -- /var/lib/mustela/block-offline "$directory/state/block-offline"
 if [[ -f $unit ]]; then
     systemctl disable --now mustela.service || :
     if systemctl is-active --quiet mustela.service; then die 'Mustela VPN service is still running.'; fi
@@ -139,7 +150,7 @@ else
     fi
 fi
 rm -f -- /etc/mustela-firewall-owner /run/mustela-firewall.sock \
-    /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque} \
+    /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,profiles,preferences} \
     /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit" "$policy"
 rm -rf -- /var/lib/mustela /run/mustela-openvpn "$directory"
 systemctl daemon-reload
@@ -148,7 +159,7 @@ fi
 
 if [[ -L $launcher ]]; then
     case $(readlink -- "$launcher") in
-        "$binary"|"$data/mustela/desktop/launch"|"$data/mustela/mustela"|*.AppImage|*.appimage) rm -- "$launcher";;
+        "$binary"|"$data/mustela/desktop/launch"|"$data/mustela/mustela") rm -- "$launcher";;
     esac
 fi
 rm -rf -- "${user_paths[@]}"

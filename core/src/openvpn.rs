@@ -46,16 +46,6 @@ pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     fields.nth(1)?.parse().ok()
 }
 
-fn credentials(bytes: &str) -> Result<Vec<u8>, String> {
-    if bytes.len() > 24_576 || bytes.len() % 2 != 0 ||
-        !bytes.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Invalid OpenVPN credential data.".into());
-    }
-    (0..bytes.len()).step_by(2)
-        .map(|i| u8::from_str_radix(&bytes[i..i+2], 16).map_err(|e| e.to_string()))
-        .collect()
-}
-
 fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;
     for label in labels {
@@ -110,8 +100,8 @@ fn provider_dns(servers: &str) -> Result<(), String> {
 
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
-    let (Some(mode), Some(protocol), Some(remotes), Some(ca), Some(client)) =
-        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+    let (Some(mode), Some(protocol), Some(remotes)) =
+        (fields.next(), fields.next(), fields.next())
         else { return Err("Incomplete OpenVPN request.".into()); };
     if fields.next().is_some() || !matches!(protocol, "udp" | "tcp")
         || (mode != "default" && !dns::valid_mode(mode)) {
@@ -132,8 +122,9 @@ pub fn start(request: &str) -> Result<(), String> {
     crate::ensure_nm_clear(&System)?;
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
-    let ca = pem_blocks(&credentials(ca)?, &["CERTIFICATE"])?;
-    let cert = credentials(client)?;
+    let credentials = riseup::credential_directory();
+    let ca = pem_blocks(&riseup::read_credential(&credentials.join("ca.pem"))?, &["CERTIFICATE"])?;
+    let cert = riseup::read_credential(&credentials.join("client.pem"))?;
     let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
@@ -206,19 +197,6 @@ pub fn start(request: &str) -> Result<(), String> {
         stop_process(&mut process)?;
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_credentials_are_bounded_and_cannot_inject_options() {
-        assert_eq!(credentials("70656d").unwrap(), b"pem");
-        assert!(credentials("0").is_err());
-        assert!(credentials("00\n--up").is_err());
-        assert!(credentials(&"00".repeat(12_289)).is_err());
-    }
 }
 
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {

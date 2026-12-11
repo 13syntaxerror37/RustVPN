@@ -234,6 +234,7 @@ pub fn serve() -> Result<(),String> {
     #[cfg(unix)]
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
+    crate::wireguard::refresh_profile_status()?;
     let firewall=kill_switch::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
@@ -289,6 +290,7 @@ pub fn serve() -> Result<(),String> {
     let restored = cleanup();
     if let Some(resolver) = &resolver { resolver.clear(); }
     let _ = fs::remove_file(crate::sys::path(VERSION));
+    let _ = fs::remove_file(crate::sys::path(crate::wireguard::PROFILES));
     let tunnels = stop_tunnels();
     let unblocked = if stopping { ipv6::sync(&r, &[]) } else { ipv6::clear_confirmation() };
     result.and(restored).and(tunnels).and(unblocked)
