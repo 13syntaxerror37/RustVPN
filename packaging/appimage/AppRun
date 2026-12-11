@@ -1,0 +1,56 @@
+#!/bin/sh
+set -eu
+APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case ${1-} in
+    --install|--install-gui)
+        [ -n "${APPIMAGE:-}" ] || { echo 'Run installation from the AppImage file.' >&2; exit 1; }
+        case ${2-} in
+            '') approval=keep;;
+            --disconnect) approval=disconnect;;
+            --replace) echo 'Update the desktop AppImage through your package manager or open a new download.' >&2; exit 1;;
+            *) echo 'Unknown service installation option.' >&2; exit 1;;
+        esac
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"' EXIT
+        share=$APPDIR/usr/share/mustela
+        repo=$(cat "$share/release-repository.txt")
+        tag=v$(cat "$share/release-version.txt")
+        staged=0
+        LD_LIBRARY_PATH="$APPDIR/usr/lib" "$APPDIR/usr/bin/mustela" \
+            --stage-service "$tag" "$scratch/service.tar.gz" || staged=$?
+        case $staged in
+            0) ;;
+            2)
+                if [ "$(cat /run/mustela-killswitch-armed 2>/dev/null || :)" = offline ]; then
+                    echo 'The installed service predates in-app downloads. Connect using your existing Mustela app, then reopen the new AppImage. The kill switch can stay enabled.' >&2
+                    exit 1
+                fi
+                . "$share/release-download.sh"
+                release_download "$repo" "$tag" "MustelaService-$tag-x86_64.tar.gz" "$scratch/service.tar.gz" ||
+                    { echo 'Could not verify or download the Mustela VPN system service.' >&2; exit 1; }
+                ;;
+            *) exit "$staged" ;;
+        esac
+        install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
+        install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
+        if [ "$1" = --install-gui ]; then
+            command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to authorize service setup from the desktop.' >&2; exit 1; }
+            pkexec --disable-internal-agent "$scratch/install-service" "$scratch/service.tar.gz" "$approval"
+        else
+            sudo "$scratch/install-service" "$scratch/service.tar.gz" "$scratch/mustela.service" "$(id -u)" "$approval"
+        fi
+        exit
+        ;;
+    --update-gui)
+        echo 'Update the desktop AppImage through your package manager or open a new download.' >&2
+        exit 1
+        ;;
+    --uninstall)
+        shift
+        export MUSTELA_UNINSTALL_IMAGE="${APPIMAGE:-}"
+        exec /bin/bash "$APPDIR/usr/share/mustela/uninstall.sh" "$@"
+        ;;
+esac
+export LD_LIBRARY_PATH="$APPDIR/usr/lib"
+export QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+exec "$APPDIR/usr/bin/mustela" "$@"

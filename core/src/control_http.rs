@@ -35,23 +35,33 @@ pub(crate) struct Reply {
     pub body: String,
 }
 
-async fn send(
+struct Driver(tokio::task::AbortHandle);
+impl Drop for Driver {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
+async fn exchange(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     host: &str,
     request: Request<Full<Bytes>>,
-) -> Result<Reply, String> {
+) -> Result<(http::Response<hyper::body::Incoming>, Driver), String> {
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| "Invalid setup host")?;
     let stream = TlsConnector::from(tls()).connect(name, stream).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
         .map_err(|error| format!("HTTPS setup failed: {error}"))?;
-    struct Driver(tokio::task::AbortHandle);
-    impl Drop for Driver {
-        fn drop(&mut self) { self.0.abort(); }
-    }
-    let _driver = Driver(tokio::spawn(connection).abort_handle());
+    let driver = Driver(tokio::spawn(connection).abort_handle());
     let response = sender.send_request(request).await.map_err(|_| "HTTPS request failed")?;
+    Ok((response, driver))
+}
+
+async fn send(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    host: &str,
+    request: Request<Full<Bytes>>,
+) -> Result<Reply, String> {
+    let (response, _driver) = exchange(stream, host, request).await?;
     let status = response.status().as_u16();
     let bytes = Limited::new(response.into_body(), LIMIT).collect().await
         .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
@@ -73,7 +83,7 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
 
 async fn connect_ipv4(address: std::net::Ipv4Addr, guarded: bool) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
-    if guarded { socket2::SockRef::from(&socket).set_mark(SETUP_MARK)?; }
+    if guarded { crate::sys::mark_socket(socket2::SockRef::from(&socket), SETUP_MARK)?; }
     socket.connect((address, 443).into()).await
 }
 
@@ -114,6 +124,12 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
 pub(crate) fn request(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str,
 ) -> Result<Reply, String> {
+    request_via(host, path, method, headers, body, false)
+}
+
+pub(crate) fn request_via(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool,
+) -> Result<Reply, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
     }
@@ -124,10 +140,10 @@ pub(crate) fn request(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    crate::kill_switch::with_control_https(|route| {
+    crate::kill_switch::with_control_https(update, |route| {
         let use_tor = matches!(route, SetupRoute::Tor);
         let deadline = if use_tor {
-            crate::diagnostic("INFO", &format!("RustVPN setup HTTPS to {host} via Tor."));
+            crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
         } else { 10 };
         wait(Duration::from_secs(deadline), async {
@@ -143,6 +159,47 @@ pub(crate) fn request(
             if use_tor && error != crate::attempt::CANCELLED {
                 format!("Tor setup for {host}: {error}")
             } else { error }
+        })
+    })
+}
+
+/// Release links can redirect to GitHub's asset servers. Restrict redirects
+/// before opening a socket and stream the body without buffering the installer.
+pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
+    crate::kill_switch::with_control_https(true, |route| {
+        wait(Duration::from_secs(300), async {
+            use std::io::Write;
+            let mut url = url.to_owned();
+            for _ in 0..4 {
+                let (host, path) = url.strip_prefix("https://").and_then(|value| value.split_once('/'))
+                    .ok_or("Invalid release download address.")?;
+                if !matches!(host, "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+                    || path.len() > 8_192 {
+                    return Err("The release redirected outside GitHub's asset servers.".into());
+                }
+                let request = Request::get(format!("/{path}")).header(header::HOST, host)
+                    .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
+                    .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
+                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await?;
+                let (response, _driver) = exchange(stream, host, request).await?;
+                if response.status().is_redirection() {
+                    url = response.headers().get(header::LOCATION)
+                        .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();
+                    continue;
+                }
+                if response.status() != http::StatusCode::OK {
+                    return Err(format!("Release download returned HTTP {}.", response.status()));
+                }
+                let mut body = Limited::new(response.into_body(), limit);
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.map_err(|error| format!("Release download failed: {error}"))?;
+                    if let Some(bytes) = frame.data_ref() {
+                        file.write_all(bytes).map_err(|error| error.to_string())?;
+                    }
+                }
+                return Ok(());
+            }
+            Err("Too many release redirects.".into())
         })
     })
 }

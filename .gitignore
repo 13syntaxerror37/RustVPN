@@ -5,3 +5,4 @@
 *.pem
 *.key
 *.conf
+/packaging/windows/Output/

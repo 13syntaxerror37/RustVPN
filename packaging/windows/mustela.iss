@@ -1,0 +1,98 @@
+; Inno Setup script for Mustela VPN on Windows x64.
+; Build: iscc /DStage=<install dir> /DVersion=<x.y.z> packaging\windows\mustela.iss
+; The stage holds mustela.exe, mustela-service.exe, wintun.dll and the Qt
+; runtime from windeployqt. Sign the executables before packaging.
+#ifndef Version
+  #define Version "0.9.3"
+#endif
+#ifndef Stage
+  #error Pass /DStage=<directory produced by cmake --install and windeployqt>
+#endif
+
+[Setup]
+AppId={{6F1E1A4E-5B0C-4C2E-9A51-52757374564E}
+AppName=Mustela VPN
+AppVersion={#Version}
+AppPublisher=Mustela VPN
+DefaultDirName={autopf}\Mustela VPN
+DefaultGroupName=Mustela VPN
+DisableProgramGroupPage=yes
+; The same AppId as RustVPN builds, so this upgrades them; move to the new folder.
+UsePreviousAppDir=no
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.19041
+PrivilegesRequired=admin
+OutputBaseFilename=MustelaVPN-{#Version}-windows-x64
+Compression=lzma2
+SolidCompression=yes
+CloseApplications=yes
+UninstallDisplayIcon={app}\mustela.exe
+SetupIconFile=mustela.ico
+LicenseFile=..\..\LICENSE
+
+[Files]
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\Mustela VPN"; Filename: "{app}\mustela.exe"
+
+[Run]
+; Register the service and authorize the user running Setup, as install.sh
+; does on Linux. To authorize another account later, run as administrator:
+;   "C:\Program Files\Mustela VPN\mustela-service.exe" --install-service <DOMAIN\user>
+; The service is registered from [Code] (CurStepChanged) so a failure is shown.
+Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; A silent run is an update started by the app: start it again afterwards.
+Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall runasoriginaluser; Check: WizardSilent
+
+[InstallDelete]
+; Left by builds released under the RustVPN name.
+Type: filesandordirs; Name: "{autopf}\RustVPN"
+Type: files; Name: "{autoprograms}\RustVPN.lnk"
+Type: filesandordirs; Name: "{commonappdata}\RustVPN"
+
+[UninstallRun]
+; Stopping the service removes its firewall filters, routes and DNS policy.
+Filename: "{app}\mustela-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
+
+[UninstallDelete]
+; Service state, saved WARP credentials and the kill switch setting.
+Type: filesandordirs; Name: "{commonappdata}\MustelaVPN"
+
+[Code]
+// Register and start the service for the user running Setup, and show the
+// reason when that fails instead of leaving the app without its service.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Details: AnsiString;
+  Service: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  Service := ExpandConstant('{app}\mustela-service.exe');
+  WizardForm.StatusLabel.Caption := 'Installing the Mustela VPN service...';
+  if not Exec(Service, '--install-service "' + GetUserNameString + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  if ResultCode <> 0 then begin
+    Details := '';
+    LoadStringFromFile(ExpandConstant('{commonappdata}\MustelaVPN\service.log'), Details);
+    SuppressibleMsgBox('The Mustela VPN service could not be installed (code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
+      String(Details) + #13#10 + 'To retry, run this as administrator:' + #13#10 +
+      '"' + Service + '" --install-service "' + GetUserNameString + '"', mbError, MB_OK, IDOK);
+  end;
+end;
+
+// Stop the running service so its executable can be replaced on upgrade.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop MustelaVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // The service of builds released under the RustVPN name: stopping it
+  // removes its filters and routes, and deleting it frees the tunnel.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop RustVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete RustVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(3000);
+  Result := '';
+end;

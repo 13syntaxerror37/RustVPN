@@ -19,27 +19,21 @@ pub fn scoped<T>(source: c_int, f: impl FnOnce() -> T) -> T {
 }
 
 #[no_mangle]
-pub extern "C" fn rustvpn_stream_cancelled(fd: c_int) -> c_int {
+pub extern "C" fn mustela_stream_cancelled(fd: c_int) -> c_int {
     if fd < 0 { return 0; }
-    #[repr(C)]
-    struct PollFd { fd: c_int, events: i16, revents: i16 }
-    extern "C" { fn poll(fds: *mut PollFd, count: usize, timeout: c_int) -> c_int; }
-    // A request normally half-closes its write side. POLLHUP indicates
-    // the desktop closed both sides and has abandoned the attempt.
-    let mut poll_fd = PollFd { fd, events: 0, revents: 0 };
-    (unsafe { poll(&mut poll_fd, 1, 0) } > 0 && poll_fd.revents & (8 | 16 | 32) != 0) as c_int
+    crate::sys::ipc::abandoned(fd) as c_int
 }
 
 pub fn cancelled() -> bool {
     if source() == DESKTOP { DESKTOP_CANCELLED.load(Ordering::Acquire) }
-    else { rustvpn_stream_cancelled(source()) != 0 }
+    else { mustela_stream_cancelled(source()) != 0 }
 }
 
 pub fn check() -> Result<(), String> {
     if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{net::Shutdown, os::{fd::AsRawFd, unix::net::UnixStream}};
@@ -48,8 +42,8 @@ mod tests {
     fn a_completed_request_frame_is_distinct_from_cancellation() {
         let (desktop, service) = UnixStream::pair().unwrap();
         desktop.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(rustvpn_stream_cancelled(service.as_raw_fd()), 0);
+        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 0);
         drop(desktop);
-        assert_eq!(rustvpn_stream_cancelled(service.as_raw_fd()), 1);
+        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 1);
     }
 }

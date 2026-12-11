@@ -1,58 +1,67 @@
 //! A runtime-only firewall controlled by the administrator-authorized desktop user.
-use crate::{checked, Runner, System};
-use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
-    os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}},
+#[cfg(unix)]
+use crate::checked;
+use crate::{Runner, System};
+use crate::sys::{self, ipc};
+use std::{fs, io, net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
-const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
-const SOCKET: &str = "/run/rustvpn-firewall.sock";
-const TOR_OFF: &str = "/var/lib/rustvpn/tor-setup-off";
-const LOCK: &str = "/var/lib/rustvpn/block-offline";
-const ARMED: &str = "/run/rustvpn-killswitch-armed";
-const TABLE: &str = "rustvpn_killswitch";
-const COMMENT: &str = "RustVPN kill switch";
+pub(crate) const OWNER_FILE: &str = "/usr/local/mustela/owner";
+const TOR_OFF: &str = "/usr/local/mustela/state/tor-setup-off";
+const LOCK: &str = "/usr/local/mustela/state/block-offline";
+const PREFERENCES: &str = "/run/mustela-preferences";
+const ARMED: &str = "/run/mustela-killswitch-armed";
+const TABLE: &str = "mustela_killswitch";
+const COMMENT: &str = "Mustela VPN kill switch";
 static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REQUEST: u64 = 32_768;
 
-fn owner() -> Option<u32> {
-    let uid = fs::read_to_string(OWNER_FILE).ok()?.trim().parse().ok()?;
-    (uid != 0).then_some(uid)
+/// The desktop user the installer authorized: a UID on Linux, a SID on Windows.
+fn owner() -> Option<String> {
+    let owner = fs::read_to_string(sys::path(OWNER_FILE)).ok()?.trim().to_owned();
+    let valid = if cfg!(windows) { owner.starts_with("S-1-") && owner != "S-1-5-18" }
+        else { owner.parse::<u32>().is_ok_and(|uid| uid != 0) };
+    valid.then_some(owner)
 }
 
 pub(crate) fn available() -> bool {
-    owner() == Some(crate::user::uid()) && std::path::Path::new(SOCKET).exists()
+    owner() == Some(sys::user_id()) && ipc::available()
 }
 
-pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
-pub(crate) fn offline_armed() -> bool { fs::read_to_string(ARMED).as_deref().ok() == Some("offline") }
+pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
+pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
 }
 
-pub(crate) fn warp_profile() -> Result<String, String> {
-    exchange("warp-enroll", true)
+pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
+    exchange(request,true)
 }
 
 pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
     exchange(&format!("https {resource}"), true)
 }
 
-fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
+fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare", "warp-enroll", "https "]
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint "]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
-    let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
-    let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
+    let mut stream = ipc::Client::connect().map_err(|e| {
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+            return "The Mustela VPN service is not running. Reinstall Mustela VPN, or start the \"Mustela VPN Service\" in Services. \
+                Details are in C:\\ProgramData\\MustelaVPN\\service.log.".to_string();
+        }
+        format!("Mustela VPN firewall service is unavailable: {e}")
+    })?;
+    let seconds = if message.starts_with("release-download ") { 400 }
+        else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
-    stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-    stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
-    stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+    stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
     let mut buffer = [0; 1024];
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -66,9 +75,9 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
         }
         match stream.read(&mut buffer) {
             Ok(0) => break,
-            Ok(size) if output.len() + size <= (if fetch_profile { 65_544 } else { 4096 }) =>
+            Ok(size) if output.len() + size <= (if expect_data { 65_544 } else { 4096 }) =>
                 output.extend_from_slice(&buffer[..size]),
-            Ok(_) => return Err("RustVPN service response is too long.".into()),
+            Ok(_) => return Err("Mustela VPN service response is too long.".into()),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
                 && Instant::now() < deadline => {},
             Err(error) => return Err(error.to_string()),
@@ -76,10 +85,9 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     }
     let reply = String::from_utf8_lossy(&output);
     match reply.as_ref() {
-        "ok" if !fetch_profile => Ok(String::new()),
-        profile if fetch_profile && profile.starts_with("profile\n") => Ok(profile[8..].into()),
-        data if fetch_profile && data.starts_with("data\n") => Ok(data[5..].into()),
-        "" => Err("No response from the RustVPN firewall service.".into()),
+        "ok" if !expect_data => Ok(String::new()),
+        data if expect_data && data.starts_with("data\n") => Ok(data[5..].into()),
+        "" => Err("No response from the Mustela VPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
 }
@@ -95,9 +103,21 @@ pub(crate) fn release() -> Result<(), String> {
     if available() { request("release") } else { Ok(()) }
 }
 
-pub(crate) fn tor_setup_enabled() -> bool { !std::path::Path::new(TOR_OFF).is_file() }
+fn preference(path: &str, marker: &str) -> bool {
+    if sys::is_admin() { return sys::path(path).is_file(); }
+    fs::read_to_string(sys::path(PREFERENCES)).is_ok_and(|settings| settings.lines().any(|line| line == marker))
+}
 
-pub(crate) fn locked() -> bool { std::path::Path::new(LOCK).is_file() }
+pub(crate) fn tor_setup_enabled() -> bool { !preference(TOR_OFF,"tor-off") }
+
+pub(crate) fn locked() -> bool { preference(LOCK,"locked") }
+
+fn publish_preferences() -> Result<(),String> {
+    let mut preferences=String::new();
+    if locked() { preferences.push_str("locked\n"); }
+    if !tor_setup_enabled() { preferences.push_str("tor-off\n"); }
+    fs::write(sys::path(PREFERENCES),preferences).map_err(|error|error.to_string())
+}
 
 pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
     request(if enable { "lock" } else { "unlock" })
@@ -108,12 +128,13 @@ pub(crate) fn after_disconnect() -> Result<(), String> {
 }
 
 pub(crate) fn restore() -> Result<(), String> {
-    after_disconnect_service()
+    after_disconnect_service().and(publish_preferences())
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn idle_rules(route: SetupRoute) -> String {
     let enrollment = match route {
         SetupRoute::Normal => String::new(),
@@ -133,23 +154,74 @@ fn idle_rules(route: SetupRoute) -> String {
 }}"#)
 }
 
+#[cfg(unix)]
 fn idle<R: Runner>(r: &R, route: SetupRoute) -> Result<(), String> {
     let mut script = idle_rules(route);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
-    fs::write(ARMED, "offline").map_err(|e| e.to_string())
+    fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
-pub(crate) fn with_control_https<T>(enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
-    if !armed() || !offline_armed() { return enroll(SetupRoute::Normal); }
+#[cfg(windows)]
+fn idle<R: Runner>(_: &R, route: SetupRoute) -> Result<(), String> {
+    windows::idle(route)?;
+    fs::write(sys::path(ARMED), "offline").map_err(|e| e.to_string())
+}
+
+/// The Windows Filtering Platform form of the nftables rules above.
+#[cfg(windows)]
+mod windows {
+    use super::SetupRoute;
+    use crate::sys::wfp::{self, Endpoint, Setup};
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    /// The last armed rule set, re-applied once the tunnel adapter exists.
+    static ARMED_RULE: Mutex<Option<(String, String, Vec<SocketAddr>)>> = Mutex::new(None);
+
+    pub(super) fn installed() -> Result<bool, String> { wfp::installed() }
+    pub(super) fn clear() -> Result<(), String> {
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
+        wfp::clear()
+    }
+    pub(super) fn idle(route: SetupRoute) -> Result<(), String> {
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
+        wfp::block_offline(match route {
+            SetupRoute::Normal => Setup::None, SetupRoute::Tor => Setup::Tor, SetupRoute::Direct => Setup::Direct,
+        })
+    }
+    fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+        // WireGuard's transport belongs to the service, as the socket mark does on Linux.
+        let endpoints: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
+            tcp: protocol == "tcp", service_only: protocol == "wireguard" }).collect();
+        wfp::block_except_tunnel(device, &endpoints)
+    }
+    pub(super) fn arm(_: &str, device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+        apply(device, protocol, endpoints)?;
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = Some((device.into(), protocol.into(), endpoints.to_vec())); }
+        Ok(())
+    }
+    /// Adds the tunnel adapter to an armed kill switch after the adapter appears.
+    pub(crate) fn refresh_tunnel() -> Result<(), String> {
+        let rule = ARMED_RULE.lock().map_err(|_| "Firewall state unavailable")?.clone();
+        match rule { Some((device, protocol, endpoints)) => apply(&device, &protocol, &endpoints), None => Ok(()) }
+    }
+}
+#[cfg(windows)]
+pub(crate) use windows::refresh_tunnel;
+
+pub(crate) fn with_control_https<T>(update: bool, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+    if !offline_armed() { return request(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    // GitHub updates use the scoped direct HTTPS exception even if provider
+    // setup uses Tor. Connected requests follow the ordinary VPN route.
+    let route = if !update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
     crate::attempt::scoped(-1, || idle(&System, route))?;
-    let result = enroll(route);
+    let result = request(route);
     // Restore the original block even when the desktop cancels the request.
     crate::attempt::scoped(-1, || idle(&System, SetupRoute::Normal))?;
     result
@@ -160,22 +232,25 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
-        "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
-        "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
-        "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",
+        "release-mustela" => {
+            static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+        }
         _ => return None,
     })
 }
 
-fn control_get(resource: &str) -> Result<String, String> {
+pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
-    let reply = crate::control_http::request(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "RustVPN")], "")?;
+    let reply = crate::control_http::request_via(host, &format!("/{path}"), http::Method::GET,
+        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela")?;
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }
 
+#[cfg(unix)]
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
     let reply = r.run("nft", &["list", "table", "inet", TABLE], 4)?;
     if !reply.success && reply.err.contains("No such file or directory") { return Ok(false); }
@@ -184,9 +259,10 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
         return Ok(true);
     }
     if reply.success { Err("The firewall table name is already in use.".into()) }
-    else { Err(format!("Could not inspect the RustVPN firewall: {}", reply.err.trim())) }
+    else { Err(format!("Could not inspect the Mustela VPN firewall: {}", reply.err.trim())) }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
@@ -239,12 +315,6 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if let Some(args) = message.strip_prefix("openvpn ") {
         return crate::openvpn::start(args);
     }
-    if message=="bridge-stop"{crate::masque::close_bridge();return Ok(());}
-    if let Some(args)=message.strip_prefix("bridge ") {
-        let fields:Vec<_>=args.split_ascii_whitespace().collect();
-        if let [endpoint,cert,iat]=fields.as_slice(){return crate::masque::open_bridge(endpoint,cert,iat);}
-        return Err("Invalid bridge request".into());
-    }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
         let tunnel = crate::masque::stop();
@@ -260,7 +330,7 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         if device!=crate::masque::DEVICE || crate::masque::active().is_none(){return Err("No active MASQUE tunnel".into());}
         return apply(r,&format!("live arm {device} udp {}",crate::masque::endpoint()?));
     }
-    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
+    let _update = FIREWALL_UPDATE.try_lock().map_err(|_| "The firewall is busy with an app request. Try again when it finishes.")?;
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
         if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
@@ -269,14 +339,14 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         return enable(r, || arm(r, rule));
     }
     match message {
-        "tor-setup-on" => remove_marker(TOR_OFF),
-        "tor-setup-off" => fs::write(TOR_OFF, "off").map_err(|error| error.to_string()),
+        "tor-setup-on" => remove_marker(crate::sys::path(TOR_OFF)),
+        "tor-setup-off" => fs::write(crate::sys::path(TOR_OFF), "off").map_err(|error| error.to_string()),
         "lock" => enable(r, || idle(r, SetupRoute::Normal)),
         "idle" if locked() => idle(r, SetupRoute::Normal),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
-            remove_marker(LOCK)?;
+            remove_marker(crate::sys::path(LOCK))?;
             clear(r)
         }
         _ => arm(r, message),
@@ -285,10 +355,10 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
 
 fn enable<R: Runner>(r: &R, configure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let previous = locked();
-    fs::write(LOCK, "1").map_err(|error| error.to_string())?;
+    fs::write(crate::sys::path(LOCK), "1").map_err(|error| error.to_string())?;
     if let Err(error) = configure() {
         if !previous {
-            remove_marker(LOCK)?;
+            remove_marker(crate::sys::path(LOCK))?;
             clear(r)?;
         }
         return Err(error);
@@ -296,7 +366,7 @@ fn enable<R: Runner>(r: &R, configure: impl FnOnce() -> Result<(), String>) -> R
     Ok(())
 }
 
-fn remove_marker(path: &str) -> Result<(), String> {
+fn remove_marker(path: impl AsRef<std::path::Path>) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -305,14 +375,18 @@ fn remove_marker(path: &str) -> Result<(), String> {
 }
 
 fn clear<R: Runner>(r: &R) -> Result<(), String> {
+    #[cfg(unix)]
     if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
-    remove_marker(ARMED)
+    #[cfg(windows)]
+    { let _ = r; if windows::installed()? { windows::clear()?; } }
+    remove_marker(crate::sys::path(ARMED))
 }
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
+    if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
         .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
     if endpoints.is_empty() || endpoints.len() > 1024 || endpoints.iter().any(|peer| {
@@ -320,53 +394,69 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         peer.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
             || matches!(peer, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
     }) { return Err("Invalid VPN endpoints for the kill switch.".into()); }
-    let mut script = rules(device, protocol, &endpoints);
-    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+    #[cfg(unix)]
+    let script = {
+        let mut script = rules(device, protocol, &endpoints);
+        if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+        script
+    };
     // Publish the marker before applying the rule so a lost reply can still be recovered.
     let was_armed = armed();
-    fs::write(ARMED, device).map_err(|e| e.to_string())?;
-    if let Err(error) = checked(r, "nft", &[&script], 6) {
-        if !was_armed { let _ = fs::remove_file(ARMED); }
+    fs::write(crate::sys::path(ARMED), device).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let applied = checked(r, "nft", &[&script], 6).map(drop);
+    #[cfg(windows)]
+    let applied = { let _ = r; windows::arm(message, device, protocol, &endpoints) };
+    if let Err(error) = applied {
+        if !was_armed { let _ = fs::remove_file(crate::sys::path(ARMED)); }
         return Err(error);
     }
     Ok(())
 }
 
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    // Linux SO_PEERCRED provides the UID assigned by the kernel.
-    #[repr(C)]
-    struct Credentials { pid: i32, uid: u32, gid: u32 }
-    extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
-        value: *mut Credentials, length: *mut u32) -> i32; }
-    let mut credentials = Credentials { pid: 0, uid: 0, gid: 0 };
-    let mut size = std::mem::size_of::<Credentials>() as u32;
-    let rc = unsafe { getsockopt(stream.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
-    (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then_some(credentials.uid)
-}
-
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
-    match fs::remove_file(SOCKET) {
-        Ok(()) => {},
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e.to_string()),
-    }
-    let listener = UnixListener::bind(SOCKET).map_err(|e| e.to_string())?;
-    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
+    let listener = ipc::Listener::bind()?;
     Ok(Some(thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
+                Ok(mut stream) => {
                     if stop.load(Ordering::Relaxed) { break; }
-                    if peer_uid(&stream) != Some(uid) { continue; }
-                    if stream.set_read_timeout(Some(Duration::from_secs(2))).is_err() ||
-                        stream.set_write_timeout(Some(Duration::from_secs(2))).is_err() { continue; }
-                    let mut message = String::new();
-                    let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
-                        && message.len() as u64 <= MAX_REQUEST {
-                        let result = crate::attempt::scoped(stream.as_raw_fd(), || {
+                    let request = stream.read_request(MAX_REQUEST);
+                    if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), || crate::update::stage(&args))
+                                .map(|path| format!("data\n{}", path.display()))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    let response = if let Some(message) = request {
+                        let result = crate::attempt::scoped(stream.source(), || {
                             if message == "warp-enroll" {
-                                return crate::wireguard::service_enroll_warp().map(|profile| format!("profile\n{profile}"));
+                                return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
+                            }
+                            if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
+                                let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                return crate::wireguard::pinned_profile(provider,false)
+                                    .map(|(_,endpoint)| format!("data\n{endpoint}"));
+                            }
+                            for (prefix,legacy) in [("wireguard-import ",false),("wireguard-migrate ",true)] {
+                                if let Some(payload)=message.strip_prefix(prefix) {
+                                    let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
+                                    let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                    return crate::wireguard::service_import(provider,profile,legacy).map(|()| String::from("ok"));
+                                }
+                            }
+                            if message=="riseup-prepare" {
+                                return crate::riseup::service_credentials().map(|()| String::from("ok"));
+                            }
+                            if let Some(payload)=message.strip_prefix("riseup-migrate ") {
+                                let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
+                                return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
                             }
                             if let Some(resource) = message.strip_prefix("https ") {
                                 return control_get(resource).map(|body| format!("data\n{body}"));
@@ -374,6 +464,8 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             apply(&System, &message).map(|()| String::from("ok"))
                         });
                         let result = result.and_then(|reply| {
+                            if matches!(message.as_str(),"lock"|"unlock"|"tor-setup-on"|"tor-setup-off") ||
+                                message.starts_with("live ") || message.starts_with("live-masque ") { publish_preferences()?; }
                             if message == "unlock" && crate::openvpn::active().is_none()
                                 && crate::gota::active().is_none() && crate::masque::active().is_none() {
                                 crate::routing_service::cleanup()?;
@@ -382,18 +474,24 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         result.unwrap_or_else(|error| error)
                     } else { "Invalid firewall request.".into() };
-                    let _ = stream.write_all(response.as_bytes());
+                    stream.reply(response.as_bytes());
+                    crate::routing_service::notify_change();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => { eprintln!("RustVPN firewall listener: {e}"); break; }
+                // A Windows pipe client can disconnect before its connection completes.
+                Err(e) if cfg!(windows) && !stop.load(Ordering::Relaxed) => {
+                    eprintln!("Mustela VPN firewall listener: {e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => { eprintln!("Mustela VPN firewall listener: {e}"); break; }
             }
         }
-        let _ = fs::remove_file(SOCKET);
+        drop(listener);
     })))
 }
 
 pub(crate) fn stop(handle: thread::JoinHandle<()>) {
-    let _ = UnixStream::connect(SOCKET);
+    ipc::wake();
     let _ = handle.join();
 }
 
@@ -418,18 +516,18 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        for target in ["https://example.com/", "riseup-cert/other", "engine-usque\nanything"] {
+        for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(control_url(target).is_none());
         }
     }
     #[test]
     fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {
         let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
-        let script = rules("rustvpn0", "udp", &endpoints);
+        let script = rules("mustela0", "udp", &endpoints);
         assert_eq!(script.matches("policy drop").count(), 2);
         assert!(script.contains("ip daddr 192.0.2.4 udp dport 2408 accept"));
         assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
-        assert!(script.contains("oifname \"rustvpn0\" accept"));
+        assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
     }
 
@@ -441,9 +539,9 @@ mod tests {
                 panic!("invalid request reached nft");
             }
         }
-        for request in ["arm wlan0 udp 192.0.2.4:2408", "arm rustwarp tcp 192.0.2.4:2408",
-            "arm rustvpn0 udp peer.example:2408", "arm rustvpn0 udp 127.0.0.1:53",
-            "arm rustvpn0 udp [::ffff:192.0.2.4]:2408", "arm rustvpn0 udp 192.0.2.4:0"] {
+        for request in ["arm wlan0 udp 192.0.2.4:2408", "arm arbitrary0 tcp 192.0.2.4:2408",
+            "arm mustela0 udp peer.example:2408", "arm mustela0 udp 127.0.0.1:53",
+            "arm mustela0 udp [::ffff:192.0.2.4]:2408", "arm mustela0 udp 192.0.2.4:0"] {
             assert!(apply(&NoCommands, request).is_err(), "{request}");
         }
     }

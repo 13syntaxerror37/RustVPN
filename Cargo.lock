@@ -3,5 +3,5 @@
 version = 3
 
 [[package]]
-name = "rustvpn-core"
-version = "0.9.0"
+name = "mustela-core"
+version = "0.9.20"

@@ -1,0 +1,9 @@
+//! Operating-system services used by the controller.
+//!
+//! Each platform module exposes the same functions so the rest of the core
+//! stays shared. Linux keeps its original behavior; Windows maps the same
+//! paths, identities, sockets and service IPC onto Win32 equivalents.
+#[cfg(unix)] mod unix;
+#[cfg(unix)] pub(crate) use unix::*;
+#[cfg(windows)] mod windows;
+#[cfg(windows)] pub(crate) use windows::*;

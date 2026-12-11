@@ -13,11 +13,21 @@ mod kill_switch;
 mod masque;
 mod openvpn;
 mod user;
-mod legacy;
 mod wireguard;
+mod update;
 mod warp;
 mod gota;
+// Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
+// Windows that is the static OpenSSL linked into the application, which unit
+// tests do not link.
+#[cfg(any(unix, not(test)))]
 mod riseup_pem;
+#[cfg(all(windows, test))]
+mod riseup_pem {
+    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
+    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
+}
+mod sys;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
 use std::io::Read;
@@ -25,8 +35,24 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const TUNNEL: &str = "rustvpn0";
+#[cfg(unix)]
+pub const TUNNEL: &str = "mustela0";
+/// The Wintun adapter's name, shown in Windows network settings.
+#[cfg(windows)]
+pub const TUNNEL: &str = "MustelaVPN";
 const SHORT: u64 = 5;
+
+/// True once no adapter named `name` exists. Windows deletes an adapter
+/// asynchronously, so one from a tunnel that just stopped can linger for a
+/// moment; wait up to two seconds before treating it as in use.
+pub(crate) fn tunnel_released(name: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sys::interface_exists(name) {
+        if Instant::now() >= deadline { return false; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
 const OUTPUT_LIMIT: usize = 65536;
 
 #[derive(Clone, Debug)]
@@ -54,21 +80,22 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
+        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");
         if cancellable { attempt::check()?; }
-        // Ignore writable PATH entries for network-control commands.
-        let path = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter()
-            .map(|base| format!("{base}/{program}"))
-            .find(|p| std::path::Path::new(p).is_file())
-            .ok_or_else(|| format!("{program} is not installed"))?;
+        let path = program_path(program).ok_or_else(|| format!("{program} is not installed"))?;
         let started=Instant::now();
         let journal=
             (program=="nmcli" && args.iter().any(|v| matches!(*v,"up"|"down"|"modify"|"add"|"delete"))) ||
             (program=="systemctl" && args.iter().any(|v| matches!(*v,"restart"|"stop"|"daemon-reload")));
-        let mut child = Command::new(path).args(args)
+        let mut command = Command::new(path);
+        // Keep console windows from flashing up from the desktop app.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let mut child = command.args(args)
+            .env_remove("LD_LIBRARY_PATH")
             .env("LC_ALL", "C").env("NO_COLOR", "1")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("Could not start {program}: {e}"))?;
@@ -106,12 +133,34 @@ impl Runner for System {
     }
 }
 
+/// Ignore writable PATH entries for network-control commands.
+#[cfg(unix)]
+fn program_path(program: &str) -> Option<String> {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter()
+        .map(|base| format!("{base}/{program}"))
+        .find(|p| std::path::Path::new(p).is_file())
+}
+/// Windows ships curl and PowerShell in System32. Linux-only tools are
+/// reported as not installed, which the callers already handle.
+#[cfg(windows)]
+fn program_path(program: &str) -> Option<String> {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("System32");
+    let path = match program {
+        "curl" => system.join("curl.exe"),
+        "powershell" => system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        "ping" => system.join("PING.EXE"),
+        _ => return None,
+    };
+    path.is_file().then(|| path.to_string_lossy().into_owned())
+}
+
 pub(crate) fn diagnostic(level: &str, message: &str) {
     #[cfg(not(test))]
     {
-        extern "C" { fn rustvpn_log_backend(level: *const c_char, message: *const c_char); }
+        extern "C" { fn mustela_log_backend(level: *const c_char, message: *const c_char); }
         if let (Ok(level),Ok(message))=(CString::new(level),CString::new(message)) {
-            unsafe { rustvpn_log_backend(level.as_ptr(),message.as_ptr()); }
+            unsafe { mustela_log_backend(level.as_ptr(),message.as_ptr()); }
         }
     }
     #[cfg(test)]
@@ -171,7 +220,7 @@ fn fields(line: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Debug)]
-struct Profile { uuid: String, name: String }
+struct Profile { name: String }
 fn valid_uuid(value: &str) -> bool {
     value.len() == 36 && value.bytes().enumerate().all(|(i, b)| {
         if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() }
@@ -188,20 +237,19 @@ fn profiles<R: Runner>(runner: &R) -> Result<Vec<Profile>, String> {
     Ok(text.lines().filter_map(|line| {
         let v = fields(line);
         if v.len() == 3 && ["vpn", "wireguard"].contains(&v[2].as_str()) && valid_uuid(&v[0]) {
-            Some(Profile { uuid: v[0].clone(), name: v[1].clone() })
+            Some(Profile { name: v[1].clone() })
         } else { None }
     }).collect())
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum State { Connected, Connecting, Disconnecting, Disconnected, NeedsSetup, Unknown, Legacy }
+enum State { Connected, Connecting, Disconnected, NeedsSetup }
 impl State {
     fn name(&self) -> &'static str {
         match self {
             Self::Connected => "connected", Self::Connecting => "connecting",
-            Self::Disconnecting => "disconnecting",
             Self::Disconnected => "disconnected",
-            Self::NeedsSetup => "needs_setup", Self::Unknown => "unknown", Self::Legacy => "legacy",
+            Self::NeedsSetup => "needs_setup",
         }
     }
 }
@@ -211,25 +259,49 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
         "riseup" => riseup::status(runner)?,
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
-    Ok(object(&[("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))]))
+    let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
+    if state == State::Connected {
+        let marker = if provider == "riseup" { openvpn::STATUS }
+            else if provider == "warp" && masque::active().is_some() { masque::STATUS }
+            else { gota::STATUS };
+        if let Ok(elapsed) = std::fs::metadata(sys::path(marker)).and_then(|meta| meta.modified())
+            .map(|since| since.elapsed().unwrap_or_default()) {
+            fields.push(("connected_seconds", elapsed.as_secs().to_string()));
+        }
+        if provider == "riseup" {
+            if let Some(city) = riseup::location() { fields.push(("city", quote(&city))); }
+        } else {
+            let device = if masque::active().is_some() { masque::DEVICE }
+                else { wireguard::Provider::from_id(provider).map_or(TUNNEL, |p| p.interface()) };
+            if let Some((country, colo)) = wireguard::exit_location(device) {
+                fields.push(("country", quote(&country)));
+                fields.push(("colo", quote(&colo)));
+            }
+        }
+    }
+    Ok(object(&fields))
 }
+#[cfg(windows)]
+fn tunnel_has_ipv4_route<R: Runner>(_: &R, interface: &str) -> bool {
+    sys::net::routes_via(interface, std::net::Ipv4Addr::new(1, 1, 1, 1).into())
+}
+#[cfg(unix)]
 fn tunnel_has_ipv4_route<R: Runner>(runner: &R, interface: &str) -> bool {
     checked(runner,"ip",&["-4","route","get","1.1.1.1"],5)
         .map(|route| route.split_whitespace().zip(route.split_whitespace().skip(1))
             .any(|(key,value)| key=="dev" && value==interface))
         .unwrap_or(false)
 }
-fn ensure_nm_clear<R: Runner>(runner: &R, selected: Option<&str>) -> Result<(), String> {
+fn ensure_nm_clear<R: Runner>(runner: &R) -> Result<(), String> {
     let active = profiles(runner)?;
-    let conflicts: Vec<_> = active.iter().filter(|p| Some(p.uuid.as_str()) != selected).collect();
-    if !conflicts.is_empty() {
+    if !active.is_empty() {
         return Err(format!("Disconnect the other VPN first: {}",
-            conflicts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
+            active.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")));
     }
     Ok(())
 }
 fn ensure_other_vpn_idle()->Result<(),String> {
-    if std::path::Path::new("/sys/class/net/CloudflareWARP").exists() {
+    if sys::interface_exists("CloudflareWARP") {
         return Err("Disconnect the existing Cloudflare WARP tunnel first.".into());
     }
     Ok(())
@@ -255,20 +327,20 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
         let service_ready = (provider == "riseup" || custom) && dns_setup::ready(runner);
         if provider == "riseup" && !service_ready {
-            return Err("Install or update the RustVPN service to block IPv6 during Riseup connections.".into());
+            return Err("Install or update the Mustela VPN service to block IPv6 during Riseup connections.".into());
         }
         if provider == "riseup" { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
-            return Err("Encrypted DNS requires the RustVPN service. Run install.sh.".into());
+            return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
         }
-        if guard && !kill_switch::available() { return Err("Set up the RustVPN kill switch before connecting.".into()); }
+        if guard && !kill_switch::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
         if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !kill_switch::available(){return Err("MASQUE requires the RustVPN system service. Run install.sh.".into());}
+                if !kill_switch::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
                 if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
                     kill_switch::after_disconnect()?;
                     return Err(error);
@@ -277,10 +349,10 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 ("MASQUE tunnel egress verified.".into(),uuid)
             }
             "riseup" => {
-                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "obfs4") {
+                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp") {
                     return Err("Choose a supported Riseup region and protocol.".into());
                 }
-                ensure_nm_clear(runner, riseup::own_uuid().as_deref())?;
+                ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
                 riseup::connect(runner, region, protocol, custom.then_some(mode), guard)?
             }
@@ -292,12 +364,26 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             _ => return Err("Unsupported VPN provider or protocol.".into()),
         };
         if custom {
-            match session::wait_for_service(runner, &uuid, mode) {
+            match session::wait_for_service(&uuid, mode) {
                 Ok(()) => {
                     if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
-                    Ok(success(&format!("{message} RustVPN DNS service applied {mode}.")))
+                    Ok(success(&format!("{message} Mustela VPN DNS service applied {mode}.")))
                 }
-                Err(error) => Ok(object(&[("ok", "true".into()), ("message", quote(&message)), ("dns_error", quote(&error))])),
+                // Staying connected would send lookups to the network's own
+                // resolver, outside the tunnel. Disconnect and say why.
+                Err(error) => {
+                    static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    let other_gateway = provider == "riseup" && riseup::avoid(&uuid);
+                    let _ = change(runner, false, provider, value);
+                    // Try one other Riseup gateway before giving up.
+                    if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        crate::diagnostic("WARN", &format!("{error} Retrying on another Riseup gateway."));
+                        let retry = change(runner, true, provider, value);
+                        RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if retry.is_ok() { return retry; }
+                    }
+                    Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
+                }
             }
         } else {
             if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
@@ -309,11 +395,10 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         let message = if provider=="warp" && masque::active().is_some() {
             kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
         } else if let Some(provider) = wireguard {
-            wireguard::disconnect(runner, provider)?
+            wireguard::disconnect(provider)?
         } else {
-            riseup::disconnect(runner)?
+            riseup::disconnect()?
         };
-        kill_switch::after_disconnect()?;
         Ok(success(&message))
     }
 }
@@ -350,7 +435,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
         if kill_switch::locked() && kill_switch::armed() {
             return Ok(success("Kill switch is already enabled."));
         }
-        ensure_nm_clear(r,None)?;
+        ensure_nm_clear(r)?;
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
             "warp" if protocol == "masque" => kill_switch::request("masque-prepare"),
@@ -361,41 +446,45 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     }
     Ok(success("Kill switch enabled."))
 }
-fn engine_updates<R: Runner + Sync>(r: &R) -> String {
-    let upstream = |resource: &str, branch: bool| -> String {
-        let url = kill_switch::control_url(resource).expect("known engine resource");
-        let response = if kill_switch::offline_armed() { kill_switch::fetch_https(resource) } else {
-            checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error",
-                "--proto", "=https", "--max-time", "8", url], 9)
-        };
-        let version = response.ok().and_then(|response| {
-            let result = json::parse(&response).ok()?;
-            let value = if branch { result.get("object")?.get("sha")? }
-                else { result.get("tag_name")? };
-            Some(value.text()?.to_owned())
-        }).filter(|value| value.len() <= 48 && value.bytes().all(|byte|
-            byte.is_ascii_alphanumeric() || b".-_".contains(&byte)));
-        quote(version.as_deref().unwrap_or(""))
+fn check_updates<R: Runner>(r: &R) -> String {
+    let resource = "release-mustela";
+    let url = kill_switch::control_url(resource).expect("known update resource");
+    let response = if kill_switch::available() {
+        kill_switch::fetch_https(resource)
+    } else {
+        checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+            "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
     };
-    thread::scope(|scope| {
-        let openvpn = scope.spawn(|| upstream("engine-openvpn3", true));
-        let gotatun = scope.spawn(|| upstream("engine-gotatun", false));
-        let usque = upstream("engine-usque", false);
-        object(&[("ok", "true".into()), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
-            ("gotatun", gotatun.join().unwrap_or_else(|_| quote(""))), ("usque", usque)])
-    })
+    let text = match response {
+        Ok(text) => text,
+        Err(error) => return failure(&format!("Could not check for updates: {error}")),
+    };
+    let release = (|| {
+        let result = json::parse(&text).ok()?;
+        result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
+    })().unwrap_or_else(|| quote(""));
+    object(&[("ok", "true".into()), ("mustela", release)])
 }
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
-            .map(|_|success("RustVPN ready")),
+        "startup" => {
+            if kill_switch::available() {
+                wireguard::migrate_legacy();
+                riseup::migrate_legacy();
+            }
+            Ok(success("Mustela VPN ready"))
+        }
         "lock_on" => enable_lock(runner,arg1,arg2),
         "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
         "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "engine_updates" => return engine_updates(runner),
+        "check_updates" => return check_updates(runner),
+        "download_update" => return match update::download(arg1, arg2) {
+            Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
+            Err(error) => failure(&error),
+        },
         "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
@@ -422,27 +511,42 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
     result.unwrap_or_else(|e| failure(&e))
 }
 
-/// Internal modes of the same executable. Called before QApplication exists.
+/// System-service entry point, which does not require a desktop session.
 #[no_mangle]
-pub extern "C" fn rustvpn_headless() -> i32 {
+pub extern "C" fn mustela_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        let admin = sys::is_admin();
         let result = (|| match args.first().map(String::as_str) {
-            Some("--recover-network") if args.len()==1 && crate::user::uid()==0 => routing_service::recover_network().map(|_|String::new()),
-            Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
-            Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),
+            Some("--recover-network") if args.len()==1 && admin => routing_service::recover_network().map(|_|String::new()),
+            Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
+            #[cfg(unix)]
+            Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
+            #[cfg(windows)]
+            Some("--dns-router") if args.len()==1 && sys::is_local_system() =>
+                sys::service::dispatch(routing_service::serve, routing_service::request_stop).map(|_|String::new()),
+            #[cfg(windows)]
+            Some("--install-service") if args.len()==2 && admin =>
+                sys::service::install(&args[1], &sys::path(kill_switch::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
+            #[cfg(windows)]
+            Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         })();
         match result { Ok(message) => { if !message.is_empty() { println!("{message}"); } 0 },
-            Err(message) => { eprintln!("{message}"); 1 } }
+            Err(message) => {
+                // The Windows build has no console, so keep setup errors where the installer can show them.
+                #[cfg(windows)]
+                sys::service::log(&format!("{}: {message}", args.join(" ")));
+                eprintln!("{message}"); 1
+            } }
     });
     result.unwrap_or(1)
 }
 
 /// Inputs must be valid NUL-terminated C strings or null.
-/// The returned allocation must be released exactly once with rustvpn_free.
+/// The returned allocation must be released exactly once with mustela_free.
 #[no_mangle]
-pub unsafe extern "C" fn rustvpn_request(action: *const c_char, arg1: *const c_char, arg2: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn mustela_request(action: *const c_char, arg1: *const c_char, arg2: *const c_char) -> *mut c_char {
     let result = std::panic::catch_unwind(|| {
         let read = |p: *const c_char| -> String {
             if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
@@ -451,9 +555,9 @@ pub unsafe extern "C" fn rustvpn_request(action: *const c_char, arg1: *const c_c
     }).unwrap_or_else(|_| failure("Internal controller error"));
     CString::new(result).unwrap_or_default().into_raw()
 }
-/// Only pass an allocation returned by rustvpn_request, exactly once.
+/// Only pass an allocation returned by mustela_request, exactly once.
 #[no_mangle]
-pub unsafe extern "C" fn rustvpn_free(value: *mut c_char) {
+pub unsafe extern "C" fn mustela_free(value: *mut c_char) {
     if !value.is_null() { drop(CString::from_raw(value)); }
 }
 
@@ -473,10 +577,10 @@ mod tests {
     fn ffi_round_trip_owns_and_frees_response() {
         let action = CString::new("unsupported").unwrap();
         unsafe {
-            let value = rustvpn_request(action.as_ptr(), std::ptr::null(), std::ptr::null());
+            let value = mustela_request(action.as_ptr(), std::ptr::null(), std::ptr::null());
             assert!(!value.is_null());
             assert!(CStr::from_ptr(value).to_str().unwrap().contains("Unsupported operation"));
-            rustvpn_free(value);
+            mustela_free(value);
         }
     }
 }

@@ -1,11 +1,16 @@
 //! Service-owned Riseup OpenVPN lifecycle.
-use crate::{checked, dns, ipv6, kill_switch, riseup, System};
+//!
+//! On Windows the OpenVPN 3 client uses a Wintun adapter that the service
+//! creates and owns, and configures it itself through netsh. Its profile
+//! ends with a marker line; the service then keeps the client's standard
+//! input open and closes it to ask for a clean disconnect.
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, ipv6, kill_switch, riseup, System};
 use std::{
     fs,
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::fs::DirBuilderExt,
-    path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
@@ -13,14 +18,20 @@ use std::{
 };
 
 const DEVICE: &str = riseup::IFACE;
-const DIRECTORY: &str = "/run/rustvpn-openvpn";
-const STATUS: &str = "/run/rustvpn-openvpn-status";
-const READY: &str = "/run/rustvpn-openvpn/core-ready";
+const DIRECTORY: &str = "/run/mustela-openvpn";
+pub(crate) const STATUS: &str = "/run/mustela-openvpn-status";
+const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+/// Ends the profile on Windows, where standard input stays open afterwards.
+#[cfg(windows)]
+const PROFILE_END: &str = "</mustela-profile>";
+/// The Wintun adapter the Windows client attaches to. Dropping it removes the adapter.
+#[cfg(windows)]
+static ADAPTER: Mutex<Option<std::sync::Arc<wintun_bindings::Adapter>>> = Mutex::new(None);
 
 pub fn active() -> Option<(String, String)> {
-    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
-    let state = fs::read_to_string(STATUS).ok()?;
+    if !crate::sys::interface_exists(DEVICE) { return None; }
+    let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = state.split_whitespace();
     let id = fields.next()?;
     let mode = fields.next()?;
@@ -29,20 +40,10 @@ pub fn active() -> Option<(String, String)> {
 }
 
 pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
-    let state = fs::read_to_string(STATUS).ok()?;
+    let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = state.split_whitespace();
     if fields.next()? != uuid { return None; }
     fields.nth(1)?.parse().ok()
-}
-
-fn credentials(bytes: &str) -> Result<Vec<u8>, String> {
-    if bytes.len() > 24_576 || bytes.len() % 2 != 0 ||
-        !bytes.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Invalid OpenVPN credential data.".into());
-    }
-    (0..bytes.len()).step_by(2)
-        .map(|i| u8::from_str_radix(&bytes[i..i+2], 16).map_err(|e| e.to_string()))
-        .collect()
 }
 
 fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
@@ -62,6 +63,30 @@ fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
     Err("Required OpenVPN PEM block is missing.".into())
 }
 
+#[cfg(windows)]
+fn provider_dns(servers: &str) -> Result<(), String> {
+    let servers: Vec<std::net::IpAddr> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
+        .map(Into::into).collect();
+    if servers.is_empty() { return Err("OpenVPN 3 did not report a Riseup IPv4 DNS server.".into()); }
+    crate::sys::dns::route_all(&servers)
+}
+
+/// Creates the adapter for the client, using the signed wintun.dll next to the service.
+#[cfg(windows)]
+fn create_adapter() -> Result<(), String> {
+    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
+    let wintun = unsafe { wintun_bindings::load_from_path(&path) }
+        .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+    let adapter = wintun_bindings::Adapter::create(&wintun, DEVICE, "MustelaVPN", None)
+        .map_err(|error| format!("Could not create the {DEVICE} adapter: {error}"))?;
+    *ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")? = Some(adapter);
+    if let Err(error) = crate::sys::net::skip_duplicate_address_detection(DEVICE) {
+        eprintln!("Mustela VPN OpenVPN adapter: {error}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn provider_dns(servers: &str) -> Result<(), String> {
     let servers: Vec<_> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
         .map(|ip| ip.to_string()).collect();
@@ -75,59 +100,84 @@ fn provider_dns(servers: &str) -> Result<(), String> {
 
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
-    let (Some(mode), Some(protocol), Some(remotes), Some(ca), Some(client)) =
-        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+    let (Some(mode), Some(protocol), Some(remotes)) =
+        (fields.next(), fields.next(), fields.next())
         else { return Err("Incomplete OpenVPN request.".into()); };
-    if fields.next().is_some() || !matches!(protocol, "udp" | "bridge")
+    if fields.next().is_some() || !matches!(protocol, "udp" | "tcp")
         || (mode != "default" && !dns::valid_mode(mode)) {
         return Err("Invalid OpenVPN request.".into());
     }
     let endpoints = remotes.split(',').map(|value| {
         let endpoint = value.parse::<SocketAddrV4>().map_err(|_| "Invalid OpenVPN endpoint")?;
-        let valid = if protocol == "bridge" { *endpoint.ip() == Ipv4Addr::LOCALHOST }
-            else { riseup::public_ipv4(*endpoint.ip()) };
-        if !valid || endpoint.port() == 0 { return Err("Invalid OpenVPN endpoint"); }
+        if !riseup::public_ipv4(*endpoint.ip()) || endpoint.port() == 0 { return Err("Invalid OpenVPN endpoint"); }
         Ok(endpoint)
     }).collect::<Result<Vec<_>, _>>()?;
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if crate::gota::active().is_some() || process.is_some() || Path::new("/sys/class/net").join(DEVICE).exists() ||
-        crate::masque::active().is_some() {
+    if crate::gota::active().is_some() || process.is_some() || crate::masque::active().is_some() ||
+        !crate::tunnel_released(DEVICE) {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
-    crate::ensure_nm_clear(&System, None)?;
-    let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| e.to_string())?;
-    let id = id.trim();
-    let ca = pem_blocks(&credentials(ca)?, &["CERTIFICATE"])?;
-    let cert = credentials(client)?;
+    crate::ensure_nm_clear(&System)?;
+    let id = crate::sys::random_uuid()?;
+    let id = id.as_str();
+    let credentials = riseup::credential_directory();
+    let ca = pem_blocks(&riseup::read_credential(&credentials.join("ca.pem"))?, &["CERTIFICATE"])?;
+    let cert = riseup::read_credential(&credentials.join("client.pem"))?;
     let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
-    if protocol == "udp" { config.push_str("server-poll-timeout 5\n"); }
+    match protocol { "udp" => config.push_str("server-poll-timeout 5\n"), "tcp" => config.push_str("server-poll-timeout 8\n"), _ => {} }
+    // The service sets the resolvers and blocks IPv6 itself, as on Linux.
+    // block-ipv6 also keeps the client from routing IPv6 to the adapter.
+    #[cfg(windows)]
+    config.push_str("block-ipv6\npull-filter ignore \"dhcp-option\"\npull-filter ignore \"dns \"\npull-filter ignore \"block-outside-dns\"\n");
     for endpoint in &endpoints {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
     }
-    fs::DirBuilder::new().mode(0o700).create(DIRECTORY).map_err(|e| e.to_string())?;
+    crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
-        eprintln!("RustVPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        eprintln!("Mustela VPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        #[cfg(unix)]
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
             .spawn().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let child = {
+            create_adapter()?;
+            let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+            // No console window; output goes to the service log.
+            std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+            command.arg("--openvpn3-client").stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?
+        };
         *process = Some(child);
-        let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
-        input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
-        drop(input);
+        #[cfg(unix)]
+        {
+            let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+            input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
+            drop(input);
+        }
+        #[cfg(windows)]
+        {
+            let input = process.as_mut().and_then(|child| child.stdin.as_mut()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+            input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
+                .map_err(|error| error.to_string())?;
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
-                return Err(format!("OpenVPN exited with {exit}. See the RustVPN service journal."));
+                return Err(format!("OpenVPN exited with {exit}. See the Mustela VPN service journal."));
             }
-            if let Ok(servers) = fs::read_to_string(READY) {
+            if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
-                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN 3"], 4)?;
+                    #[cfg(unix)]
+                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
+                    // The adapter now exists, so an armed kill switch can admit it.
+                    #[cfg(windows)]
+                    kill_switch::refresh_tunnel()?;
                     if mode == "default" { provider_dns(&servers)?; }
                     crate::attempt::check()?;
                     let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
@@ -135,13 +185,13 @@ pub fn start(request: &str) -> Result<(), String> {
                         .filter(|address| endpoints.iter().any(|endpoint| endpoint.ip() == address));
                     let mut status = format!("{id} {mode}");
                     if let Some(endpoint) = remote { status.push_str(&format!(" {endpoint}")); }
-                    fs::write(STATUS, status).map_err(|e| e.to_string())?;
+                    fs::write(crate::sys::path(STATUS), status).map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the RustVPN service journal.".into())
+        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the Mustela VPN service journal.".into())
     })();
     if result.is_err() {
         stop_process(&mut process)?;
@@ -149,31 +199,25 @@ pub fn start(request: &str) -> Result<(), String> {
     result
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn socket_credentials_are_bounded_and_cannot_inject_options() {
-        assert_eq!(credentials("70656d").unwrap(), b"pem");
-        assert!(credentials("0").is_err());
-        assert!(credentials("00\n--up").is_err());
-        assert!(credentials(&"00".repeat(12_289)).is_err());
-    }
-}
-
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
     if let Some(mut child) = process.take() {
+        // Closing standard input asks the Windows client to disconnect and
+        // remove its routes.
+        drop(child.stdin.take());
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             // The child is still unreaped, so its PID is ours even if it exits
             // immediately after try_wait. SIGTERM also works before management starts.
-            extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
-            if unsafe { kill(child.id() as i32, 15) } != 0 {
-                eprintln!("RustVPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
+            #[cfg(unix)] {
+                extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+                if unsafe { kill(child.id() as i32, 15) } != 0 {
+                    eprintln!("Mustela VPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
+                }
             }
-            for _ in 0..30 {
+            for _ in 0..150 {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(20));
             }
             if child.try_wait().map_err(|e| e.to_string())?.is_none() {
                 child.kill().map_err(|e| e.to_string())?;
@@ -181,13 +225,15 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
             }
         }
     }
-    let _ = fs::remove_file(STATUS);
-    let links = if Path::new(DIRECTORY).exists() {
+    let _ = fs::remove_file(crate::sys::path(STATUS));
+    let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
-        let runtime = fs::remove_dir_all(DIRECTORY).map_err(|error| error.to_string());
+        let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
         removed.and(runtime)
     } else { Ok(()) };
-    crate::masque::close_bridge();
+    // Removing the adapter also removes any route the client left on it.
+    #[cfg(windows)]
+    drop(ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")?.take());
     links.and(ipv6::sync(&System, &[]))
 }
 
@@ -200,7 +246,7 @@ pub fn reap() -> Result<(), String> {
     let Ok(mut process) = PROCESS.try_lock() else { return Ok(()); };
     if let Some(child) = process.as_mut() {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            eprintln!("RustVPN OpenVPN stopped unexpectedly ({status})");
+            eprintln!("Mustela VPN OpenVPN stopped unexpectedly ({status})");
             kill_switch::after_disconnect_service()?;
             stop_process(&mut process)?;
         }
@@ -209,4 +255,4 @@ pub fn reap() -> Result<(), String> {
 }
 
 // Include an in-progress session so the IPv6 block stays up during negotiation.
-pub fn ipv6_lease() -> bool { Path::new(DIRECTORY).exists() }
+pub fn ipv6_lease() -> bool { crate::sys::path(DIRECTORY).exists() }

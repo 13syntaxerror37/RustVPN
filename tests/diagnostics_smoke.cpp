@@ -1,4 +1,3 @@
-#include "../compatibility.h"
 #include "../ui/diagnostics.h"
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -10,16 +9,12 @@
 #include <iterator>
 #include <string>
 int main() {
-    char temporary[] = "/tmp/rustvpn-logs-XXXXXX";
+    char temporary[] = "/tmp/mustela-logs-XXXXXX";
     if (!mkdtemp(temporary)) return 1;
     struct Remove { std::string path; ~Remove() {std::filesystem::remove_all(path);} } cleanup{temporary};
-    setenv("XDG_STATE_HOME", temporary, 1);
-    const auto previous=std::filesystem::path(temporary)/legacy::DataDirectory;
-    std::filesystem::create_directories(previous);
-    {std::ofstream file(previous/"app.log");file<<"previous log entry\n";}
+    setenv("XDG_DATA_HOME", temporary, 1);
     const auto path = diagnostics::initialize();
-    if(std::filesystem::exists(previous)) return 7;
-    if (path != std::string(temporary)+"/rustvpn/app.log") return 2;
+    if (path != std::string(temporary)+"/mustela/app.log") return 2;
     struct stat meta {};
     if (stat(path.c_str(), &meta) || (meta.st_mode & 0777) != 0600) return 3;
     const int null = open("/dev/null", O_WRONLY);
@@ -30,7 +25,7 @@ int main() {
     {
         std::ifstream file(path);
         const std::string contents{std::istreambuf_iterator<char>(file), {}};
-        if (contents.find("previous log entry")==std::string::npos || contents.find("connect failed: test failure") == std::string::npos ||
+        if (contents.find("connect failed: test failure") == std::string::npos ||
             contents.find("test secret") != std::string::npos ||
             contents.find("credential material omitted") == std::string::npos) return 5;
     }

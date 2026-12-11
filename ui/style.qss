@@ -18,13 +18,37 @@ QPushButton#power[phase="connecting"]:hover { background:#f9e8bc; border-color:#
 QPushButton#providerChoice { background:transparent; border:1px solid transparent; border-radius:10px; padding:0; }
 QLabel#privacyLink { font-size:12px; }
 QFrame#headerPill { background:palette(alternate-base); border:0; border-radius:17px; }
-QTabBar#headerTabs { background:transparent; border:0; outline:0; }
-QTabBar#headerTabs::tab { background:transparent; color:@muted@; border:1px solid transparent; border-radius:15px; padding:5px 9px; margin:0 1px; }
-QTabBar#headerTabs::tab:hover { background:palette(alternate-base); color:palette(window-text); }
-QTabBar#headerTabs::tab:selected { background:@accent@; color:@accentInk@; border-color:@accent@; }
 QPushButton#power:disabled { background:palette(button); border-color:@cardBorder@; }
 QPushButton#power[phase="online"]:disabled { background:@accent@; border-color:@accent@; }
 QPushButton#power[phase="connecting"]:disabled { background:#f3dda3; border-color:#f3dda3; }
-QLabel#providerTags { color:@muted@; font-size:11px; }
 QLabel#settingsLabel { color:@settingsText@; }
 QLabel#providerTitle[dimmed="true"] { color:@muted@; }
+
+
+QPushButton, QComboBox {
+    color:palette(button-text);
+    background:palette(button);
+    border:1px solid @cardBorder@;
+    border-radius:14px;
+    padding:5px 12px;
+}
+QPushButton:hover:enabled, QComboBox:hover:enabled { border-color:@accent@; }
+QPushButton:pressed, QComboBox:on { background:palette(alternate-base); }
+QPushButton:disabled, QComboBox:disabled { color:palette(mid); }
+QComboBox { padding-right:30px; }
+QComboBox::drop-down { subcontrol-origin:padding; subcontrol-position:top right; width:26px; border:0; }
+QComboBox::down-arrow { image:none; }
+QMenu#comboPopup {
+    background:palette(base);
+    border:1px solid @cardBorder@;
+    border-radius:12px;
+    padding:4px;
+}
+QMenu#comboPopup::item {
+    background:transparent;
+    border-radius:8px;
+    padding:7px 12px;
+}
+QMenu#comboPopup::item:checked { background:palette(alternate-base); }
+QMenu#comboPopup::item:selected { background:@accent@; color:@accentInk@; }
+QMenu#comboPopup::indicator { width:0; }

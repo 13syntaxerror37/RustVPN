@@ -1,9 +1,7 @@
-//! Prepare provider profiles for GotaTun and recognize legacy NetworkManager sessions.
-use crate::{checked, riseup, user, valid_uuid, Runner, State};
+//! Prepare provider profiles and connect them through GotaTun.
+use crate::{checked, user, Runner, State};
 use std::fs;
 use std::io::Read;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Provider {
@@ -22,77 +20,110 @@ impl Provider {
 
     pub(crate) fn interface(self) -> &'static str { crate::TUNNEL }
 
-    fn legacy_interface(self) -> &'static str {
-        match self { Self::Warp => "rustwarp", Self::Proton => "rustproton" }
-    }
-
     pub(crate) fn id(self) -> &'static str {
         match self { Self::Warp => "warp", Self::Proton => "proton" }
     }
 
-    fn name(self) -> &'static str {
-        match self { Self::Warp => "RustVPN Cloudflare", Self::Proton => "RustVPN Proton VPN" }
+    fn legacy_profile(self) -> Result<std::path::PathBuf, String> {
+        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.id())))
     }
 
-    fn config_path(self) -> Result<std::path::PathBuf, String> {
-        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.legacy_interface())))
-    }
-
-    fn uuid_file(self) -> Result<std::path::PathBuf, String> {
-        let file = match self { Self::Warp => "warp.uuid", Self::Proton => "proton.uuid" };
-        Ok(user::data_dir()?.join(file))
-    }
-
-    fn own_uuid(self) -> Option<String> {
-        let text = fs::read_to_string(self.uuid_file().ok()?).ok()?;
-        valid_uuid(text.trim()).then(|| text.trim().to_string())
+    fn service_profile(self) -> std::path::PathBuf {
+        service_directory(self).join("profile.conf")
     }
 }
 
-static VERIFIED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+pub(crate) const PROFILES: &str = "/run/mustela-profiles";
+
+fn service_directory(provider: Provider) -> std::path::PathBuf {
+    crate::sys::path(match provider {
+        Provider::Warp => "/usr/local/mustela/state/warp-wireguard",
+        Provider::Proton => "/usr/local/mustela/state/proton-wireguard",
+    })
+}
+
+pub(crate) fn refresh_profile_status() -> Result<(), String> {
+    let status=[Provider::Warp,Provider::Proton].into_iter()
+        .filter(|provider| provider.service_profile().is_file())
+        .map(Provider::id).collect::<Vec<_>>().join("\n");
+    fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
+}
+
+pub(crate) fn service_import(provider: Provider, config: &str, legacy: bool) -> Result<(), String> {
+    let config=validate(config)?;
+    let profile=provider.service_profile();
+    if legacy && profile.is_file() {
+        let previous=fs::read_to_string(&profile).map_err(|error| error.to_string())?;
+        if validate(&previous)?!=config { return Err("A different profile is already saved in the service.".into()); }
+    } else {
+        user::write_private(&profile,config.as_bytes())?;
+    }
+    refresh_profile_status()
+}
+
+fn read_profile(path: &std::path::Path) -> Result<String,String> {
+    let file=fs::File::open(path).map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err("Select a regular WireGuard configuration file.".into());
+    }
+    let mut config=String::new();
+    file.take(16385).read_to_string(&mut config).map_err(|_| "Cannot read WireGuard configuration")?;
+    validate(&config)
+}
+
+fn profile_ready(provider: Provider) -> bool {
+    crate::kill_switch::available() && fs::read_to_string(crate::sys::path(PROFILES))
+        .is_ok_and(|status| status.lines().any(|id| id==provider.id()))
+}
 
 pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
-    let _lock = user::lock()?;
-    if !fs::metadata(path).map(|m| m.is_file()).unwrap_or(false) {
+    let _lock=user::lock()?;
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Err("Select a regular WireGuard configuration file.".into());
     }
-    let file = fs::File::open(path).map_err(|e| format!("Cannot open WireGuard file: {e}"))?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("Select a regular WireGuard configuration file.".into());
+    let config=read_profile(std::path::Path::new(path))?;
+    crate::kill_switch::request(&format!("wireguard-import {} {config}",provider.id()))?;
+    Ok("WireGuard profile saved in the system service.".into())
+}
+
+pub(crate) fn migrate_legacy() {
+    for provider in [Provider::Warp,Provider::Proton] {
+        let Ok(path)=provider.legacy_profile() else { continue; };
+        if !path.is_file() || path.is_symlink() { continue; }
+        let result=read_profile(&path).and_then(|config|
+            crate::kill_switch::request(&format!("wireguard-migrate {} {config}",provider.id())));
+        if result.is_ok() {
+            if let Err(error)=fs::remove_file(&path) {
+                crate::diagnostic("WARN",&format!("Could not remove legacy WireGuard profile: {error}"));
+            }
+        } else {
+            crate::diagnostic("WARN","Kept an existing WireGuard profile because the service could not migrate it.");
+        }
     }
-    let mut config = String::new();
-    file.take(16385).read_to_string(&mut config).map_err(|_| "Cannot read WireGuard configuration")?;
-    let config = validate(&config)?;
-    user::write_private(&provider.config_path()?, config.as_bytes())?;
-    Ok("WireGuard profile saved privately. The tunnel is verified on Connect.".into())
 }
 
 /// Enroll after the user accepts the provider's terms in the GUI.
 pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
     let _lock=user::lock()?;
-    let profile = Provider::Warp.config_path()?;
-    if profile.is_file() { return Ok("Saved WARP profile is ready.".into()); }
+    if profile_ready(Provider::Warp) { return Ok("Saved WARP profile is ready.".into()); }
     crate::ensure_other_vpn_idle()?;
-    crate::ensure_nm_clear(r,None)?;
-    if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
-
-    let config = validate(&crate::kill_switch::warp_profile()?)?;
-    user::write_private(&profile,config.as_bytes())?;
-    Ok("Cloudflare WARP profile generated and saved privately.".into())
+    crate::ensure_nm_clear(r)?;
+    crate::kill_switch::request("warp-enroll")?;
+    Ok("Cloudflare WARP profile generated and saved in the system service.".into())
 }
 
-pub(crate) fn service_enroll_warp() -> Result<String, String> {
+pub(crate) fn service_enroll_warp() -> Result<(), String> {
     crate::ensure_other_vpn_idle()?;
-    if std::path::Path::new("/sys/class/net").join(crate::TUNNEL).exists() {
+    if crate::sys::interface_exists(crate::TUNNEL) {
         return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
     }
-    let dir = std::path::Path::new("/var/lib/rustvpn/warp-wireguard");
-    let profile = dir.join("profile.conf");
-    if profile.is_file() { return fs::read_to_string(profile).map_err(|error| error.to_string()); }
-    let config = validate(&crate::warp::enroll(&crate::System, dir)?)?;
-    user::write_private(&profile, config.as_bytes())?;
-    let _ = fs::remove_file(dir.join("wireguard-registration.json"));
-    Ok(config)
+    let dir=service_directory(Provider::Warp);
+    if !Provider::Warp.service_profile().is_file() {
+        let config=crate::warp::enroll(&crate::System,&dir)?;
+        service_import(Provider::Warp,&config,false)?;
+        let _=fs::remove_file(dir.join("wireguard-registration.json"));
+    }
+    refresh_profile_status()
 }
 
 pub(crate) fn validate(config: &str) -> Result<String, String> {
@@ -136,19 +167,6 @@ pub(crate) fn validate(config: &str) -> Result<String, String> {
     Ok(result)
 }
 
-fn profile_state<R: Runner>(r: &R, provider: Provider, uuid: &str) -> Option<String> {
-    let info = checked(r, "nmcli", &["--escape", "no", "-g",
-        "connection.id,connection.type,connection.interface-name,GENERAL.STATE",
-        "connection", "show", "uuid", uuid], 5).ok()?;
-    let mut fields = info.lines();
-    let name = fields.next()?;
-    if !crate::routing_service::matches_name(name, provider.name()) ||
-        fields.next() != Some("wireguard") || fields.next() != Some(provider.legacy_interface()) {
-        return None;
-    }
-    Some(fields.next().unwrap_or("").into())
-}
-
 pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
     if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
         return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
@@ -157,26 +175,7 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
             (State::Connecting, "Waiting for the WireGuard route.".into())
         };
     }
-    if let Some(uuid) = provider.own_uuid() {
-        if let Some(state) = profile_state(r, provider, &uuid) {
-            if state == "activated" {
-                let confirmed = VERIFIED.lock().ok().and_then(|entry| entry.as_ref()
-                    .map(|(id, time)| id == &uuid && time.elapsed() < Duration::from_secs(45))).unwrap_or(false);
-                let ready = if confirmed { crate::tunnel_has_ipv4_route(r,provider.legacy_interface()) }
-                    else { verify_on(r, provider, provider.legacy_interface()).is_ok() };
-                if ready {
-                    if !confirmed {
-                        if let Ok(mut entry) = VERIFIED.lock() { *entry = Some((uuid, Instant::now())); }
-                    }
-                    return (State::Connected, "WireGuard · verified tunnel egress".into());
-                }
-                return (State::Connecting, "Waiting for verified WireGuard egress.".into());
-            }
-            if state == "activating" { return (State::Connecting, "Starting WireGuard".into()); }
-            if state == "deactivating" { return (State::Disconnecting, "Stopping WireGuard".into()); }
-        }
-    }
-    if provider.config_path().map(|p| p.is_file()).unwrap_or(false) {
+    if profile_ready(provider) {
         (State::Disconnected, "Imported WireGuard profile ready".into())
     } else {
         let message = match provider {
@@ -191,22 +190,62 @@ pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String>
     verify_on(r, provider, provider.interface())
 }
 
-fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     if !crate::tunnel_has_ipv4_route(r,device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
-    let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
-    if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",device)){
+    if !ipv6_routes_via(r, device)? {
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
-    let interface = format!("if!{}", device);
-    let trace = checked(r, "curl", &["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error",
-        "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
-        "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"], 5)?;
-    if confirms_egress(provider, &trace) { Ok(()) }
+    let interface = curl_interface(device)?;
+    // Windows curl (Schannel) may fetch a revocation list during the handshake,
+    // which can outlast the probe's time limit for the service account. The
+    // probe only checks egress; it sends nothing that needs revocation checks.
+    let revocation: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
+    let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error"];
+    args.extend_from_slice(revocation);
+    args.extend_from_slice(&["--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
+        "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"]);
+    let _ = fs::remove_file(crate::sys::path(EXIT));
+    let trace = checked(r, "curl", &args, 5)?;
+    if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
 }
 
+#[cfg(unix)]
+fn ipv6_routes_via<R: Runner>(r: &R, device: &str) -> Result<bool, String> {
+    let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
+    Ok(v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",device)))
+}
+#[cfg(windows)]
+fn ipv6_routes_via<R: Runner>(_: &R, device: &str) -> Result<bool, String> {
+    Ok(crate::sys::net::routes_via(device, "2620:fe::fe".parse().expect("fixed probe address")))
+}
+/// curl's --interface value that pins the probe to the tunnel.
+#[cfg(unix)]
+fn curl_interface(device: &str) -> Result<String, String> { Ok(format!("if!{device}")) }
+/// Windows curl binds to a source address rather than an interface name.
+#[cfg(windows)]
+fn curl_interface(device: &str) -> Result<String, String> {
+    crate::sys::net::interface_ipv4(device).map(|ip| ip.to_string()).ok_or_else(|| "The WireGuard tunnel has no IPv4 address.".into())
+}
+/// Where traffic leaves the tunnel, from the egress probe: the country of the
+/// exit address and the Cloudflare data center that answered.
+const EXIT: &str = "/run/mustela-exit";
+fn record_exit(device: &str, trace: &str) {
+    let field = |key: &str| trace.lines().find_map(|line| line.strip_prefix(key)).map(str::trim)
+        .filter(|value| (2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("-");
+    let _ = fs::write(crate::sys::path(EXIT), format!("{device} {} {}", field("loc="), field("colo=")));
+}
+/// The country code and data center recorded for `device`'s current tunnel.
+pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
+    let text = fs::read_to_string(crate::sys::path(EXIT)).ok()?;
+    let mut fields = text.split_whitespace();
+    if fields.next()? != device { return None; }
+    let keep = |value: &str| if value == "-" { String::new() } else { value.to_owned() };
+    Some((keep(fields.next()?), keep(fields.next()?)))
+}
 fn confirms_egress(provider: Provider, trace: &str) -> bool {
     match provider {
         Provider::Warp => trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")),
@@ -215,12 +254,12 @@ fn confirms_egress(provider: Provider, trace: &str) -> bool {
     }
 }
 
-fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Result<String, String> {
+pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result<(String,std::net::SocketAddr), String> {
     use std::net::{SocketAddr, ToSocketAddrs};
-    let config = validate(&fs::read_to_string(path).map_err(|_| "Could not read the WireGuard profile.")?)?;
-    let directory = path.parent().ok_or("Missing profile directory")?.join("guarded");
+    let config=read_profile(&provider.service_profile())?;
+    let directory=service_directory(provider);
     user::private_dir(&directory)?;
-    let cache = directory.join(format!("{}.endpoint", provider.legacy_interface()));
+    let cache = directory.join("endpoint");
     let mut pinned = String::new();
     let mut endpoint = None;
     for line in config.lines() {
@@ -230,7 +269,9 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
                 (original == value).then(|| address.trim().parse::<SocketAddr>().ok()).flatten()
             });
             let address = if let Ok(address) = value.parse::<SocketAddr>() { address }
-                else if crate::kill_switch::armed() { cached.ok_or("No cached address for this VPN endpoint while the firewall is armed.")? }
+                else if crate::kill_switch::armed() || reuse_endpoint {
+                    cached.ok_or("No cached address for this VPN endpoint.")?
+                }
                 else {
                     let mut addresses: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
                     addresses.sort_by_key(|address| !address.is_ipv4());
@@ -242,8 +283,7 @@ fn pinned_profile(path: &std::path::Path, provider: Provider, guard: bool) -> Re
         } else { pinned.push_str(line); pinned.push('\n'); }
     }
     let endpoint = endpoint.ok_or("Missing WireGuard endpoint")?;
-    crate::kill_switch::prepare(provider.interface(), "wireguard", &endpoints(provider, endpoint), guard)?;
-    Ok(pinned)
+    Ok((pinned,endpoint))
 }
 
 pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
@@ -262,18 +302,22 @@ pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> V
 
 pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
     if matches!(provider,Provider::Warp){enroll_warp(r)?;}
-    pinned_profile(&provider.config_path()?,provider,false).map(drop)
+    prepare_endpoint(provider,false)
+}
+fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
+    let endpoint=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
+    let endpoint=endpoint.parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
+    crate::kill_switch::prepare(provider.interface(),"wireguard",&endpoints(provider,endpoint),guard)
 }
 pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     let _lock = user::lock()?;
-    crate::ensure_nm_clear(r, None)?;
-    if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
+    crate::ensure_nm_clear(r)?;
     if !crate::kill_switch::available() {
-        return Err("WireGuard requires the RustVPN system service. Run install.sh.".into());
+        return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
     }
-    let pinned = pinned_profile(&provider.config_path()?, provider, guard)?;
+    prepare_endpoint(provider,guard)?;
     let mode = mode.unwrap_or("default");
-    if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode} {pinned}", provider.id())) {
+    if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode}", provider.id())) {
         crate::kill_switch::after_disconnect()?;
         return Err(error);
     }
@@ -281,22 +325,13 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     Ok(("GotaTun WireGuard tunnel egress verified.".into(), uuid))
 }
 
-pub(crate) fn disconnect<R: Runner>(r: &R, provider: Provider) -> Result<String, String> {
-    let _lock = user::lock()?;
-    if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
-        crate::kill_switch::request("wireguard-stop")?;
-        return Ok("WireGuard disconnected.".into());
+pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {
+    if !crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
+        return Err("No active WireGuard connection for this provider.".into());
     }
-    let uuid = provider.own_uuid().filter(|id| profile_state(r, provider, id).is_some()).ok_or("No active RustVPN WireGuard profile")?;
-    checked(r, "nmcli", &["--wait", "15", "connection", "down", "uuid", &uuid], 17)?;
-    if let Ok(mut entry) = VERIFIED.lock() { *entry = None; }
-    if checked(r,"nmcli",&["connection","delete","uuid",&uuid],10).is_err() {
-        return Ok("WireGuard disconnected. NetworkManager retained the inactive profile for cleanup on the next connection.".into());
-    }
-    if let Ok(path)=provider.uuid_file() { let _=fs::remove_file(path); }
-    Ok("WireGuard disconnected and the temporary connection profile was removed.".into())
+    crate::kill_switch::request("wireguard-stop")?;
+    Ok("WireGuard disconnected.".into())
 }
-
 
 #[cfg(test)]
 mod tests {

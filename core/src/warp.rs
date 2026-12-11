@@ -1,17 +1,45 @@
 //! Cloudflare WARP enrollment for WireGuard and MASQUE.
-use crate::{checked, json::{self, Json}, quote, user, Runner};
+#[cfg(unix)]
+use crate::checked;
+use crate::{json::{self, Json}, quote, user, Runner};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::x25519::{PublicKey, StaticSecret};
-use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 const API: &str = "/v0a5641/reg";
 const ERR: &str = "Cloudflare returned an invalid WARP registration or profile.";
 
+/// The enrollment timestamp, as `date -u +%Y-%m-%dT%H:%M:%S.000Z` prints it.
+#[cfg(unix)]
+fn utc_timestamp<R: Runner>(r: &R) -> Result<String, String> {
+    checked(r, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)
+}
+#[cfg(windows)]
+fn utc_timestamp<R: Runner>(_: &R) -> Result<String, String> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?.as_secs() as i64;
+    Ok(format_utc(seconds))
+}
+#[cfg(any(windows, test))]
+pub(crate) fn format_utc(seconds: i64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z", time / 3600, time % 3600 / 60, time % 60)
+}
+
 fn key_pair() -> Result<(String,String),String> {
     let mut secret = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut secret))
+    crate::sys::random(&mut secret)
         .map_err(|error| format!("Could not generate a WireGuard key: {error}"))?;
     // WireGuard uses the clamped representation of the X25519 private key.
     secret[0] &= 248;
@@ -93,7 +121,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
         }
         Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
             let (secret,public)=key_pair()?;
-            let timestamp=checked(r,"date",&["-u","+%Y-%m-%dT%H:%M:%S.000Z"],5)?;
+            let timestamp=utc_timestamp(r)?;
             let payload=format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":"","locale":"en_US","model":"PC","os_version":"16.0.0","key_type":"curve25519","tunnel_type":"wireguard"}}"#,quote(&public),quote(&timestamp));
             let device=request(API, http::Method::POST, "", &payload, false)?;
             if let Ok(profile)=config_profile(&device,&secret) { return Ok(profile); }
@@ -132,58 +160,31 @@ fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &s
         quote(secret), quote(pin), quote(endpoint), quote(ipv4), quote(ipv6))
 }
 
-fn repair_masque_identity(stored: &str) -> Result<Option<String>, String> {
-    use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
-    use sec1::{EcParameters, EcPrivateKey};
-    let identity = json::parse(stored)?;
-    let secret = STANDARD.decode(text(&identity, "Secret")?)
-        .map_err(|_| "Invalid saved MASQUE private key encoding.")?;
-    let sec1 = EcPrivateKey::from_der(&secret).map_err(|_| "Invalid saved MASQUE private key.")?;
-    match sec1.parameters {
-        Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID => return Ok(None),
-        Some(_) => return Err("The saved MASQUE private key uses an unsupported curve.".into()),
-        None => {}
-    }
-    let key = SecretKey::from_sec1_der(&secret).map_err(|_| "Invalid saved MASQUE P-256 private key.")?;
-    Ok(Some(masque_identity(&STANDARD.encode(masque_key_der(&key)?),
-        text(&identity, "Pin")?, text(&identity, "Endpoint")?,
-        text(&identity, "IPv4")?, text(&identity, "IPv6")?)))
-}
+const MASQUE_IDENTITY: &str = "/usr/local/mustela/state/masque.json";
 
-// The transport reads the same on-disk identity used by previous versions.
 pub(crate) fn prepare_masque() -> Result<(), String> {
     use p256::{pkcs8::EncodePublicKey, SecretKey};
-    const PATH: &str = "/var/lib/rustvpn/masque.json";
+    let path = crate::sys::path(MASQUE_IDENTITY);
     const REGISTER: &str = "/v0a4471/reg";
-    let path = Path::new(PATH);
-    match std::fs::read_to_string(path) {
-        Ok(stored) => {
-            if let Some(repaired) = repair_masque_identity(&stored)? {
-                user::write_private_file(path, repaired.as_bytes())?;
-                crate::diagnostic("INFO", "Repaired the saved MASQUE private key encoding.");
-            }
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("Could not read the saved MASQUE identity: {error}")),
-    }
+    let path = path.as_path();
+    if path.is_file() { return Ok(()); }
     let (_, public) = key_pair()?;
     let mut serial = [0u8; 8];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut serial))
+    crate::sys::random(&mut serial)
         .map_err(|error| format!("Could not generate a WARP device identifier: {error}"))?;
     let serial = format!("{:016x}", u64::from_be_bytes(serial));
-    let timestamp = checked(&crate::System, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)?;
+    let timestamp = utc_timestamp(&crate::System)?;
     let payload = format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":{},"locale":"en_US","model":"PC","os_version":"","key_type":"curve25519","tunnel_type":"wireguard"}}"#,
         quote(&public), quote(&timestamp), quote(&serial));
     let account = request(REGISTER, http::Method::POST, "", &payload, true)?;
     let (id, token) = credentials(&account)?;
     let mut key_bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut key_bytes))
+    crate::sys::random(&mut key_bytes)
         .map_err(|error| format!("Could not generate a MASQUE key: {error}"))?;
     let key = SecretKey::from_slice(&key_bytes).map_err(|error| error.to_string())?;
     let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
     let secret = masque_key_der(&key)?;
-    let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"RustVPN"}}"#,
+    let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"Mustela VPN"}}"#,
         quote(&STANDARD.encode(public.as_bytes())));
     let record = request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)?;
     let config = record.get("config").ok_or(ERR)?;
@@ -197,32 +198,39 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
     let identity = masque_identity(&STANDARD.encode(secret), pin,
         &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string());
-    user::write_private_file(path, identity.as_bytes())
+    user::write_private_file(path, identity.as_bytes())?;
+    crate::sys::restrict_file(path)
+}
+
+/// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
+#[cfg(windows)]
+pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
+    let stored = std::fs::read_to_string(crate::sys::path(MASQUE_IDENTITY))
+        .map_err(|error| format!("Could not read the saved MASQUE identity: {error}"))?;
+    let identity = json::parse(&stored)?;
+    let ipv4 = text(&identity, "IPv4")?.parse().map_err(|_| ERR)?;
+    let ipv6 = text(&identity, "IPv6")?.parse().map_err(|_| ERR)?;
+    Ok((ipv4, ipv6))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn repairs_parameterless_masque_key_without_changing_identity() {
+    fn formats_enrollment_timestamps_like_date() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00.000Z");
+        assert_eq!(format_utc(1_796_947_199), "2026-12-10T23:59:59.000Z");
+    }
+    #[test]
+    fn masque_key_names_the_p256_curve() {
         use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
         use sec1::{EcParameters, EcPrivateKey};
         let key = SecretKey::from_slice(&[7; 32]).unwrap();
-        let legacy = key.to_sec1_der().unwrap();
-        assert!(EcPrivateKey::from_der(legacy.as_slice()).unwrap().parameters.is_none());
-        let identity = masque_identity(&STANDARD.encode(legacy.as_slice()), "test pin",
-            "192.0.2.1", "172.16.0.2", "2001:db8::2");
-        let repaired = repair_masque_identity(&identity).unwrap().unwrap();
-        let before = json::parse(&identity).unwrap();
-        let after = json::parse(&repaired).unwrap();
-        for field in ["Pin", "Endpoint", "IPv4", "IPv6"] {
-            assert_eq!(before.get(field), after.get(field));
-        }
-        let der = STANDARD.decode(text(&after, "Secret").unwrap()).unwrap();
+        let der = masque_key_der(&key).unwrap();
         let parsed = EcPrivateKey::from_der(&der).unwrap();
         assert!(matches!(parsed.parameters, Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID));
         assert_eq!(SecretKey::from_sec1_der(&der).unwrap().public_key(), key.public_key());
-        assert!(repair_masque_identity(&repaired).unwrap().is_none());
     }
 
     #[test]

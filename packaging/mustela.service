@@ -1,14 +1,13 @@
 [Unit]
-Description=RustVPN tunnel, DNS and firewall service
+Description=Mustela VPN tunnel, DNS and firewall service
 After=nftables.service
 Before=network-pre.target NetworkManager.service
 Wants=network-pre.target
 
 [Service]
-StateDirectory=rustvpn
-ExecStartPre=/usr/local/rustvpn/rustvpn-service --restore-firewall
-ExecStart=/usr/local/rustvpn/rustvpn-service --dns-router
-ExecStopPost=/usr/local/rustvpn/rustvpn-service --recover-network
+ExecStartPre=/usr/local/mustela/mustela-service --restore-firewall
+ExecStart=/usr/local/mustela/mustela-service --dns-router
+ExecStopPost=/usr/local/mustela/mustela-service --recover-network
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
@@ -18,7 +17,7 @@ NoNewPrivileges=true
 CapabilityBoundingSet=CAP_NET_ADMIN
 ProtectKernelTunables=true
 ProtectSystem=strict
-ReadWritePaths=/run
+ReadWritePaths=/run /usr/local/mustela/state
 ProtectHome=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
