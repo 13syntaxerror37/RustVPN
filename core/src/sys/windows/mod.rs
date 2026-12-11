@@ -7,6 +7,7 @@ pub(crate) mod dns;
 pub(crate) mod ipc;
 pub(crate) mod net;
 pub(crate) mod service;
+pub(crate) mod udp;
 pub(crate) mod wfp;
 
 use std::fs::{self, File, Metadata, OpenOptions};

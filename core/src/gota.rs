@@ -3,7 +3,9 @@
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
 use base64::Engine as _;
-use gotatun::{device::{DefaultDeviceTransports, Device, Peer}, tun::tun_async_device::TunDevice,
+#[cfg(unix)]
+use gotatun::device::DefaultDeviceTransports;
+use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
@@ -17,9 +19,14 @@ const STATUS: &str = "/run/rustvpn-wireguard-status";
 #[cfg(windows)] use crate::sys::net::Routes;
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
+#[cfg(unix)]
+type Transports = DefaultDeviceTransports;
+#[cfg(windows)]
+type Transports = (crate::sys::udp::Factory, TunDevice, TunDevice);
+
 struct Session {
     runtime: tokio::runtime::Runtime,
-    device: Device<DefaultDeviceTransports>,
+    device: Device<Transports>,
     routes: Routes,
 }
 
@@ -143,8 +150,11 @@ pub fn start(request: &str) -> Result<(), String> {
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        let builder = gotatun::device::build()
-            .with_default_udp().with_ip(tun).with_private_key(private_key)
+        #[cfg(unix)]
+        let builder = gotatun::device::build().with_default_udp();
+        #[cfg(windows)]
+        let builder = gotatun::device::build().with_udp(crate::sys::udp::Factory::default());
+        let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
         let builder = builder.with_fwmark(MARK.parse().unwrap());
