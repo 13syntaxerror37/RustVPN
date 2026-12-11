@@ -90,6 +90,9 @@ fn create_adapter() -> Result<(), String> {
     let adapter = wintun_bindings::Adapter::create(&wintun, DEVICE, "MustelaVPN", None)
         .map_err(|error| format!("Could not create the {DEVICE} adapter: {error}"))?;
     *ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")? = Some(adapter);
+    if let Err(error) = crate::sys::net::skip_duplicate_address_detection(DEVICE) {
+        eprintln!("Mustela VPN OpenVPN adapter: {error}");
+    }
     Ok(())
 }
 

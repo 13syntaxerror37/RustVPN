@@ -349,7 +349,12 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                     if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
                     Ok(success(&format!("{message} Mustela VPN DNS service applied {mode}.")))
                 }
-                Err(error) => Ok(object(&[("ok", "true".into()), ("message", quote(&message)), ("dns_error", quote(&error))])),
+                // Staying connected would send lookups to the network's own
+                // resolver, outside the tunnel. Disconnect and say why.
+                Err(error) => {
+                    let _ = change(runner, false, provider, value);
+                    Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
+                }
             }
         } else {
             if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }

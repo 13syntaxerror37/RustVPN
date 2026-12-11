@@ -113,6 +113,24 @@ pub(crate) fn interface_ipv4(alias: &str) -> Option<Ipv4Addr> {
     found
 }
 
+/// Turns off duplicate address detection on a tunnel adapter, which nothing
+/// else shares. OpenVPN 3 adds its address through netsh, and Windows would
+/// otherwise hold that address as tentative for about three seconds.
+pub(crate) fn skip_duplicate_address_detection(alias: &str) -> Result<(), String> {
+    let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+    for family in [AF_INET, AF_INET6] {
+        let mut row = MIB_IPINTERFACE_ROW::default();
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.Family = family;
+        row.InterfaceLuid = tunnel;
+        check(unsafe { GetIpInterfaceEntry(&mut row) }, "Reading the tunnel interface")?;
+        row.DadTransmits = 0;
+        if family == AF_INET { row.SitePrefixLength = 0; }
+        check(unsafe { SetIpInterfaceEntry(&mut row) }, "Configuring the tunnel interface")?;
+    }
+    Ok(())
+}
+
 /// Sets the MTU and a preferred metric, then adds the tunnel addresses.
 pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Result<(), String> {
     let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
