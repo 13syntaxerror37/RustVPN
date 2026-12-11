@@ -109,8 +109,9 @@ pub(crate) fn restore() -> Result<(), String> {
 }
 
 fn idle_rules(control_https: bool) -> String {
-    // SO_MARK requires privilege and is set only on the control client's TLS sockets.
-    let enrollment = if control_https { "meta skuid 0 meta mark 42428 tcp dport 443 accept;" } else { "" };
+    let enrollment = if control_https {
+        format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK)
+    } else { String::new() };
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -129,15 +130,15 @@ fn idle<R: Runner>(r: &R, control_https: bool) -> Result<(), String> {
     fs::write(ARMED, "offline").map_err(|e| e.to_string())
 }
 
-pub(crate) fn with_control_https<T>(enroll: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    if !armed() { return enroll(); }
+pub(crate) fn with_control_https<T>(enroll: impl FnOnce(bool) -> Result<T, String>) -> Result<T, String> {
+    if !armed() || !offline_armed() { return enroll(false); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Direct VPN control requests are only allowed while the kill switch is idle.".into());
     }
     crate::attempt::check()?;
     crate::attempt::scoped(-1, || idle(&System, true))?;
-    let result = enroll();
+    let result = enroll(true);
     // Restore the original block even when the desktop cancels the request.
     crate::attempt::scoped(-1, || idle(&System, false))?;
     result
@@ -155,34 +156,13 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
     })
 }
 
-#[cfg(not(test))]
 fn control_get(resource: &str) -> Result<String, String> {
-    use std::ffi::{c_char, c_void, CStr, CString};
-    extern "C" {
-        fn rustvpn_control_get(target: *const c_char) -> *mut c_char;
-        fn free(pointer: *mut c_void);
-    }
-    let url = CString::new(control_url(resource).ok_or("Unknown VPN control request.")?).map_err(|_| "Invalid URL.")?;
-    with_control_https(|| {
-        let reply = unsafe {
-            let pointer = rustvpn_control_get(url.as_ptr());
-            if pointer.is_null() { return Err("VPN control request returned no response.".into()); }
-            let result = CStr::from_ptr(pointer).to_string_lossy().into_owned();
-            free(pointer.cast());
-            result
-        };
-        crate::attempt::check()?;
-        match reply.strip_prefix("ok\n") {
-            Some(body) => Ok(body.to_owned()),
-            None => Err(reply),
-        }
-    })
-}
-
-#[cfg(test)]
-fn control_get(resource: &str) -> Result<String, String> {
-    control_url(resource).ok_or("Unknown VPN control request.")?;
-    Err("VPN control HTTPS is unavailable in unit tests.".into())
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
+        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
+    let reply = crate::control_http::request(host, &format!("/{path}"), http::Method::GET,
+        &[("user-agent", "RustVPN")], "")?;
+    if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
+    Ok(reply.body)
 }
 
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
@@ -408,11 +388,11 @@ pub(crate) fn stop(handle: thread::JoinHandle<()>) {
 mod tests {
     use super::*;
     #[test]
-    fn registration_exception_only_applies_to_marked_service_https() {
+    fn setup_exception_only_applies_to_marked_tor_tcp() {
         assert!(!idle_rules(false).contains("42428"));
         let guarded = idle_rules(true);
         assert!(guarded.contains("policy drop"));
-        assert!(guarded.contains("meta skuid 0 meta mark 42428 tcp dport 443 accept"));
+        assert!(guarded.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!guarded.contains("udp dport 53"));
     }
     #[test]

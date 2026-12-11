@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config patch libcurl4-openssl-dev libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         run: cargo test --lib
@@ -73,9 +73,9 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: ./build/rustvpn --smoke-test
-      - name: Native transport smoke test
+      - name: Diagnostics smoke test
         run: |
-          cmake --build build --target doh-native-smoke diagnostics-smoke
+          cmake --build build --target diagnostics-smoke
           ctest --test-dir build --output-on-failure
       - name: Recover a stale tunnel in an isolated Linux network
         run: |

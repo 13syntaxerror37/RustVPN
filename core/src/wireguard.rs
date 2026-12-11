@@ -89,9 +89,7 @@ pub(crate) fn service_enroll_warp() -> Result<String, String> {
     let dir = std::path::Path::new("/var/lib/rustvpn/warp-wireguard");
     let profile = dir.join("profile.conf");
     if profile.is_file() { return fs::read_to_string(profile).map_err(|error| error.to_string()); }
-    let config = crate::kill_switch::with_control_https(|| {
-        validate(&crate::warp::enroll(&crate::System, dir)?)
-    })?;
+    let config = validate(&crate::warp::enroll(&crate::System, dir)?)?;
     user::write_private(&profile, config.as_bytes())?;
     let _ = fs::remove_file(dir.join("wireguard-registration.json"));
     Ok(config)

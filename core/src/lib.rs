@@ -1,5 +1,8 @@
 //! A control plane. Established system backends handle encryption and packets.
 mod attempt;
+mod control_http;
+mod dns_transport;
+mod tor_setup;
 mod json;
 mod dns;
 mod session;

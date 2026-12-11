@@ -1,0 +1,85 @@
+//! Only Arti's relay sockets receive the offline firewall mark.
+use std::{io, net::SocketAddr, pin::Pin, task::{Context, Poll}};
+use arti_client::{config::TorClientConfigBuilder, TorClient};
+use futures::io::{AsyncRead, AsyncWrite};
+use tokio::{net::{TcpSocket, TcpStream}, sync::OnceCell};
+use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tor_rtcompat::{CompoundRuntime, NetStreamListener, NetStreamProvider, PreferredRuntime,
+    RuntimeSubstExt, StreamOps, TcpConnectOptions, TcpListenOptions};
+
+pub(crate) const RELAY_MARK: u32 = 42428;
+
+#[derive(Clone, Debug)]
+struct RelaySockets;
+
+struct RelayStream(Compat<TcpStream>);
+
+impl StreamOps for RelayStream {}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_close(cx)
+    }
+}
+
+enum NoListener {}
+impl NetStreamListener for NoListener {
+    type Stream = RelayStream;
+    type Incoming = futures::stream::Empty<io::Result<(RelayStream, SocketAddr)>>;
+    fn incoming(self) -> Self::Incoming { match self {} }
+    fn local_addr(&self) -> io::Result<SocketAddr> { Err(io::ErrorKind::Unsupported.into()) }
+}
+
+#[async_trait::async_trait]
+impl NetStreamProvider for RelaySockets {
+    type Stream = RelayStream;
+    type Listener = NoListener;
+    type ConnectOptions = TcpConnectOptions;
+    type ListenOptions = TcpListenOptions;
+
+    async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
+        let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+        socket2::SockRef::from(&socket).set_mark(RELAY_MARK)?;
+        if let Some(size) = *options.common().send_buffer_size() {
+            socket.set_send_buffer_size(size.min(u32::MAX as usize) as u32)?;
+        }
+        if let Some(size) = *options.common().recv_buffer_size() {
+            socket.set_recv_buffer_size(size.min(u32::MAX as usize) as u32)?;
+        }
+        Ok(RelayStream(socket.connect(*addr).await?.compat()))
+    }
+
+    async fn listen(&self, _: &SocketAddr, _: &Self::ListenOptions) -> io::Result<Self::Listener> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+type Runtime = CompoundRuntime<PreferredRuntime, PreferredRuntime, PreferredRuntime,
+    RelaySockets, PreferredRuntime, PreferredRuntime, PreferredRuntime>;
+static CLIENT: OnceCell<std::sync::Arc<TorClient<Runtime>>> = OnceCell::const_new();
+
+pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
+    let client = CLIENT.get_or_try_init(|| async {
+        let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
+        let config = TorClientConfigBuilder::from_directories(
+            "/var/lib/rustvpn/arti-state", "/var/lib/rustvpn/arti-cache",
+        ).build().map_err(|error| error.to_string())?;
+        TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
+            .config(config).create_unbootstrapped().map_err(|error| error.to_string())
+    }).await?;
+    client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
+    client.connect((host, 443)).await.map(FuturesAsyncReadCompatExt::compat)
+        .map_err(|error| format!("Tor connection to {host} failed: {error}"))
+}

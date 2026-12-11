@@ -9,7 +9,6 @@ import "C"
 import (
     "context"
     "crypto/ecdsa"
-    "crypto/elliptic"
     "crypto/rand"
     "crypto/x509"
     "encoding/json"
@@ -18,7 +17,6 @@ import (
     "fmt"
     "math/big"
     "net"
-    "net/http"
     "os"
     "sync"
     "time"
@@ -36,32 +34,9 @@ type identity struct { Secret []byte; Pin, Endpoint, IPv4, IPv6 string }
 func loadIdentity() (identity,error) {
     var id identity
     data, err := os.ReadFile(credentials)
-    if err == nil { err = json.Unmarshal(data,&id); return id,err }
-    if !errors.Is(err,os.ErrNotExist) { return id,err }
-    key,err := ecdsa.GenerateKey(elliptic.P256(),rand.Reader)
-    if err != nil { return id,err }
-    pub,err := x509.MarshalPKIXPublicKey(&key.PublicKey)
-    if err != nil { return id,err }
-    client,closeClient:=controlClient(warpAPI)
-    previousClient:=http.DefaultClient
-    http.DefaultClient=client
-    defer func(){http.DefaultClient=previousClient;closeClient()}()
-    account,err := api.Register("PC","en_US","",true)
-    if err != nil { return id,errors.New("Cloudflare MASQUE registration failed") }
-    record,err := api.EnrollKey(account.ID,account.Token,pub,"RustVPN")
-    if err != nil || len(record.Config.Peers)==0 { return id,errors.New("Cloudflare MASQUE key enrollment failed") }
-    peer := record.Config.Peers[0]
-    host,_,err := net.SplitHostPort(peer.Endpoint.V4)
-    if err != nil || net.ParseIP(host).To4()==nil { return id,errors.New("invalid MASQUE endpoint") }
-    secret,err := x509.MarshalECPrivateKey(key)
-    if err != nil { return id,err }
-    id=identity{secret,peer.PublicKey,host,record.Config.Interface.Addresses.V4,record.Config.Interface.Addresses.V6}
-    f,err:=os.CreateTemp("/var/lib/rustvpn","masque-*")
-    if err!=nil {return id,err}; defer os.Remove(f.Name())
-    err=json.NewEncoder(f).Encode(id)
-    if e:=f.Close();err==nil {err=e}
-    if err==nil {err=os.Rename(f.Name(),credentials)}
-    return id,err
+    if err != nil { return id, err }
+    err = json.Unmarshal(data, &id)
+    return id, err
 }
 
 //export rustvpn_masque_endpoint

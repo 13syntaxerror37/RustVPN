@@ -1,4 +1,5 @@
-//! Loopback-only DNS forwarder. QUIC transports use libcurl and OpenSSL.
+//! Loopback-only DNS forwarder for systemd-resolved.
+use crate::dns_transport::{ProtocolKind, Upstream};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
@@ -18,61 +19,6 @@ fn transport(mode: &str) -> Option<Transport> {
 }
 pub fn valid_mode(mode: &str) -> bool { transport(mode).is_some() }
 
-#[cfg(not(test))]
-extern "C" {
-    fn rustvpn_doh_available() -> i32;
-    fn rustvpn_doq_available() -> i32;
-    fn rustvpn_doq_query(query: *const u8, length: usize, provider: i32,
-        answer: *mut u8, capacity: *mut usize) -> i32;
-    fn rustvpn_doh_query(query: *const u8, length: usize, transport: i32,
-        answer: *mut u8, capacity: *mut usize, version: *mut i32,
-        error: *mut std::ffi::c_char, error_capacity: usize) -> i32;
-}
-pub fn available() -> bool {
-    #[cfg(not(test))] { unsafe { rustvpn_doh_available() == 1 } }
-    #[cfg(test)] { false }
-}
-pub fn doq_available() -> bool {
-    #[cfg(not(test))] { unsafe { rustvpn_doq_available() == 1 } }
-    #[cfg(test)] { false }
-}
-fn upstream(query: &[u8], transport: Transport) -> Result<(Vec<u8>, i32), String> {
-    #[cfg(test)] {
-        let _ = (query, transport);
-        Err("Native HTTP/3 transport is exercised by the CMake smoke test.".into())
-    }
-    #[cfg(not(test))] {
-        let mut answer = vec![0u8; 65535];
-        let mut capacity = answer.len();
-        if transport.protocol == 3 {
-            if unsafe { rustvpn_doq_query(query.as_ptr(), query.len(), transport.provider, answer.as_mut_ptr(), &mut capacity) } == 0 {
-                answer.truncate(capacity);
-                return Ok((answer, 4));
-            }
-            if !transport.fallback { return Err("DoQ query failed.".into()); }
-        }
-        let mut version = 0;
-        let mut error = [0 as std::ffi::c_char; 512];
-        let mut request_doh = |protocol| {
-            capacity = answer.len();
-            unsafe { rustvpn_doh_query(query.as_ptr(), query.len(), 4*transport.provider+protocol,
-                answer.as_mut_ptr(), &mut capacity, &mut version, error.as_mut_ptr(), error.len()) }
-        };
-        let code = match transport.protocol {
-            3 => request_doh(2), // DoQ failed above and HTTPS fallback was enabled.
-            0 if transport.fallback => {
-                if available() && request_doh(0) == 0 { 0 } else { request_doh(2) }
-            }
-            protocol => request_doh(protocol),
-        };
-        if code != 0 {
-            return Err(unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }.to_string_lossy().into_owned());
-        }
-        if capacity > answer.len() { return Err("Invalid DNS transport response length".into()); }
-        answer.truncate(capacity);
-        Ok((answer, version))
-    }
-}
 fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]
@@ -160,8 +106,8 @@ fn handle_tcp(mut stream: TcpStream, sender: &mpsc::SyncSender<Job>) {
             stream.write_all(&reply).is_err() { return; }
     }
 }
-#[derive(Clone, Copy)]
-struct Selection { transport: Transport, device: &'static str, generation: u64 }
+#[derive(Clone)]
+struct Selection { upstream: Arc<Upstream>, device: &'static str, generation: u64 }
 pub struct Forwarder {
     selection: Arc<RwLock<Option<Selection>>>,
     generation: AtomicU64,
@@ -178,17 +124,21 @@ impl Forwarder {
     }
     pub fn select(&self, device: &'static str, mode: &str) -> Result<(), String> {
         let transport=transport(mode).ok_or("Invalid DNS mode.")?;
-        if !transport.fallback && transport.protocol==0 && !available() {return Err("HTTP/3 is unavailable.".into());}
-        if !transport.fallback && transport.protocol==3 && !doq_available() {return Err("DoQ is unavailable.".into());}
         let generation=self.generation.fetch_add(1,Ordering::Relaxed)+1;
-        *self.selection.write().unwrap()=Some(Selection {transport,device,generation});
+        let primary = match transport.protocol {
+            3 => ProtocolKind::Doq,
+            2 => ProtocolKind::H2,
+            _ => ProtocolKind::H3,
+        };
+        let ipv6 = crate::openvpn::active().is_none();
+        let upstream = Arc::new(Upstream::new(device, transport.provider == 1, ipv6, primary, transport.fallback));
+        *self.selection.write().unwrap()=Some(Selection {upstream,device,generation});
         Ok(())
     }
     pub fn probe(&self) -> Result<(), String> {
-        let chosen = (*self.selection.read().unwrap()).ok_or("No encrypted DNS upstream is configured.")?;
+        let chosen = self.selection.read().unwrap().clone().ok_or("No encrypted DNS upstream is configured.")?;
         let query = example_query();
-        set_socket_scope(chosen.device, chosen.generation);
-        let (reply, _) = upstream(&query, chosen.transport)
+        let (reply, _) = chosen.upstream.query(&query)
             .map_err(|error| format!("Encrypted upstream on {} failed: {error}", chosen.device))?;
         if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 || reply[3] & 15 != 0 {
             let rcode=reply.get(3).map(|byte| byte & 15);
@@ -223,9 +173,8 @@ impl Forwarder {
                     stats.errors.fetch_add(1, Ordering::Relaxed);
                     job.reject(); continue;
                 }
-                let Some(chosen)=*selection.read().unwrap() else {job.reject(); continue;};
-                set_socket_scope(chosen.device,chosen.generation);
-                let reply = match upstream(&job.query, chosen.transport) {
+                let Some(chosen)=selection.read().unwrap().clone() else {job.reject(); continue;};
+                let reply = match chosen.upstream.query(&job.query) {
                     Ok((reply, version)) => {
                         if version == 4 { stats.doq.fetch_add(1, Ordering::Relaxed); }
                         else if version == 3 { stats.h3.fetch_add(1, Ordering::Relaxed); }
@@ -242,7 +191,7 @@ impl Forwarder {
                         error_reply(&job.query, false)
                     }
                 };
-                if selection.read().unwrap().is_some_and(|current|current.generation==chosen.generation) {
+                if selection.read().unwrap().as_ref().is_some_and(|current|current.generation==chosen.generation) {
                     job.deliver(reply);
                 } else {job.reject();}
             });
@@ -278,17 +227,6 @@ impl Forwarder {
     }
 }
 
-fn set_socket_scope(device: &str, generation: u64) {
-    #[cfg(not(test))]
-    {
-        extern "C" {fn rustvpn_dns_scope(device: *const std::ffi::c_char,generation:u64,ipv6:std::ffi::c_int);}
-        debug_assert_eq!(device, crate::TUNNEL);
-        let ipv6 = crate::openvpn::active().is_none() as std::ffi::c_int;
-        unsafe { rustvpn_dns_scope(c"rustvpn0".as_ptr(), generation, ipv6); }
-    }
-    #[cfg(test)]
-    let _=(device,generation);
-}
 #[cfg(test)]
 mod tests {
     use super::*;

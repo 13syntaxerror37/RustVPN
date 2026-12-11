@@ -56,30 +56,30 @@ fn config_profile(response: &Json, secret: &str) -> Result<String,&'static str> 
     }).ok_or(ERR)?;
     Ok(format!("[Interface]\nPrivateKey = {secret}\nAddress = {v4}/32, {v6}/128\nDNS = 1.1.1.1, 1.0.0.1, 2606:4700:4700::1111, 2606:4700:4700::1001\nMTU = 1280\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {remote}\n"))
 }
-#[cfg(not(test))]
-fn request(path: &str, token: &str, payload: &str) -> Result<Json,String> {
-    use std::ffi::{c_char, c_void, CStr, CString};
-    extern "C" {
-        fn rustvpn_warp_http(path: *const c_char, token: *const c_char, payload: *const c_char) -> *mut c_char;
-        fn free(pointer: *mut c_void);
+fn request(
+    path: &str, method: http::Method, token: &str, payload: &str, masque: bool,
+) -> Result<Json, String> {
+    let agent = if masque { "WARP for Android" } else { "1.1.1.1/6.38.9-5641 (Android 16.0.0)" };
+    let version = if masque { "a-6.35-4471" } else { "a-6.38.9-5641" };
+    let bearer = if token.is_empty() { String::new() } else { format!("Bearer {token}") };
+    let reply = crate::control_http::request(crate::control_http::WARP_HOST, path, method, &[
+        ("user-agent", agent), ("cf-client-version", version),
+        ("content-type", "application/json; charset=UTF-8"), ("authorization", &bearer),
+    ], payload)?;
+    if !(200..300).contains(&reply.status) {
+        return Err(format!("Cloudflare WARP API returned HTTP {}", reply.status));
     }
-    let (path, token, payload) = (CString::new(path).map_err(|_| ERR)?,
-        CString::new(token).map_err(|_| ERR)?, CString::new(payload).map_err(|_| ERR)?);
-    crate::attempt::check()?;
-    let response = unsafe {
-        let ptr = rustvpn_warp_http(path.as_ptr(), token.as_ptr(), payload.as_ptr());
-        if ptr.is_null() { return Err(ERR.into()); }
-        let response = CStr::from_ptr(ptr).to_string_lossy().into_owned();
-        free(ptr.cast());
-        response
-    };
-    crate::attempt::check()?;
-    let body = response.strip_prefix("ok\n").ok_or_else(|| response.clone())?;
-    json::parse(body).map_err(|_| ERR.into())
+    json::parse(&reply.body).map_err(|_| ERR.into())
 }
-#[cfg(test)]
-fn request(_: &str, _: &str, _: &str) -> Result<Json,String> {
-    Err("Live WARP registration is unavailable in unit tests".into())
+
+fn credentials(device: &Json) -> Result<(&str, &str), String> {
+    let id = text(device, "id")?;
+    let token = text(device, "token")?;
+    if id.len() > 128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) ||
+        token.len() > 4096 || !token.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./+=~".contains(&c)) {
+        return Err(ERR.into());
+    }
+    Ok((id, token))
 }
 pub(crate) fn enroll<R:Runner>(r: &R, dir: &Path) -> Result<String,String> {
     enroll_once(r, dir, true)
@@ -95,7 +95,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
             let (secret,public)=key_pair()?;
             let timestamp=checked(r,"date",&["-u","+%Y-%m-%dT%H:%M:%S.000Z"],5)?;
             let payload=format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":"","locale":"en_US","model":"PC","os_version":"16.0.0","key_type":"curve25519","tunnel_type":"wireguard"}}"#,quote(&public),quote(&timestamp));
-            let device=request(API,"",&payload)?;
+            let device=request(API, http::Method::POST, "", &payload, false)?;
             if let Ok(profile)=config_profile(&device,&secret) { return Ok(profile); }
             let stored=format!(r#"{{"private_key":{},"id":{},"token":{}}}"#,quote(&secret),quote(text(&device,"id")?),quote(text(&device,"token")?));
             user::write_private(&pending,stored.as_bytes())?;
@@ -103,11 +103,8 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
         }
         Err(_) => return Err("Could not read the saved WARP registration.".into()),
     };
-    let id=text(&device,"id")?;
-    let token=text(&device,"token")?;
-    if id.len()>128 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)) ||
-        token.len()>4096 || !token.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_./+=~".contains(&c)) { return Err(ERR.into()); }
-    let result=request(&format!("{API}/{id}"),token,"");
+    let (id, token) = credentials(&device)?;
+    let result = request(&format!("{API}/{id}"), http::Method::GET, token, "", false);
     match result {
         Err(error) if renew && ["401", "404", "410"].iter().any(|status| {
             error.ends_with(&format!("returned HTTP {status}"))
@@ -118,6 +115,40 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
         }
         result => Ok(config_profile(&result?,&secret)?)
     }
+}
+
+// The transport reads the same on-disk identity used by previous versions.
+pub(crate) fn prepare_masque() -> Result<(), String> {
+    use p256::{elliptic_curve::rand_core::OsRng, pkcs8::EncodePublicKey, SecretKey};
+    const PATH: &str = "/var/lib/rustvpn/masque.json";
+    const REGISTER: &str = "/v0a4471/reg";
+    let path = Path::new(PATH);
+    if path.is_file() { return Ok(()); }
+    let (_, public) = key_pair()?;
+    let serial = checked(&crate::System, "date", &["+%s%N"], 5)?;
+    let timestamp = checked(&crate::System, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)?;
+    let payload = format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":{},"locale":"en_US","model":"PC","os_version":"","key_type":"curve25519","tunnel_type":"wireguard"}}"#,
+        quote(&public), quote(&timestamp), quote(&serial));
+    let account = request(REGISTER, http::Method::POST, "", &payload, true)?;
+    let (id, token) = credentials(&account)?;
+    let key = SecretKey::random(&mut OsRng);
+    let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
+    let secret = key.to_sec1_der().map_err(|error| error.to_string())?;
+    let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"RustVPN"}}"#,
+        quote(&STANDARD.encode(public.as_bytes())));
+    let record = request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)?;
+    let config = record.get("config").ok_or(ERR)?;
+    let addresses = config.get("interface").and_then(|v| v.get("addresses")).ok_or(ERR)?;
+    let ipv4: Ipv4Addr = text(addresses, "v4")?.parse().map_err(|_| ERR)?;
+    let ipv6: Ipv6Addr = text(addresses, "v6")?.parse().map_err(|_| ERR)?;
+    let peer = config.get("peers").and_then(Json::array).and_then(|v| v.first()).ok_or(ERR)?;
+    let pin = text(peer, "public_key")?;
+    let host = text(peer.get("endpoint").ok_or(ERR)?, "v4")?;
+    let endpoint = host.parse::<Ipv4Addr>().or_else(|_| host.parse::<std::net::SocketAddrV4>()
+        .map(|addr| *addr.ip())).map_err(|_| ERR)?;
+    let identity = format!(r#"{{"Secret":{},"Pin":{},"Endpoint":"{endpoint}","IPv4":"{ipv4}","IPv6":"{ipv6}"}}"#,
+        quote(&STANDARD.encode(secret.as_slice())), quote(pin));
+    user::write_private(path, identity.as_bytes())
 }
 
 #[cfg(test)]
