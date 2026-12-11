@@ -9,7 +9,7 @@
 
 | Provider | Transport | Setup |
 | --- | --- | --- |
-| Riseup VPN | OpenVPN UDP (the obfs4 bridge is hidden for now) | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
+| Riseup VPN | OpenVPN UDP (the obfs4 bridge is hidden for now while Riseup’s bridges are unreachable) | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
 | Cloudflare WARP | WireGuard or experimental MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
 | Proton VPN | WireGuard | Download a dual-stack Linux WireGuard profile from your Proton account and import it in **VPN Settings**. |
 
