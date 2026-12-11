@@ -37,6 +37,12 @@ fn service_mode() -> Option<(String,String)> {
     let mode=fields.next()?;
     (crate::valid_uuid(uuid) && dns::valid_mode(mode) && fields.next().is_none()).then(||(uuid.into(),mode.into()))
 }
+/// The service's latest DNS setup error for this connection, if any.
+fn setup_error(uuid: &str, mode: &str) -> Option<String> {
+    let detail=fs::read_to_string(crate::sys::path("/run/mustela-dns-error")).ok()?;
+    let mut lines=detail.lines();
+    (lines.next()==Some(uuid) && lines.next()==Some(mode)).then(|| lines.next().map(str::to_owned)).flatten()
+}
 pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -44,15 +50,14 @@ pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
         if service_mode().is_some_and(|(active,configured)|active==uuid && configured==mode) {
             return Ok(());
         }
+        // A resolver that refuses this exit keeps refusing, so stop waiting at once.
+        if let Some(message)=setup_error(uuid,mode).filter(|message| message.contains("rcode 5")) {
+            return Err(format!("Encrypted DNS setup failed: {message}"));
+        }
         if Instant::now() >= deadline { break; }
         thread::sleep(Duration::from_millis(50));
     }
-    if let Ok(detail)=fs::read_to_string(crate::sys::path("/run/mustela-dns-error")){
-        let mut lines=detail.lines();
-        if lines.next()==Some(uuid) && lines.next()==Some(mode){
-            if let Some(message)=lines.next(){return Err(format!("Encrypted DNS setup failed: {message}"));}
-        }
-    }
+    if let Some(message)=setup_error(uuid,mode) { return Err(format!("Encrypted DNS setup failed: {message}")); }
     Err(if cfg!(windows) { "Mustela VPN DNS service did not confirm this profile. See the Mustela VPN service log." }
         else { "Mustela VPN DNS service did not confirm this profile. See journalctl -u mustela.service." }.into())
 }
