@@ -8,15 +8,28 @@ case ${1-} in
 esac
 [ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
 gui_install=false
-is_appimage=false
-binary=build/mustela
+binary=build/mustela-service
+desktop=build/mustela
+replacement=
+switch=keep
 icon=ui/assets/mustela.png
 case ${1-} in
     --appimage)
-        [ "$#" -ge 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
-        [ "${3-}" != --install-gui ] || gui_install=true
-        is_appimage=true
-        binary=$2
+        [ "$#" = 6 ] && [ -f "$2" ] && [ -f "$4" ] || { echo 'Missing AppImage or service package.' >&2; exit 1; }
+        [ "$3" != --install-gui ] || gui_install=true
+        desktop=$(readlink -f -- "$2")
+        binary=$4
+        replacement=$6
+        if [ -n "$replacement" ]; then
+            [ -f "$replacement" ] && [ ! -L "$replacement" ] && [ -O "$replacement" ] &&
+                [ -w "$(dirname -- "$replacement")" ] ||
+                { echo 'The desktop AppImage cannot be replaced in its current location.' >&2; exit 1; }
+            case "$desktop" in
+                "$(dirname -- "$replacement")"/.mustela-update.*/update.AppImage) ;;
+                *) echo 'The verified update is not staged beside the desktop AppImage.' >&2; exit 1;;
+            esac
+        fi
+        [ "$5" != --disconnect ] || switch=disconnect
         icon=packaging/mustela.png
         ;;
     *)
@@ -48,29 +61,43 @@ case ${1-} in
         sh build.sh
         ;;
 esac
-if "$gui_install"; then
-    command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
-    pkexec --disable-internal-agent /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" "$PWD/packaging/mustela.service" "$(id -u)"
-else
-    sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/mustela.service "$(id -u)"
-fi
-shared_binary=/usr/local/mustela/mustela-service
-if [ ! -x "$shared_binary" ]; then
-    printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
-    exit 1
-fi
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
-install -d "$bindir" "$apps" "$icons"
-install -m 0644 "$icon" "$icons/mustela.png"
-# The desktop and service can share executable pages from one root-owned file.
-tmp=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
+data="${XDG_DATA_HOME:-$HOME/.local/share}/mustela"
+[ ! -L "$data" ] || { echo 'Refusing a symbolic link for the Mustela data directory.' >&2; exit 1; }
+install -d "$bindir" "$apps"
+install -d -m 0700 "$data"
+tmp=$(mktemp -d "$data/.install.XXXXXXXX")
 entry=$(mktemp "$apps/.mustela.XXXXXXXX")
-trap 'rm -f -- "$tmp/mustela" "$entry"; rmdir -- "$tmp"' EXIT
-ln -s "$shared_binary" "$tmp/mustela"
+trap 'rm -f -- "$entry"; rm -rf -- "$tmp"' EXIT
+if [ "${1-}" = --appimage ]; then
+    [ -x "$desktop" ] || { echo 'The AppImage needs permission to execute.' >&2; exit 1; }
+    target=${replacement:-$desktop}
+else
+    install -m 0755 "$desktop" "$tmp/mustela"
+    target=$data/mustela
+fi
+install -m 0644 "$icon" "$data/icon.png"
+helper=$PWD/packaging/dns-routing-install.sh
+if "$gui_install"; then
+    command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
+    chmod u+x "$helper"
+    pkexec --disable-internal-agent "$helper" "$binary" "$switch"
+else
+    sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)" "$switch"
+fi
+if [ -n "$replacement" ]; then
+    # The verified update is on the same filesystem, so the running image is
+    # replaced atomically at its existing path.
+    mv -fT -- "$desktop" "$replacement"
+elif [ "${1-}" != --appimage ]; then
+    mv -fT -- "$tmp/mustela" "$target"
+fi
+launcher_dir=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
+trap 'rm -f -- "$entry"; rm -rf -- "$tmp" "$launcher_dir"' EXIT
+ln -s -- "$target" "$launcher_dir/mustela"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
-MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT="$is_appimage" awk '
+MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 /^Icon=/ {
     path=ENVIRON["MUSTELA_ICON"]
     if (path ~ /[[:cntrl:]]/) exit 1
@@ -87,7 +114,6 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT
     path=ENVIRON["MUSTELA_EXEC"]
     if (path ~ /[[:cntrl:]]/) exit 1
     printf "Exec="
-    if (ENVIRON["MUSTELA_EXTRACT"] == "true") printf "env APPIMAGE_EXTRACT_AND_RUN=1 "
     printf "%c", 34
     for (i=1;i<=length(path);i++) {
         c=substr(path,i,1)
@@ -101,6 +127,23 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT
 }
 {print}' packaging/mustela.desktop > "$entry"
 chmod 644 "$entry"
-mv -fT -- "$tmp/mustela" "$bindir/mustela"
+mv -fT -- "$launcher_dir/mustela" "$bindir/mustela"
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/mustela-login.desktop"
+if [ -f "$autostart" ] && [ ! -L "$autostart" ] && grep -Fxq 'Name=Mustela VPN' "$autostart"; then
+    login_entry=$(mktemp "$(dirname -- "$autostart")/.mustela.XXXXXXXX")
+    if awk '/^Exec=/ {print $0 " --tray"; next} {print}' "$apps/mustela.desktop" > "$login_entry"; then
+        mv -fT -- "$login_entry" "$autostart"
+    else
+        rm -f -- "$login_entry"
+    fi
+fi
+# Retire only the AppImage cache created by older Mustela installers.
+legacy=$data/desktop
+if [ -d "$legacy" ] && [ ! -L "$legacy" ] && [ -f "$legacy/MustelaVPN.AppImage" ]; then
+    rm -rf -- "$legacy/app"
+    rm -f -- "$legacy/launch" "$legacy/MustelaVPN.AppImage"
+    rmdir -- "$legacy" 2>/dev/null || :
+fi
 mv -f -- "$entry" "$apps/mustela.desktop"
+rm -f -- "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/mustela.png"
 echo "Installed $bindir/mustela"

@@ -1,4 +1,6 @@
-// Linux WARP CONNECT-IP transport linked into the Mustela VPN service.
+// WARP CONNECT-IP transport linked into the Mustela VPN service. The tunnel
+// device and the outer socket's interface binding are platform specific:
+// see masque_linux.go and masque_windows.go.
 package main
 
 /*
@@ -20,20 +22,23 @@ import (
     "os"
     "sync"
     "time"
+    "unsafe"
     "github.com/Diniboy1123/usque/api"
     "github.com/quic-go/quic-go"
-    "github.com/vishvananda/netlink"
-    "golang.org/x/sys/unix"
 )
-
-const device = "mustela0"
-const credentials = "/var/lib/mustela/masque.json"
 
 type identity struct { Secret []byte; Pin, Endpoint, IPv4, IPv6 string }
 
+// packetDevice is the tunnel device: one IP packet per read or write.
+type packetDevice interface {
+    ReadPacket([]byte) (int, error)
+    WritePacket([]byte) error
+    Close() error
+}
+
 func loadIdentity() (identity,error) {
     var id identity
-    data, err := os.ReadFile(credentials)
+    data, err := os.ReadFile(credentials())
     if err != nil { return id, err }
     err = json.Unmarshal(data, &id)
     return id, err
@@ -45,33 +50,10 @@ func mustela_masque_endpoint() *C.char {
     return C.CString(net.JoinHostPort(id.Endpoint,"443"))
 }
 
-func openTun() (*os.File,error) {
-    req,err:=unix.NewIfreq(device); if err!=nil{return nil,err}
-    req.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_TUN_EXCL)
-    fd,err:=unix.Open("/dev/net/tun",unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC,0)
-    if err!=nil{return nil,err}
-    if err=unix.IoctlIfreq(fd,unix.TUNSETIFF,req);err!=nil {unix.Close(fd);return nil,err}
-    return os.NewFile(uintptr(fd),device),nil
-}
-
-func configure(id identity) error {
-    link,err:=netlink.LinkByName(device); if err!=nil{return err}
-    if err=netlink.LinkSetMTU(link,1280);err!=nil{return err}
-    for _,cidr:=range []string{id.IPv4+"/32",id.IPv6+"/128"} {
-        addr,err:=netlink.ParseAddr(cidr);if err!=nil{return err}
-        if addr.IP.To4()==nil {addr.Flags=unix.IFA_F_NODAD}
-        if err=netlink.AddrAdd(link,addr);err!=nil{return err}
-    }
-    if err=netlink.LinkSetUp(link);err!=nil{return err}
-    for _,cidr:=range []string{"0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"} {
-        _,dst,_:=net.ParseCIDR(cidr)
-        if err=netlink.RouteAdd(&netlink.Route{LinkIndex:link.Attrs().Index,Dst:dst});err!=nil{return err}
-    }
-    return nil
-}
-
 type session struct { close func(); done chan struct{} }
 var state struct {sync.Mutex; current *session}
+// The cancel function of a handshake in progress, so the service can abandon it.
+var pending struct {sync.Mutex; cancel context.CancelFunc}
 
 func start(fd C.int) error {
     state.Lock();defer state.Unlock()
@@ -87,30 +69,12 @@ func start(fd C.int) error {
     tlsConfig,err:=api.PrepareTlsConfig(key,pin,[][]byte{der},"consumer-masque.cloudflareclient.com",false);if err!=nil{return err}
     peer:=net.ParseIP(id.Endpoint).To4()
     if peer==nil{return errors.New("invalid transport address")}
-    routes,err:=netlink.RouteGet(peer);if err!=nil || len(routes)==0{return errors.New("no route to WARP")}
-    physical,err:=netlink.LinkByIndex(routes[0].LinkIndex);if err!=nil{return err}
+    uplink,err:=uplinkFor(peer);if err!=nil{return err}
     ctx,cancel:=context.WithCancel(context.Background())
     handshakeTimer:=time.AfterFunc(12*time.Second,cancel)
-    if fd >= 0 {
-        stopWatching, finished := make(chan struct{}), make(chan struct{})
-        defer func() { close(stopWatching); <-finished }()
-        go func() {
-            defer close(finished)
-            ticker := time.NewTicker(80*time.Millisecond)
-            defer ticker.Stop()
-            for {
-                select {
-                case <-stopWatching: return
-                case <-ticker.C:
-                    poll := []unix.PollFd{{Fd:int32(fd)}}
-                    if n,_ := unix.Poll(poll,0); n>0 && poll[0].Revents & (unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
-                        cancel()
-                        return
-                    }
-                }
-            }
-        }()
-    }
+    pending.Lock();pending.cancel=cancel;pending.Unlock()
+    defer func(){pending.Lock();pending.cancel=nil;pending.Unlock()}()
+    if fd >= 0 { defer watchCancel(fd, cancel)() }
     udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443},false)
     handshakeTimer.Stop()
     keep:=false
@@ -119,7 +83,7 @@ func start(fd C.int) error {
     // Keep outer QUIC packets on the original interface after installing full-tunnel routes.
     raw,err:=udp.SyscallConn();if err!=nil{return err}
     var bindErr error
-    if err=raw.Control(func(fd uintptr){bindErr=unix.BindToDevice(int(fd),physical.Attrs().Name)});err!=nil{return err}
+    if err=raw.Control(func(fd uintptr){bindErr=uplink.bind(fd);if bindErr==nil{bindErr=ignoreICMPErrors(fd)}});err!=nil{return err}
     if bindErr!=nil{return bindErr}
     tun,err:=openTun();if err!=nil{return err}
     if err=configure(id);err!=nil{tun.Close();return err}
@@ -129,10 +93,10 @@ func start(fd C.int) error {
     state.current=sess;keep=true
     var pumps sync.WaitGroup;pumps.Add(2)
     go func(){defer pumps.Done();defer sess.close();b:=make([]byte,65535)
-        for {n,e:=tun.Read(b);if e!=nil{return};reply,e:=tunnel.WritePacket(b[:n]);if e!=nil{return};if len(reply)>0{if _,e=tun.Write(reply);e!=nil{return}}}
+        for {n,e:=tun.ReadPacket(b);if e!=nil{return};reply,e:=tunnel.WritePacket(b[:n]);if e!=nil{return};if len(reply)>0{if e=tun.WritePacket(reply);e!=nil{return}}}
     }()
     go func(){defer pumps.Done();defer sess.close();b:=make([]byte,65535)
-        for {n,e:=tunnel.ReadPacket(b,true);if e!=nil{return};if _,e=tun.Write(b[:n]);e!=nil{return}}
+        for {n,e:=tunnel.ReadPacket(b,true);if e!=nil{return};if e=tun.WritePacket(b[:n]);e!=nil{return}}
     }()
     go func(){pumps.Wait();state.Lock();if state.current==sess{state.current=nil};state.Unlock();close(sess.done)}()
     return nil
@@ -143,9 +107,21 @@ func mustela_masque_start(fd C.int) *C.char {
     if err:=start(fd);err!=nil{return C.CString(fmt.Sprint(err))};return nil
 }
 
+//export mustela_masque_cancel
+func mustela_masque_cancel(){
+    pending.Lock();defer pending.Unlock()
+    if pending.cancel!=nil{pending.cancel()}
+}
+
 //export mustela_masque_stop
 func mustela_masque_stop(){
     state.Lock();sess:=state.current;state.Unlock()
     if sess!=nil{sess.close();<-sess.done}
 }
+
+// Frees a string returned by this library. Windows loads the library as a
+// DLL with its own C runtime, so the caller cannot use its own free.
+//export mustela_transport_free
+func mustela_transport_free(p *C.char){C.free(unsafe.Pointer(p))}
+
 func main(){}

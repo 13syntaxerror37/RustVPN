@@ -9,7 +9,7 @@
 
 | Provider | Transport | Setup |
 | --- | --- | --- |
-| Riseup VPN | OpenVPN UDP or an obfs4 bridge | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
+| Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
 | Cloudflare WARP | WireGuard or experimental MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
 | Proton VPN | WireGuard | Download a dual-stack Linux WireGuard profile from your Proton account and import it in **VPN Settings**. |
 
@@ -17,14 +17,14 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the app, launcher, and system service.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The desktop launcher points to the AppImage where you saved it. Keep the download in that location.
 
 ```sh
-chmod +x MustelaVPN-v0.9.8-x86_64.AppImage
-./MustelaVPN-v0.9.8-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.12-x86_64.AppImage
+./MustelaVPN-v0.9.12-x86_64.AppImage
 ```
 
-The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
+The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
 
 ### Build from source
 
@@ -35,19 +35,47 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl a
 ./install.sh
 ```
 
-Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop launcher and service share one executable in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
+Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
+## Install on Windows
+
+Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN**, with encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
+
+Run the installer from the `windows` build job as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
+
+How the Windows build maps the Linux design:
+
+| Linux | Windows |
+| --- | --- |
+| TUN device `mustela0` | Wintun adapter `Mustela VPN` (signed `wintun.dll` next to the executable) |
+| fwmark policy routing | Half-default routes on the adapter, plus a host route that keeps the VPN endpoint on the physical network |
+| nftables kill switch | Windows Filtering Platform filters in a Mustela VPN sublayer, replaced in one transaction |
+| nftables Riseup IPv6 guard | Filters in a dynamic firewall session that block non-loopback IPv6 until Riseup stops |
+| Go MASQUE and obfs4 archive linked into the executable | `mustela-transport.dll`, built with cgo and MinGW-w64, loaded by the service from its own folder |
+| OpenVPN 3 with the Linux `ovpn` driver | OpenVPN 3 Core on a Wintun adapter that the service creates; the client sets its routes with `netsh` |
+| systemd-resolved `~.` domain | DNS servers on the tunnel adapter, and a filter that blocks port 53 outside the tunnel while connected |
+| systemd unit as root | Windows service running as LocalSystem |
+| Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
+| `/run`, `/var/lib/mustela`, `/etc` | `%ProgramData%\MustelaVPN`, writable only by SYSTEM and administrators |
+| `~/.local/share/mustela` | `%LOCALAPPDATA%\MustelaVPN` |
+
+Service logs go to `%ProgramData%\MustelaVPN\service.log`. The desktop log is `%LOCALAPPDATA%\MustelaVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
+
+To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW-w64 gcc (for cgo), CMake 3.20+, Qt 6.4+ for MSVC and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll`, `windeployqt` and the Inno Setup installer in `packaging/windows`.
+
 ### Update or uninstall
 
-Choose **Check for updates** in **Settings** to install a new AppImage and upgrade its system service. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
+AppImages check for updates automatically by default and replace the original AppImage at the same path. Updates wait until the VPN is disconnected and the kill switch is off, then ask for administrator approval. On Windows, Mustela VPN asks before each update, then downloads the installer from the release, verifies its SHA-256 digest and runs it. Use **Check for updates** in **Settings** to check manually, or turn off **Auto update** to use manual checks only. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
 
-Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths.
+Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. Mustela removes its desktop launcher, service, and any old extracted desktop files. To also delete the original AppImage, run it with `--uninstall --remove-appimage`.
+
+Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. The desktop runs directly from the original AppImage. The service is published as a separate asset and installs without Qt or an AppImage runtime.
 
 ## DNS and traffic protection
 
-- **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
+- **Quad9** with DoH3 and encrypted fallbacks is the default for new installations. **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
 - **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and app update checks use embedded Arti by default. With **Use Tor for setup** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint or bridge.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 

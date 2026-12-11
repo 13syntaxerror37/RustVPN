@@ -12,7 +12,7 @@ int main() {
     char temporary[] = "/tmp/mustela-logs-XXXXXX";
     if (!mkdtemp(temporary)) return 1;
     struct Remove { std::string path; ~Remove() {std::filesystem::remove_all(path);} } cleanup{temporary};
-    setenv("XDG_STATE_HOME", temporary, 1);
+    setenv("XDG_DATA_HOME", temporary, 1);
     const auto path = diagnostics::initialize();
     if (path != std::string(temporary)+"/mustela/app.log") return 2;
     struct stat meta {};

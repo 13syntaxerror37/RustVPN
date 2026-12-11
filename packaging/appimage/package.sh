@@ -23,7 +23,8 @@ plugins=$appdir/usr/plugins
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
 install -m 0755 install.sh uninstall.sh "$share/"
 install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service "$share/packaging/"
-install -m 0644 packaging/mustela.desktop build/release-repository.txt "$share/"
+install -m 0644 packaging/mustela.desktop build/release-repository.txt packaging/appimage/release-download.sh "$share/"
+printf '%s\n' "$version" > "$share/release-version.txt"
 install -m 0644 ui/assets/mustela.png "$share/packaging/"
 install -m 0644 ui/assets/mustela.png "$appdir/"
 install -m 0755 build/mustela "$appdir/usr/bin/"
@@ -42,20 +43,37 @@ done
 
 ldd "$appdir/usr/bin/mustela" > "$tools/libraries"
 find "$plugins" -type f -name '*.so' -exec ldd '{}' ';' >> "$tools/libraries"
-if grep '=> not found' "$tools/libraries"; then
-    echo 'Error: unresolved AppImage dependency.' >&2
+copy_dependencies() {
+    libraries=$1 destination=$2
+    if grep '=> not found' "$libraries"; then
+        echo 'Error: unresolved Mustela dependency.' >&2
+        return 1
+    fi
+    awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$libraries" | sort -u > "$tools/dependencies"
+    while read -r name path; do
+        case $name in
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux*) continue ;;
+        esac
+        install -m 0644 "$path" "$destination/$name"
+    done < "$tools/dependencies"
+}
+copy_dependencies "$tools/libraries" "$appdir/usr/lib"
+
+service_layout=$tools/service
+install -d "$service_layout/lib"
+install -m 0755 build/mustela-service "$service_layout/"
+ldd "$service_layout/mustela-service" > "$tools/service-libraries"
+if grep -q 'libQt' "$tools/service-libraries"; then
+    echo 'The headless service unexpectedly links Qt.' >&2
     exit 1
 fi
-awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$tools/libraries" | sort -u > "$tools/dependencies"
-while read -r name path; do
-    case $name in
-        libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux*) continue ;;
-    esac
-    install -m 0644 "$path" "$appdir/usr/lib/$name"
-done < "$tools/dependencies"
+copy_dependencies "$tools/service-libraries" "$service_layout/lib"
+test "$("$service_layout/mustela-service" --version)" = "$version"
 
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
+service=MustelaService-v$version-x86_64.tar.gz
+tar -C "$service_layout" -czf "dist/$service" mustela-service lib
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
 repository=$(cat build/release-repository.txt)
@@ -70,12 +88,17 @@ if [ -n "${CI-}" ] && [ ! -s "dist/$image.zsync" ]; then
     echo 'Error: appimagetool did not create the zsync file. Install zsyncmake.' >&2
     exit 1
 fi
-(cd dist && sha256sum "$image" > "$image.sha256")
+(cd dist && sha256sum "$image" > "$image.sha256" && sha256sum "$service" > "$service.sha256")
 QT_QPA_PLATFORM=offscreen "dist/$image" --smoke-test
 "dist/$image" --uninstall --audit
 # Exercise the installed service execution mode without changing the runner's network.
 sudo unshare --mount --net --propagation private sh -eu -c '
     mount -t tmpfs tmpfs /run
-    mount -t tmpfs tmpfs /tmp
-    TMPDIR=/tmp APPIMAGE_EXTRACT_AND_RUN=1 "$1" --restore-firewall
-' sh "$(realpath "dist/$image")"
+    "$1" --restore-firewall
+' sh "$service_layout/mustela-service"
+
+# A desktop launcher points to the original download, including paths with spaces.
+fixture="$tools/desktop launcher"
+mkdir "$fixture"
+ln -s -- "$(realpath "dist/$image")" "$fixture/mustela"
+QT_QPA_PLATFORM=offscreen "$fixture/mustela" --smoke-test

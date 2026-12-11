@@ -1,17 +1,45 @@
 //! Cloudflare WARP enrollment for WireGuard and MASQUE.
-use crate::{checked, json::{self, Json}, quote, user, Runner};
+#[cfg(unix)]
+use crate::checked;
+use crate::{json::{self, Json}, quote, user, Runner};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::x25519::{PublicKey, StaticSecret};
-use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 const API: &str = "/v0a5641/reg";
 const ERR: &str = "Cloudflare returned an invalid WARP registration or profile.";
 
+/// The enrollment timestamp, as `date -u +%Y-%m-%dT%H:%M:%S.000Z` prints it.
+#[cfg(unix)]
+fn utc_timestamp<R: Runner>(r: &R) -> Result<String, String> {
+    checked(r, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)
+}
+#[cfg(windows)]
+fn utc_timestamp<R: Runner>(_: &R) -> Result<String, String> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?.as_secs() as i64;
+    Ok(format_utc(seconds))
+}
+#[cfg(any(windows, test))]
+pub(crate) fn format_utc(seconds: i64) -> String {
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000Z", time / 3600, time % 3600 / 60, time % 60)
+}
+
 fn key_pair() -> Result<(String,String),String> {
     let mut secret = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut secret))
+    crate::sys::random(&mut secret)
         .map_err(|error| format!("Could not generate a WireGuard key: {error}"))?;
     // WireGuard uses the clamped representation of the X25519 private key.
     secret[0] &= 248;
@@ -93,7 +121,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
         }
         Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
             let (secret,public)=key_pair()?;
-            let timestamp=checked(r,"date",&["-u","+%Y-%m-%dT%H:%M:%S.000Z"],5)?;
+            let timestamp=utc_timestamp(r)?;
             let payload=format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":"","locale":"en_US","model":"PC","os_version":"16.0.0","key_type":"curve25519","tunnel_type":"wireguard"}}"#,quote(&public),quote(&timestamp));
             let device=request(API, http::Method::POST, "", &payload, false)?;
             if let Ok(profile)=config_profile(&device,&secret) { return Ok(profile); }
@@ -134,22 +162,22 @@ fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &s
 
 pub(crate) fn prepare_masque() -> Result<(), String> {
     use p256::{pkcs8::EncodePublicKey, SecretKey};
-    const PATH: &str = "/var/lib/mustela/masque.json";
+    let path = crate::sys::path("/var/lib/mustela/masque.json");
     const REGISTER: &str = "/v0a4471/reg";
-    let path = Path::new(PATH);
+    let path = path.as_path();
     if path.is_file() { return Ok(()); }
     let (_, public) = key_pair()?;
     let mut serial = [0u8; 8];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut serial))
+    crate::sys::random(&mut serial)
         .map_err(|error| format!("Could not generate a WARP device identifier: {error}"))?;
     let serial = format!("{:016x}", u64::from_be_bytes(serial));
-    let timestamp = checked(&crate::System, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)?;
+    let timestamp = utc_timestamp(&crate::System)?;
     let payload = format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":{},"locale":"en_US","model":"PC","os_version":"","key_type":"curve25519","tunnel_type":"wireguard"}}"#,
         quote(&public), quote(&timestamp), quote(&serial));
     let account = request(REGISTER, http::Method::POST, "", &payload, true)?;
     let (id, token) = credentials(&account)?;
     let mut key_bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut key_bytes))
+    crate::sys::random(&mut key_bytes)
         .map_err(|error| format!("Could not generate a MASQUE key: {error}"))?;
     let key = SecretKey::from_slice(&key_bytes).map_err(|error| error.to_string())?;
     let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
@@ -168,12 +196,30 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
     let identity = masque_identity(&STANDARD.encode(secret), pin,
         &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string());
-    user::write_private_file(path, identity.as_bytes())
+    user::write_private_file(path, identity.as_bytes())?;
+    crate::sys::restrict_file(path)
+}
+
+/// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
+#[cfg(windows)]
+pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
+    let stored = std::fs::read_to_string(crate::sys::path("/var/lib/mustela/masque.json"))
+        .map_err(|error| format!("Could not read the saved MASQUE identity: {error}"))?;
+    let identity = json::parse(&stored)?;
+    let ipv4 = text(&identity, "IPv4")?.parse().map_err(|_| ERR)?;
+    let ipv6 = text(&identity, "IPv6")?.parse().map_err(|_| ERR)?;
+    Ok((ipv4, ipv6))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn formats_enrollment_timestamps_like_date() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00.000Z");
+        assert_eq!(format_utc(1_796_947_199), "2026-12-10T23:59:59.000Z");
+    }
     #[test]
     fn masque_key_names_the_p256_curve() {
         use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};

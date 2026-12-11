@@ -1,12 +1,4 @@
-set(bindir "@CMAKE_INSTALL_BINDIR@")
 set(service "${CMAKE_INSTALL_PREFIX}/mustela/mustela-service")
-if(NOT IS_ABSOLUTE "${bindir}")
-    set(bindir "${CMAKE_INSTALL_PREFIX}/${bindir}")
-endif()
-file(RELATIVE_PATH target "${bindir}" "${service}")
-file(MAKE_DIRECTORY "$ENV{DESTDIR}${bindir}")
-file(CREATE_LINK "${target}" "$ENV{DESTDIR}${bindir}/mustela" SYMBOLIC)
-
 file(READ "@CMAKE_CURRENT_SOURCE_DIR@/packaging/mustela.service" unit)
 string(REPLACE "/usr/local/mustela/mustela-service" "${service}" unit "${unit}")
 set(unit_dir "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/systemd/system")

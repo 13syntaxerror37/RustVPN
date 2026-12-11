@@ -1,9 +1,13 @@
 //! Privileged control plane. It accepts only active Mustela VPN profile metadata.
-use crate::{checked, dns, ipv6, kill_switch, System};
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, ipv6, kill_switch, System};
 use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/mustela-dns-status";
+#[cfg(unix)]
 const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
+#[cfg(unix)]
 const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -20,6 +24,7 @@ fn selected(r: &System) -> Option<Selection> {
         Selection { uuid, mode, device: crate::riseup::IFACE }
     })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(r, choice.device))
 }
+#[cfg(unix)]
 fn reload(r:&System) -> Result<(),String> {
     static HUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let hup=*HUP.get_or_init(|| checked(r,"systemctl",&["--version"],5).ok()
@@ -32,9 +37,10 @@ fn reload(r:&System) -> Result<(),String> {
     }
     Ok(())
 }
+#[cfg(unix)]
 pub fn cleanup() -> Result<(),String> {
     let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
-    let _ = fs::remove_file(STATUS);
+    let _ = fs::remove_file(crate::sys::path(STATUS));
     let removed = match fs::read_to_string(OVERRIDE) {
         Ok(config) if config == CONFIG => {
             fs::remove_file(OVERRIDE).map_err(|error| error.to_string())?;
@@ -69,6 +75,7 @@ pub fn cleanup() -> Result<(),String> {
     if restored()? { Ok(()) }
     else { Err("systemd-resolved still points to the Mustela VPN listener after cleanup.".into()) }
 }
+#[cfg(any(unix, test))]
 fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     let mut owned = false;
     for line in domains.lines().filter(|line| line.starts_with("Link ")) {
@@ -83,6 +90,7 @@ fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     Ok(owned)
 }
 
+#[cfg(unix)]
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
     catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
     resolver.select(choice.device,&choice.mode)?;
@@ -109,12 +117,48 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         for _ in 0..10 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
-                fs::write(STATUS,format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
+                fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(100));
         }
         Err("systemd-resolved did not apply the service DNS listener.".into())
+    })();
+    if result.is_err() {
+        let _=cleanup();
+        resolver.clear();
+    }
+    result
+}
+
+/// The forwarder's address as the Windows DNS client sees it.
+#[cfg(windows)]
+fn forwarder_ip() -> std::net::IpAddr { dns::ADDRESS.parse::<std::net::SocketAddr>().expect("fixed forwarder address").ip() }
+
+#[cfg(windows)]
+pub fn cleanup() -> Result<(),String> {
+    let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
+    let _ = fs::remove_file(crate::sys::path(STATUS));
+    // The tunnel's own servers belong to the tunnel and are removed when it
+    // stops; only the forwarder is ours here.
+    let forwarder = forwarder_ip().to_string();
+    if crate::sys::dns::routed_servers()?.iter().any(|server| *server == forwarder) {
+        crate::sys::dns::clear()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
+    resolver.select(choice.device,&choice.mode)?;
+    let result=(|| {
+        resolver.probe()?;
+        let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
+        if selected(r).as_ref() != Some(choice) {
+            return Err("The VPN changed during DNS setup.".into());
+        }
+        crate::sys::dns::route_all(&[forwarder_ip()])?;
+        fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())
     })();
     if result.is_err() {
         let _=cleanup();
@@ -131,8 +175,13 @@ fn stop_tunnels() -> Result<(), String> {
     wireguard.and(openvpn).and(masque)
 }
 
+/// Wintun removes an adapter when the process that created it exits.
+#[cfg(windows)]
+pub(crate) fn remove_orphan_link(_: &str) -> Result<(), String> { Ok(()) }
+
+#[cfg(unix)]
 pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
-    if !std::path::Path::new("/sys/class/net").join(name).exists() { return Ok(()); }
+    if !crate::sys::interface_exists(name) { return Ok(()); }
     let info = checked(&System, "ip", &["-details", "-json", "link", "show", "dev", name], 4)?;
     let link = crate::json::parse(&info)?;
     let kind = link.array().and_then(|links| links.first())
@@ -148,6 +197,8 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
+    #[cfg(windows)]
+    if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL);
     let tunnels = stop_tunnels();
     let dns = cleanup();
@@ -157,15 +208,23 @@ pub fn recover_network() -> Result<(), String> {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_:i32) {STOP.store(true,Ordering::Relaxed);}
+/// Asks the service loop to finish, as SIGTERM does on Linux.
+#[cfg_attr(unix, allow(dead_code))]
+pub fn request_stop() { STOP.store(true,Ordering::Relaxed); }
 
 pub fn serve() -> Result<(),String> {
-    extern "C" {fn signal(signum:i32, handler:extern "C" fn(i32))->usize;}
-    if unsafe {signal(15,stop)}==usize::MAX {return Err("Could not install the DNS service shutdown handler.".into());}
+    crate::sys::install_stop_handler(stop)?;
+    #[cfg(windows)]
+    crate::sys::secure_state_dirs()?;
     let r=System;
+    // Windows: a leftover from a crash must not keep the service from starting.
+    #[cfg(windows)]
+    if let Err(error) = recover_network() { eprintln!("Mustela VPN network recovery at startup: {error}"); }
+    #[cfg(unix)]
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
     let firewall=kill_switch::start(&STOP)?;
-    fs::write(VERSION,env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
+    fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
         let mut previous_error=String::new();
@@ -175,7 +234,14 @@ pub fn serve() -> Result<(),String> {
             crate::openvpn::reap()?;
             let requested=selected(&r);
             if active!=requested {
-                cleanup()?;
+                if let Err(error) = cleanup() {
+                    if cfg!(unix) { return Err(error); }
+                    // Windows: stopping here would leave the app without its
+                    // service, so keep running and try again.
+                    if error!=previous_error {eprintln!("Mustela VPN DNS cleanup failed: {error}"); previous_error=error;}
+                    thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
                 if let Some(choice)=requested {
@@ -190,8 +256,9 @@ pub fn serve() -> Result<(),String> {
                             active=Some(choice);
                         }
                         Err(error) => {
-                            fs::write("/run/mustela-dns-error",format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
-                            cleanup()?;
+                            fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
+                            // The next pass cleans up again before retrying.
+                            if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
                             if error!=previous_error {eprintln!("Mustela VPN DNS setup failed: {error}"); previous_error=error;}
                             thread::sleep(Duration::from_secs(2));
                         }
@@ -210,7 +277,7 @@ pub fn serve() -> Result<(),String> {
     if let Some(handle)=firewall { kill_switch::stop(handle); }
     let restored = cleanup();
     if let Some(resolver) = &resolver { resolver.clear(); }
-    let _ = fs::remove_file(VERSION);
+    let _ = fs::remove_file(crate::sys::path(VERSION));
     let tunnels = stop_tunnels();
     let unblocked = if stopping { ipv6::sync(&r, &[]) } else { ipv6::clear_confirmation() };
     result.and(restored).and(tunnels).and(unblocked)
