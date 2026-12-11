@@ -271,17 +271,29 @@ public:
         });
     }
 protected:
+    void enterEvent(QEnterEvent *event) override {
+        QAbstractButton::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent *event) override {
+        QAbstractButton::leaveEvent(event);
+        update();
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
         if (!isEnabled()) p.setOpacity(.65);
         const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
         const auto mint=QColor("#9ecfb0");
-        p.setPen(QPen(isChecked()?mint:foreground,1));
-        p.setBrush(isChecked()?mint:palette().color(QPalette::Window));
+        const bool hover=isEnabled() && underMouse();
+        const auto track=isChecked()?(hover?mint.lighter(115):mint):
+            palette().color(hover?QPalette::AlternateBase:QPalette::Window);
+        p.setPen(QPen(isChecked() || hover?mint:foreground,1));
+        p.setBrush(track);
         p.drawRoundedRect(QRectF(1,1,46,26),13,13);
         p.setPen(Qt::NoPen);
         p.setBrush(isChecked()?QColor("#142822"):foreground);
-        p.drawEllipse(QPointF(14+20*position,14),9,9);
+        const qreal radius=hover?9.75:9.0;
+        p.drawEllipse(QPointF(14+20*position,14),radius,radius);
     }
 private:
     QVariantAnimation slide;
@@ -595,14 +607,30 @@ public:
                 !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup) ||
                 torSetup->accessibleName()!=QStringLiteral("Use Tor in app")) return false;
         for (auto *button : settingsPage->findChildren<QAbstractButton *>()) {
-            if (!button->isCheckable() || button->isChecked()) continue;
+            if (!button->isCheckable()) continue;
+            const bool enabled=button->isEnabled();
+            button->setEnabled(true);
+            button->setAttribute(Qt::WA_UnderMouse,false);
             const auto picture=button->grab().toImage();
             const auto scale=picture.devicePixelRatio();
             if (picture.isNull() || picture.pixelColor(qRound(14*scale),qRound(14*scale))==
                     picture.pixelColor(qRound(34*scale),qRound(14*scale))) {
-                qCritical()<<"An unchecked Settings switch was not visible";
+                qCritical()<<"A Settings switch was not visible";
                 return false;
             }
+            button->setAttribute(Qt::WA_UnderMouse,true);
+            if (button->grab().toImage()==picture) {
+                qCritical()<<"A Settings switch did not highlight on hover";
+                return false;
+            }
+            button->setEnabled(false);
+            const auto disabled=button->grab().toImage();
+            button->setAttribute(Qt::WA_UnderMouse,false);
+            if (button->grab().toImage()!=disabled) {
+                qCritical()<<"A disabled Settings switch reacted to hover";
+                return false;
+            }
+            button->setEnabled(enabled);
         }
         // Include the Proton setup panel and the missing-profile state in the layout check.
         latest.insert(QStringLiteral("proton"), QJsonObject{{"state","needs_setup"}});
