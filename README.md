@@ -12,6 +12,14 @@ A Linux desktop VPN for **Riseup**, **Cloudflare WARP**, and **Proton VPN**. Rus
 
 ## Install on Linux
 
+### AppImage
+
+Download `RustVPN-<version>-x86_64.AppImage` from the [latest release](https://github.com/13syntaxerror37/RustVPN/releases/latest), make it executable, and run it as your desktop user. On first start, RustVPN asks for administrator access to install `rustvpn.service`. It copies the service executable and the libraries the AppImage bundles to `/usr/local/rustvpn`. You can also run `./RustVPN-<version>-x86_64.AppImage --install-service` from a terminal, and remove everything with `--uninstall`. The AppImage needs systemd 252 or newer with `systemd-resolved` running, nftables, iproute2, and curl, and a distribution with glibc 2.39 or newer.
+
+**Settings → Check for updates** offers new RustVPN releases. In the AppImage, it downloads the new AppImage, checks it against the SHA-256 digest GitHub publishes for the release asset, and replaces the file you run. After the restart, RustVPN asks for administrator access to update its service. The AppImage also embeds update information for AppImageUpdate-compatible tools.
+
+### Build from source
+
 On CachyOS or Arch, run these commands from the source directory.
 
 ```sh
@@ -25,13 +33,27 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ### Update or uninstall
 
-Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled versions and has the kill switch, Tor setup, auto-connect, and login controls.
+Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts and check the three tunnel engines for new releases. Use `./install.sh --pinned` to reuse saved or bundled versions.
+
+Each external engine and library can be updated on its own:
+
+| Engine | Used for | Update with |
+| --- | --- | --- |
+| OpenVPN 3 Core | Riseup OpenVPN | `./install.sh --update-engine openvpn3` |
+| GotaTun | WireGuard | `./install.sh --update-engine gotatun` |
+| usque | WARP MASQUE | `./install.sh --update-engine usque` |
+| Lyrebird | Riseup obfs4 bridge | `./install.sh --update-engine lyrebird` |
+| Arti | Tor for setup requests | `./install.sh --update-engine arti` |
+| Quinn | DoH3 and DoQ | `./install.sh --update-engine quinn` |
+| rustls | TLS for encrypted DNS and setup | `./install.sh --update-engine rustls` |
+
+You can name several engines at once. A new upstream release can change its API. If a build fails after an update, `./install.sh --reset-engine <engine>` returns that engine to the bundled version. **Settings** lists every engine and library with the version in use, including Qt and OpenSSL, and has the kill switch, Tor setup, auto-connect, and login controls. **Check for updates** lists newer releases of RustVPN and of each engine. In a source install, it copies the matching `install.sh` command.
 
 Quit RustVPN before uninstalling. Run `bash uninstall.sh --audit` to list current installation paths, or `bash uninstall.sh` to remove the app, its service, and its saved settings and credentials. The uninstaller covers the layout created by this installer. Earlier layouts can be removed with their matching uninstaller.
 
 ## DNS and traffic protection
 
-- **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. RustVPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
+- **VPN Default** uses the VPN’s resolver through systemd-resolved, which caches answers according to your system `Cache=` setting. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. RustVPN implements both transports in Rust, binds their sockets to the VPN tunnel, and serves them to systemd-resolved from a loopback forwarder. Its runtime resolved configuration sets `Cache=yes` and `CacheFromLocalhost=yes`, so systemd-resolved keeps caching those answers.
 - **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and engine-update checks use embedded Arti by default. With **Use Tor for setup** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint or bridge.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
@@ -53,6 +75,10 @@ Quit RustVPN before uninstalling. Run `bash uninstall.sh --audit` to list curren
 
 The desktop runs as your user. Privileged requests use a local socket with kernel-checked peer credentials. Linux CI covers the Rust controller, Qt, native DNS, isolated network cleanup, and an OpenVPN client/server smoke test. The Arch job checks the native build against Arch’s toolchain and OpenSSL.
 
+### Releases
+
+Pushing a `v<version>` tag that matches the version in `CMakeLists.txt` and `core/Cargo.toml` runs the **Release AppImage** workflow. It builds the AppImage on Ubuntu 24.04, runs a smoke test, and creates a draft GitHub release with the AppImage, its `.zsync` file, and `SHA256SUMS`. Sign the assets, then publish the draft. Drafts are not offered by **Check for updates**. To ship engine updates, run the workflow manually with the engine names, or build locally with `packaging/appimage/build-appimage.sh build dist` after `./build.sh`.
+
 ### License and upstream projects
 
-RustVPN’s original code uses the [MIT License](LICENSE). This project builds and integrates [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3), [Mullvad GotaTun](https://github.com/mullvad/gotatun), [usque](https://github.com/Diniboy1123/usque), and [Lyrebird](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird). Those projects retain their own license terms. RustVPN uses OpenVPN 3 Core’s MPL-2.0 option and keeps its compatibility patches under `packaging/`.
+RustVPN’s original code uses the [MIT License](LICENSE). This project builds and integrates [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3), [Mullvad GotaTun](https://github.com/mullvad/gotatun), [usque](https://github.com/Diniboy1123/usque), [Lyrebird](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird), [Arti](https://gitlab.torproject.org/tpo/core/arti), [Quinn](https://github.com/quinn-rs/quinn), and [rustls](https://github.com/rustls/rustls). The AppImage also bundles Qt and OpenSSL. Those projects retain their own license terms. RustVPN uses OpenVPN 3 Core’s MPL-2.0 option and keeps its compatibility patches under `packaging/`.

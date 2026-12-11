@@ -163,6 +163,11 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
         "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
         "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",
+        "engine-lyrebird" => "https://proxy.golang.org/gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/@latest",
+        "engine-arti" => "https://crates.io/api/v1/crates/arti-client?include=default_version",
+        "engine-quinn" => "https://crates.io/api/v1/crates/quinn?include=default_version",
+        "engine-rustls" => "https://crates.io/api/v1/crates/rustls?include=default_version",
+        "rustvpn-release" => crate::RELEASES_LATEST,
         _ => return None,
     })
 }

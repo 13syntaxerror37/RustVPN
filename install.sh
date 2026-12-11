@@ -2,7 +2,10 @@
 set -eu
 cd -- "$(dirname -- "$0")"
 case ${1-} in
-    -h|--help) echo 'Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun|usque]'; exit 0 ;;
+    -h|--help)
+        echo 'Usage: ./install.sh [--pinned | --update-engine ENGINE... | --reset-engine ENGINE...]'
+        echo 'Engines: openvpn3 gotatun usque lyrebird arti quinn rustls'
+        exit 0 ;;
 esac
 [ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
 mkdir -p build

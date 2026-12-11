@@ -14,13 +14,24 @@ set(RUSTVPN_USQUE_REV "${USQUE_REV}" CACHE STRING "usque source revision")
 if(NOT RUSTVPN_USQUE_REV MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "Invalid usque revision")
 endif()
-file(CONFIGURE OUTPUT "${MASQUE_DIR}/revision" CONTENT "${RUSTVPN_USQUE_REV}
+set(MASQUE_MODULES "github.com/Diniboy1123/usque@${RUSTVPN_USQUE_REV}")
+# Empty keeps the Lyrebird version that transport/go.mod requires.
+set(RUSTVPN_LYREBIRD_VERSION "" CACHE STRING "Lyrebird (obfs4) Go module version")
+if(NOT RUSTVPN_LYREBIRD_VERSION STREQUAL "")
+    if(NOT RUSTVPN_LYREBIRD_VERSION MATCHES "^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+        message(FATAL_ERROR "Invalid Lyrebird module version")
+    endif()
+    list(APPEND MASQUE_MODULES
+        "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird@${RUSTVPN_LYREBIRD_VERSION}")
+endif()
+string(JOIN "\n" MASQUE_SELECTION ${MASQUE_MODULES})
+file(CONFIGURE OUTPUT "${MASQUE_DIR}/revision" CONTENT "${MASQUE_SELECTION}
 " @ONLY)
 add_custom_command(OUTPUT "${MASQUE_DIR}/module-ready"
     BYPRODUCTS "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
     COMMAND ${CMAKE_COMMAND} -E copy source.go.mod go.mod
     COMMAND ${CMAKE_COMMAND} -E copy source.go.sum go.sum
-    COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${RUSTVPN_USQUE_REV}"
+    COMMAND "${GO_EXECUTABLE}" get ${MASQUE_MODULES}
     COMMAND ${CMAKE_COMMAND} -E touch module-ready
     DEPENDS "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)

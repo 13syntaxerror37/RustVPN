@@ -11,15 +11,24 @@ find_package(OpenSSL 3 REQUIRED)
 include(packaging/cmake/OpenVPN.cmake)
 include(packaging/cmake/RustCore.cmake)
 include(packaging/cmake/GoTransport.cmake)
-add_executable(rustvpn ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
+# Versions that Cargo and Go resolve at build time, shown on the Settings page.
+set(COMPONENT_VERSIONS "${CMAKE_BINARY_DIR}/generated/component_versions.h")
+add_custom_command(OUTPUT "${COMPONENT_VERSIONS}"
+    COMMAND "${CMAKE_COMMAND}" "-DLOCK=${RUST_MANIFEST_ROOT}/Cargo.lock" "-DMANIFEST=${RUST_MANIFEST_ROOT}/core/Cargo.toml"
+            "-DGOMOD=${MASQUE_DIR}/go.mod" "-DOUTPUT=${COMPONENT_VERSIONS}"
+            -P "${CMAKE_SOURCE_DIR}/packaging/cmake/ComponentVersions.cmake"
+    DEPENDS "${RUST_LIBRARY}" "${MASQUE_DIR}/libmasque.a" "${CMAKE_SOURCE_DIR}/packaging/cmake/ComponentVersions.cmake"
+    VERBATIM)
+add_executable(rustvpn ui/main.cpp ui/diagnostics.cpp ui/resources.qrc "${COMPONENT_VERSIONS}")
 set_target_properties(rustvpn PROPERTIES AUTORCC ON)
+target_include_directories(rustvpn PRIVATE "${CMAKE_BINARY_DIR}/generated")
 file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usque release ")
 string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
 set(RUSTVPN_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
-target_compile_definitions(rustvpn PRIVATE RUSTVPN_OPENVPN3_VERSION="${OPENVPN3_VERSION}" RUSTVPN_OPENVPN3_REV="${RUSTVPN_OPENVPN3_REV}" RUSTVPN_GOTATUN_VERSION="${GOTATUN_VERSION}" RUSTVPN_USQUE_VERSION="${RUSTVPN_USQUE_TAG}")
+target_compile_definitions(rustvpn PRIVATE RUSTVPN_VERSION="${PROJECT_VERSION}" RUSTVPN_OPENVPN3_VERSION="${OPENVPN3_VERSION}" RUSTVPN_OPENVPN3_REV="${RUSTVPN_OPENVPN3_REV}" RUSTVPN_GOTATUN_VERSION="${GOTATUN_VERSION}" RUSTVPN_USQUE_VERSION="${RUSTVPN_USQUE_TAG}")
 target_compile_options(rustvpn PRIVATE -Wall -Wextra -Wpedantic)
 add_dependencies(rustvpn masque_archive)
-target_link_libraries(rustvpn PRIVATE rustvpn_core "${MASQUE_DIR}/libmasque.a" rustvpn_openvpn3 Qt6::Widgets
+target_link_libraries(rustvpn PRIVATE rustvpn_core "${MASQUE_DIR}/libmasque.a" rustvpn_openvpn3 Qt6::Widgets OpenSSL::Crypto
     pthread dl m rt util)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     foreach(target rustvpn rustvpn_openvpn3)

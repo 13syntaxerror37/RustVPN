@@ -237,6 +237,15 @@ mod tests {
         assert!(catch_all_links("Link 10 (rustvpn0): ~.\nLink 2 (wlan0): ~.", "rustvpn0").is_err());
     }
     #[test]
+    fn encrypted_dns_keeps_the_systemd_resolved_cache() {
+        // systemd-resolved skips caching loopback answers unless told otherwise,
+        // so the forwarder must keep both settings to use the system cache.
+        let lines: Vec<_> = CONFIG.lines().collect();
+        assert!(lines.contains(&"Cache=yes"));
+        assert!(lines.contains(&"CacheFromLocalhost=yes"));
+        assert!(lines.contains(&format!("DNS={}", dns::ADDRESS).as_str()));
+    }
+    #[test]
     fn metadata_only_selects_supported_dns_modes() {
         assert_eq!(profile_mode("RustVPN Riseup / DNS quad9-h3","RustVPN Riseup"),Some("quad9-h3"));
         assert_eq!(profile_mode("RustVPN Riseup / DNS arbitrary.service","RustVPN Riseup"),None);

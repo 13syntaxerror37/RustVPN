@@ -1,0 +1,98 @@
+name: Release AppImage
+on:
+  push:
+    tags: ['v*.*.*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/appimage/**
+      - packaging/dns-routing-install.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish as a draft release (for example v0.9.4). Leave empty to only build the AppImage.
+        required: false
+        default: ''
+      update_engines:
+        description: Engines to update to their newest upstream release before building, separated by spaces (openvpn3 gotatun usque lyrebird arti quinn rustls). Leave empty for the bundled versions.
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      UPDATE_ENGINES: ${{ inputs.update_engines }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: transport/go.sum
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qt6-base-dev qt6-wayland cmake g++ pkg-config patch libssl-dev libasio-dev \
+            libjsoncpp-dev libnl-genl-3-dev patchelf desktop-file-utils zsync xvfb xauth
+      - name: Check the release version
+        run: |
+          version=$(sed -n 's/^project(RustVPN VERSION \([0-9][0-9.]*\) .*/\1/p' CMakeLists.txt)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' core/Cargo.toml | head -n 1)
+          test -n "$version"
+          if [ "$version" != "$crate" ]; then
+            echo "::error::CMakeLists.txt has $version but core/Cargo.toml has $crate."
+            exit 1
+          fi
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match the RustVPN version $version."
+            exit 1
+          fi
+      - name: Select engine versions
+        run: |
+          mkdir -p build
+          rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
+          if [ -n "$UPDATE_ENGINES" ]; then
+            # Word splitting passes each engine name separately.
+            ./build/engine-versions --update-engine $UPDATE_ENGINES
+          else
+            ./build/engine-versions --pinned
+          fi
+          cat build/engines.json
+      - name: Build RustVPN
+        run: |
+          cmake -C build/engines.cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
+      - name: Package the AppImage
+        run: packaging/appimage/build-appimage.sh build dist
+      - name: Smoke test the AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          appimage=$(ls dist/RustVPN-*-x86_64.AppImage)
+          xvfb-run -a "$appimage" --smoke-test
+          cd dist && sha256sum RustVPN-* > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustVPN-AppImage
+          path: dist/
+      - name: Create a draft release
+        if: env.TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Draft releases stay hidden from "Check for updates" until you sign and publish them.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists. Delete it first to rebuild, so signed assets are never replaced."
+            exit 1
+          fi
+          gh release create "$TAG" dist/* --draft --verify-tag --title "RustVPN ${TAG#v}" --generate-notes

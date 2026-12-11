@@ -269,7 +269,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     crate::ensure_nm_clear(r, None)?;
     if riseup::legacy_running(r) { return Err("Stop the previous VPN first.".into()); }
     if !crate::kill_switch::available() {
-        return Err("WireGuard requires the RustVPN system service. Run install.sh.".into());
+        return Err(format!("WireGuard requires the RustVPN system service. {}", crate::service_hint()));
     }
     let pinned = pinned_profile(&provider.config_path()?, provider, guard)?;
     let mode = mode.unwrap_or("default");

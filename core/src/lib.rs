@@ -259,7 +259,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         }
         if provider == "riseup" { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
-            return Err("Encrypted DNS requires the RustVPN service. Run install.sh.".into());
+            return Err(format!("Encrypted DNS requires the RustVPN service. {}", service_hint()));
         }
         if guard && !kill_switch::available() { return Err("Set up the RustVPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
@@ -268,7 +268,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !kill_switch::available(){return Err("MASQUE requires the RustVPN system service. Run install.sh.".into());}
+                if !kill_switch::available(){return Err(format!("MASQUE requires the RustVPN system service. {}", service_hint()));}
                 if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
                     kill_switch::after_disconnect()?;
                     return Err(error);
@@ -361,29 +361,82 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     }
     Ok(success("Kill switch enabled."))
 }
+/// GitHub repository that publishes RustVPN releases.
+pub(crate) const RELEASES: &str = "13syntaxerror37/RustVPN";
+pub(crate) const RELEASES_LATEST: &str = "https://api.github.com/repos/13syntaxerror37/RustVPN/releases/latest";
+/// Engines and libraries with their own update check, and the field that names
+/// the newest upstream version in each response.
+const ENGINE_CHECKS: [(&str, &[&str]); 7] = [
+    ("openvpn3", &["object", "sha"]), ("gotatun", &["tag_name"]), ("usque", &["tag_name"]),
+    ("lyrebird", &["Version"]), ("arti", &["crate", "default_version"]),
+    ("quinn", &["crate", "default_version"]), ("rustls", &["crate", "default_version"]),
+];
+
+fn upstream_version(data: &json::Json, path: &[&str]) -> Option<String> {
+    path.iter().try_fold(data, |value, name| value.get(name))?.text()
+        .filter(|value| !value.is_empty() && value.len() <= 48 && value.bytes().all(|byte|
+            byte.is_ascii_alphanumeric() || b".-_".contains(&byte)))
+        .map(str::to_owned)
+}
+
+/// The newest published RustVPN release and, when present, its AppImage for this machine.
+fn release_fields(data: &json::Json) -> Vec<(&'static str, String)> {
+    let Some(tag) = upstream_version(data, &["tag_name"]) else { return vec![("rustvpn", quote(""))] };
+    let page = format!("https://github.com/{RELEASES}/releases/");
+    let downloads = format!("https://github.com/{RELEASES}/releases/download/");
+    let mut fields = vec![("rustvpn", quote(&tag))];
+    if let Some(url) = data.get("html_url").and_then(json::Json::text).filter(|url| url.starts_with(&page)) {
+        fields.push(("rustvpn_page", quote(url)));
+    }
+    let suffix = format!("-{}.AppImage", std::env::consts::ARCH);
+    let asset = data.get("assets").and_then(json::Json::array).unwrap_or_default().iter().find(|asset|
+        asset.get("name").and_then(json::Json::text).is_some_and(|name| name.ends_with(&suffix)));
+    let url = asset.and_then(|asset| asset.get("browser_download_url")).and_then(json::Json::text)
+        .filter(|url| url.starts_with(&downloads) && !url.contains("..") && url.bytes().all(|byte| byte.is_ascii_graphic()));
+    // GitHub reports a SHA-256 digest for each uploaded asset.
+    let digest = asset.and_then(|asset| asset.get("digest")).and_then(json::Json::text)
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if let (Some(url), Some(digest)) = (url, digest) {
+        fields.push(("rustvpn_appimage", quote(url)));
+        fields.push(("rustvpn_sha256", quote(&digest.to_ascii_lowercase())));
+    }
+    fields
+}
+
 fn engine_updates<R: Runner + Sync>(r: &R) -> String {
-    let upstream = |resource: &str, branch: bool| -> String {
-        let url = kill_switch::control_url(resource).expect("known engine resource");
+    let fetch = |resource: &str| -> Option<json::Json> {
+        let url = kill_switch::control_url(resource).expect("known update resource");
         let response = if kill_switch::offline_armed() { kill_switch::fetch_https(resource) } else {
-            checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error",
-                "--proto", "=https", "--max-time", "8", url], 9)
+            checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+                "--max-time", "8", "--max-filesize", "262144", "--user-agent", "RustVPN", url], 9)
         };
-        let version = response.ok().and_then(|response| {
-            let result = json::parse(&response).ok()?;
-            let value = if branch { result.get("object")?.get("sha")? }
-                else { result.get("tag_name")? };
-            Some(value.text()?.to_owned())
-        }).filter(|value| value.len() <= 48 && value.bytes().all(|byte|
-            byte.is_ascii_alphanumeric() || b".-_".contains(&byte)));
-        quote(version.as_deref().unwrap_or(""))
+        json::parse_bounded(&response.ok()?, 262_144).ok()
     };
     thread::scope(|scope| {
-        let openvpn = scope.spawn(|| upstream("engine-openvpn3", true));
-        let gotatun = scope.spawn(|| upstream("engine-gotatun", false));
-        let usque = upstream("engine-usque", false);
-        object(&[("ok", "true".into()), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
-            ("gotatun", gotatun.join().unwrap_or_else(|_| quote(""))), ("usque", usque)])
+        let engines: Vec<_> = ENGINE_CHECKS.iter().map(|&(id, path)| (id, scope.spawn(move ||
+            fetch(&format!("engine-{id}")).and_then(|data| upstream_version(&data, path))))).collect();
+        let release = fetch("rustvpn-release").map(|data| release_fields(&data))
+            .unwrap_or_else(|| vec![("rustvpn", quote(""))]);
+        let mut fields = vec![("ok", "true".to_owned())];
+        fields.extend(release);
+        for (id, thread) in engines {
+            fields.push((id, quote(&thread.join().ok().flatten().unwrap_or_default())));
+        }
+        object(&fields)
     })
+}
+
+/// How to install the service for this kind of installation.
+pub(crate) fn service_hint() -> &'static str {
+    if std::env::var_os("APPIMAGE").is_some() { "Install it from Settings." } else { "Run install.sh." }
+}
+
+/// Whether the system service is installed and matches this build.
+fn service_status<R: Runner>(r: &R) -> String {
+    let installed = std::path::Path::new("/etc/systemd/system").join(dns_setup::UNIT).exists();
+    object(&[("ok", "true".into()), ("installed", installed.to_string()),
+        ("current", (installed && dns_setup::ready(r)).to_string())])
 }
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
@@ -396,6 +449,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "engine_updates" => return engine_updates(runner),
+        "service_status" => return service_status(runner),
         "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
@@ -468,6 +522,34 @@ mod tests {
     #[test]
     fn json_escaping() {
         assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
+    }
+    #[test]
+    fn release_check_accepts_only_this_repository() {
+        assert!(RELEASES_LATEST.contains(&format!("/repos/{RELEASES}/")));
+        assert_eq!(kill_switch::control_url("rustvpn-release"), Some(RELEASES_LATEST));
+        let arch = std::env::consts::ARCH;
+        let digest = "AB".repeat(32);
+        let release = json::parse(&format!(r#"{{"tag_name":"v1.2.3",
+            "html_url":"https://github.com/{RELEASES}/releases/tag/v1.2.3",
+            "assets":[{{"name":"RustVPN-1.2.3-{arch}.AppImage.zsync","browser_download_url":"https://github.com/{RELEASES}/releases/download/v1.2.3/RustVPN-1.2.3-{arch}.AppImage.zsync","digest":"sha256:{digest}"}},
+                      {{"name":"RustVPN-1.2.3-{arch}.AppImage","browser_download_url":"https://github.com/{RELEASES}/releases/download/v1.2.3/RustVPN-1.2.3-{arch}.AppImage","digest":"sha256:{digest}"}}]}}"#)).unwrap();
+        let fields = object(&release_fields(&release));
+        assert!(fields.contains(r#""rustvpn":"v1.2.3""#));
+        assert!(fields.contains(&format!(r#""rustvpn_appimage":"https://github.com/{RELEASES}/releases/download/v1.2.3/RustVPN-1.2.3-{arch}.AppImage""#)));
+        assert!(fields.contains(&format!(r#""rustvpn_sha256":"{}""#, digest.to_ascii_lowercase())));
+        let foreign = json::parse(r#"{"tag_name":"v9.9.9","html_url":"https://example.com/",
+            "assets":[{"name":"RustVPN-9.9.9-x86_64.AppImage","browser_download_url":"https://example.com/RustVPN-9.9.9-x86_64.AppImage","digest":"sha256:00"}]}"#).unwrap();
+        assert_eq!(object(&release_fields(&foreign)), r#"{"rustvpn":"v9.9.9"}"#);
+    }
+    #[test]
+    fn upstream_versions_are_plain_tokens() {
+        let data = json::parse(r#"{"crate":{"default_version":"0.49.1"},"Version":"v0.0.0-20261201155143-0332f937b740","bad":"1.0\nup"}"#).unwrap();
+        assert_eq!(upstream_version(&data, &["crate", "default_version"]).as_deref(), Some("0.49.1"));
+        assert_eq!(upstream_version(&data, &["Version"]).as_deref(), Some("v0.0.0-20261201155143-0332f937b740"));
+        assert_eq!(upstream_version(&data, &["bad"]), None);
+        for (id, _) in ENGINE_CHECKS {
+            assert!(kill_switch::control_url(&format!("engine-{id}")).is_some_and(|url| url.starts_with("https://")));
+        }
     }
     #[test]
     fn ffi_round_trip_owns_and_frees_response() {

@@ -21,7 +21,7 @@ user_paths=(
 )
 
 if [[ $# == 1 && $1 == --audit ]]; then
-    for path in "$launcher" "${user_paths[@]}" "$binary" "$unit" \
+    for path in "$launcher" "${user_paths[@]}" "$binary" /usr/local/rustvpn/lib "$unit" \
         /etc/rustvpn-firewall-owner /var/lib/rustvpn /run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf; do
         if [[ -e $path || -L $path ]]; then printf '%s\n' "$path"; fi
     done
@@ -68,6 +68,8 @@ rm -f -- /etc/rustvpn-firewall-owner /run/rustvpn-firewall.sock \
     /run/rustvpn-riseup-ipv6{,.tmp} /run/rustvpn-killswitch-armed
 rm -rf -- /var/lib/rustvpn /run/rustvpn-openvpn
 rm -f -- "$unit" "$binary"
+# Libraries installed by the AppImage service installer.
+if [[ -d $directory/lib && ! -L $directory/lib ]]; then rm -rf -- "$directory/lib"; fi
 rmdir -- "$directory" 2>/dev/null || :
 systemctl daemon-reload
 SYSTEM_CLEANUP
