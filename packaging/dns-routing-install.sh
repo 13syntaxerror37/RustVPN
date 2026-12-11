@@ -8,12 +8,11 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die 'Administrator approval is required to install the service.'
 directory=/usr/local/mustela
 unit=/etc/systemd/system/mustela.service
-policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
+legacy_policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
 owner=/etc/mustela-firewall-owner
 if [ "$#" = 1 ] && [ -n "${PKEXEC_UID-}" ]; then
     uid=$PKEXEC_UID
-    if [ "$0" = "$directory/install-service" ]; then unit_source=$unit
-    else unit_source=$(dirname -- "$0")/mustela.service; fi
+    unit_source=$(dirname -- "$0")/mustela.service
 else
     [ "$#" = 3 ] || die 'Run the desktop installer to install the service.'
     uid=$3
@@ -31,7 +30,7 @@ for path in /usr/local /etc/systemd /etc/systemd/system; do
     [ -d "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %u "$path")" = 0 ] &&
         [ "$((0$(stat -c %a "$path") & 022))" -eq 0 ] || die "Unsafe directory: $path"
 done
-for path in "$directory" "$directory/mustela-service" "$unit" "$owner" "$policy"; do
+for path in "$directory" "$directory/mustela-service" "$unit" "$owner"; do
     [ ! -L "$path" ] || die "Refusing symbolic link: $path"
 done
 if [ -e "$directory" ]; then
@@ -41,8 +40,12 @@ fi
 if [ -e "$unit" ]; then
     [ -f "$unit" ] && grep -Fxq "ExecStart=$directory/mustela-service --dns-router" "$unit" ||
         die "Unrecognized Mustela VPN service: $unit"
-elif [ -e "$directory" ]; then
-    die "Unrecognized Mustela VPN installation: $directory"
+fi
+if [ -d "$directory" ]; then
+    unexpected=$(find "$directory" -mindepth 1 -maxdepth 1 \
+        ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service \
+        ! -name '.mustela-service.*' -print -quit)
+    [ -z "$unexpected" ] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
 
 temp=$(mktemp -d /usr/local/.mustela-install.XXXXXXXX)
@@ -54,19 +57,19 @@ install -m 0644 "$unit_source" "$temp/new-unit"
 magic=$(od -An -tx1 -j8 -N3 "$temp/new/mustela-service" | tr -d '[:space:]')
 if [ "$magic" = 414902 ]; then
     mv -- "$temp/new/mustela-service" "$temp/new/MustelaVPN.AppImage"
-    (cd "$temp" && env -u TARGET_APPIMAGE "$temp/new/MustelaVPN.AppImage" --appimage-extract >/dev/null)
+    (cd "$temp" && env -u APPIMAGE -u APPDIR -u TARGET_APPIMAGE -u APPIMAGE_EXTRACT_AND_RUN \
+        "$temp/new/MustelaVPN.AppImage" --appimage-extract >/dev/null)
     app=$temp/squashfs-root
     resources=$app/usr/share/mustela/packaging
     # Verify the AppDir before taking the running service down.
     [ -x "$app/usr/bin/mustela" ] && [ -d "$app/usr/lib" ] && [ -d "$app/usr/plugins" ] ||
         die 'The AppImage is missing the desktop or service files.'
     install -m 0755 "$resources/launch-installed" "$temp/new/mustela-service"
-    install -m 0755 "$resources/dns-routing-install.sh" "$temp/new/install-service"
     install -m 0644 "$resources/mustela.service" "$temp/new-unit"
-    if [ -d "${policy%/*}" ]; then
-        install -m 0644 "$resources/mustela-install.policy" "$temp/new-policy"
-    fi
-    chmod 0755 "$app"
+    # The extractor inherits the installer's private umask. Restore access to
+    # the packaged files before handing the AppDir to the desktop user.
+    chmod -R a+rX,go-w "$app"
+    chmod 0755 "$app/usr/bin/mustela"
     mv -- "$app" "$temp/new/app"
 elif [ "$#" = 1 ]; then
     die 'Select a Mustela VPN AppImage.'
@@ -74,8 +77,8 @@ fi
 grep -Fxq "ExecStart=$directory/mustela-service --dns-router" "$temp/new-unit" ||
     die 'The package contains an invalid Mustela VPN unit.'
 
-for item in unit owner policy; do
-    case $item in unit) path=$unit;; owner) path=$owner;; policy) path=$policy;; esac
+for item in unit owner; do
+    case $item in unit) path=$unit;; owner) path=$owner;; esac
     if [ -f "$path" ]; then cp -p -- "$path" "$temp/previous-$item"; fi
 done
 if [ -f "$unit" ]; then
@@ -101,16 +104,20 @@ apply_install() {
     if [ -d "$directory" ]; then mv -- "$directory" "$temp/previous" || return 1; fi
     mv -- "$temp/new" "$directory" && install -m 0644 "$temp/new-unit" "$unit" &&
         printf '%s\n' "$uid" > "$temp/new-owner" && install -m 0644 "$temp/new-owner" "$owner" || return 1
-    if [ -f "$temp/new-policy" ]; then install -m 0644 "$temp/new-policy" "$policy" || return 1
-    else rm -f -- "$policy" || return 1; fi
+    if [ -d "$directory/app" ]; then
+        desktop_user=$(getent passwd "$uid" | cut -d: -f1)
+        [ -n "$desktop_user" ] &&
+            runuser -u "$desktop_user" -- test -x "$directory/app/usr/bin/mustela" &&
+            runuser -u "$desktop_user" -- test -x "$directory/app/usr/plugins/platforms" || return 1
+    fi
     rm -f -- /run/mustela-dns-version && service_ready
 }
 if ! apply_install; then
     systemctl disable --now mustela.service || :
     if [ ! -d "$temp/new" ]; then rm -rf -- "$directory"; fi
     if [ -d "$temp/previous" ]; then mv -- "$temp/previous" "$directory"; fi
-    for item in unit owner policy; do
-        case $item in unit) path=$unit;; owner) path=$owner;; policy) path=$policy;; esac
+    for item in unit owner; do
+        case $item in unit) path=$unit;; owner) path=$owner;; esac
         if [ -f "$temp/previous-$item" ]; then install -m 0644 "$temp/previous-$item" "$path"
         else rm -f -- "$path"; fi
     done
@@ -122,3 +129,4 @@ if ! apply_install; then
     systemctl daemon-reload
     die 'The Mustela VPN service could not start.'
 fi
+rm -f -- "$legacy_policy"

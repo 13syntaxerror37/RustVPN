@@ -36,6 +36,9 @@
 #include <QLabel>
 #include <QLockFile>
 #include <QMenu>
+#include <QMouseEvent>
+#include <QPointer>
+#include <QWindow>
 #include <QMetaObject>
 #include <QPainter>
 #include <QStringList>
@@ -54,6 +57,7 @@
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QThreadPool>
+#include <algorithm>
 #include <utility>
 #include <cstdio>
 #include <cstring>
@@ -130,15 +134,6 @@ static bool prompt(QWidget *parent,const QString &title,const QString &body,
     static_cast<QVBoxLayout *>(dialog.layout())->addLayout(buttons);
     return dialog.exec()==QDialog::Accepted;
 }
-
-class PageStack final : public QStackedWidget {
-public:
-    PageStack() {
-        connect(this,&QStackedWidget::currentChanged,this,[this]{updateGeometry();});
-    }
-    QSize sizeHint() const override { return currentWidget()?currentWidget()->sizeHint():QSize{}; }
-    QSize minimumSizeHint() const override { return currentWidget()?currentWidget()->minimumSizeHint():QSize{}; }
-};
 
 static const QString installedLauncher=QStringLiteral("/usr/local/mustela/mustela-service");
 
@@ -379,7 +374,7 @@ class Window final : public QWidget {
 public:
     Window(const QString &path,const QString &settingsPath,bool smoke) : settings(settingsPath,QSettings::IniFormat),logPath(path) {
         setWindowTitle(QStringLiteral("Mustela VPN"));
-        setFixedWidth(548); resize(548,300); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
+        setFixedSize(548,450); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
         setAutoFillBackground(true);
         const auto colors=palette();
         const auto foreground=colors.color(QPalette::WindowText);
@@ -426,7 +421,7 @@ public:
         connect(logs,&QPushButton::clicked,this,[this]{openLogs();});
         noticeBox->addWidget(logs,0,Qt::AlignVCenter);
         notice->setFixedHeight(52); notice->hide(); root->addWidget(notice);
-        pages=new PageStack;
+        pages=new QStackedWidget;
         const auto addPage=[this](QWidget *page,const QString &name) {
             pages->addWidget(page);
             tabs->addTab(name);
@@ -453,6 +448,7 @@ public:
             if (why==QSystemTrayIcon::Trigger) { if(isVisible()) hide(); else {showNormal(); raise(); activateWindow(); poll();} }
         });
         if (!smoke && QSystemTrayIcon::isSystemTrayAvailable()) tray->show();
+        qApp->installEventFilter(this);
         selectedProvider=settings.value(QStringLiteral("provider"),QStringLiteral("riseup")).toString();
         if (!vpnCards.contains(selectedProvider)) selectedProvider=QStringLiteral("riseup");
         selectProvider(selectedProvider);
@@ -462,15 +458,30 @@ public:
         if (!smoke) { timer.start(5000); QTimer::singleShot(0,this,[this]{
             run(QStringLiteral("startup"),{},{});
             refreshRegions();
-        }); }
+        });
+            auto *updateTimer=new QTimer(this);
+            updateTimer->setInterval(60000);
+            connect(updateTimer,&QTimer::timeout,this,[this]{autoUpdateTick();});
+            updateTimer->start();
+            QTimer::singleShot(15000,this,[this]{autoUpdateTick();});
+        }
         render();
     }
     ~Window() override {
+        qApp->removeEventFilter(this);
         // A worker can still post its result to this window while the event loop is exiting.
         jobs.waitForDone();
     }
     bool smokeTest() {
+        if (dnsSelection()!=QStringLiteral("quad9-h3-fallback") ||
+            minimumSize()!=QSize(548,450) || maximumSize()!=minimumSize()) return false;
         auto *settingsPage=pages->widget(3);
+        for (const auto *name : {"Auto update","Close to tray"}) {
+            const auto controls=settingsPage->findChildren<QAbstractButton *>();
+            if (std::none_of(controls.cbegin(),controls.cend(),[name](QAbstractButton *button){
+                return button->accessibleName()==QLatin1String(name) && button->isChecked();
+            })) return false;
+        }
         if (tabs->tabText(3)!=QStringLiteral("Settings") ||
                 !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup)) return false;
         for (auto *button : settingsPage->findChildren<QAbstractButton *>()) {
@@ -603,15 +614,63 @@ public:
         qInfo()<<"Fixed-window page layout smoke passed"; return true;
     }
 protected:
-    bool event(QEvent *event) override {
-        const bool handled=QWidget::event(event);
-        if (event->type()==QEvent::LayoutRequest && layout()) {
-            const int needed=layout()->sizeHint().height();
-            if (minimumHeight()!=needed) setFixedHeight(needed);
+    bool eventFilter(QObject *object,QEvent *event) override {
+        auto *widget=qobject_cast<QWidget *>(object);
+        if (!widget || widget->window()!=this) return QWidget::eventFilter(object,event);
+        switch (event->type()) {
+        case QEvent::MouseButtonPress: {
+            const auto *mouse=static_cast<QMouseEvent *>(event);
+            if (mouse->button()!=Qt::LeftButton) break;
+            dragWidget=widget;
+            dragStart=mouse->globalPosition().toPoint();
+            dragOffset=dragStart-frameGeometry().topLeft();
+            dragging=false;
+            // Defer opening dropdowns until release so they can start a drag too.
+            deferredCombo=qobject_cast<QComboBox *>(widget);
+            if (deferredCombo) return true;
+            break;
         }
-        return handled;
+        case QEvent::MouseMove: {
+            const auto *mouse=static_cast<QMouseEvent *>(event);
+            if (!dragWidget || !(mouse->buttons() & Qt::LeftButton)) break;
+            const QPoint position=mouse->globalPosition().toPoint();
+            if (!dragging && (position-dragStart).manhattanLength()>=QApplication::startDragDistance()) {
+                const bool nativeMove=windowHandle() && windowHandle()->startSystemMove();
+                if (!nativeMove && QGuiApplication::platformName()!=QStringLiteral("xcb")) break;
+                dragging=true;
+                manualDrag=!nativeMove;
+                if (auto *button=qobject_cast<QAbstractButton *>(dragWidget.data())) button->setDown(false);
+            }
+            if (!dragging) break;
+            if (manualDrag) move(position-dragOffset);
+            return true;
+        }
+        case QEvent::MouseButtonRelease: {
+            const auto *mouse=static_cast<QMouseEvent *>(event);
+            if (mouse->button()!=Qt::LeftButton) break;
+            dragWidget.clear();
+            if (dragging) {
+                dragging=false;
+                deferredCombo.clear();
+                return true;
+            }
+            if (deferredCombo) {
+                auto combo=deferredCombo;
+                deferredCombo.clear();
+                if (widget==combo.data() && combo->rect().contains(mouse->position().toPoint())) combo->showPopup();
+                return true;
+            }
+            break;
+        }
+        default: break;
+        }
+        return QWidget::eventFilter(object,event);
     }
-    void closeEvent(QCloseEvent *event) override { if(tray->isVisible()){hide();event->ignore();} else event->accept(); }
+    void closeEvent(QCloseEvent *event) override {
+        if (settings.value(QStringLiteral("closeToTray"),true).toBool() && tray->isVisible()) {
+            hide(); event->ignore();
+        } else event->accept();
+    }
 private:
     enum class Intent { None, Connect, Disconnect };
     enum class DnsSetup { Pending, Confirmed, Failed };
@@ -624,6 +683,14 @@ private:
     quint64 generation=0;
     Intent intent=Intent::None;
     QTimer timer;
+    QElapsedTimer updateChecked;
+    QPushButton *updates=nullptr;
+    QString pendingUpdate;
+    QPointer<QWidget> dragWidget;
+    QPointer<QComboBox> deferredCombo;
+    QPoint dragStart, dragOffset;
+    bool dragging=false, manualDrag=false;
+
     QThreadPool jobs;
     QTabBar *tabs=nullptr;
     QStackedWidget *pages=nullptr;
@@ -719,7 +786,7 @@ private:
             {QStringLiteral("Closed Source"),QStringLiteral("Minimal Logs")});
         add(QStringLiteral("proton"),QStringLiteral("Proton VPN"),brand("proton"),
             {QStringLiteral("Open Source"),QStringLiteral("No Logs")});
-        vpnOptions=new PageStack;
+        vpnOptions=new QStackedWidget;
         auto *riseupOptions=new QWidget;
         auto *rows=settingsLayout(riseupOptions);
         const auto addOption=[&](const QString &name) {
@@ -825,54 +892,110 @@ private:
             autoStart->setChecked(!enabled);
             error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
         });
-        layout->addWidget(options);
-        layout->addWidget(label(QStringLiteral("Mustela VPN %1").arg(QCoreApplication::applicationVersion()),"settingsLabel"));
-        auto *updates=new QPushButton(QStringLiteral("Check for updates"));
-        layout->addWidget(updates,0,Qt::AlignLeft);
-        connect(updates,&QPushButton::clicked,this,[this,updates]{
-            updates->setEnabled(false);
-            updates->setText(QStringLiteral("Checking…"));
-            background([]{return invoke(QStringLiteral("check_updates"));},[this,updates](const QJsonObject &reply){
-                updates->setEnabled(true);
-                updates->setText(QStringLiteral("Check for updates"));
-                const auto release=reply.value(QStringLiteral("mustela")).toString();
-                const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
-                if (!tag.match(release).hasMatch()) {
-                    error(QStringLiteral("The release check is unavailable."));
-                    return;
-                }
-                if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
-                    prompt(this,QStringLiteral("Up to date"),QStringLiteral("You’re running the latest version of Mustela VPN."));
-                    return;
-                }
-                const auto image=appImage();
-                if (image.isEmpty()) {
-                    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY
-                        "/releases/tag/")+release));
-                    return;
-                }
-                if (operationBusy || active(vpnState) || firewallArmed || offlineLock->isChecked()) {
-                    error(QStringLiteral("Disconnect and turn off the kill switch before updating the service."));
-                    return;
-                }
-                if (!prompt(this,QStringLiteral("Update available"),
-                    QStringLiteral("Install %1 and restart Mustela VPN.").arg(release),QStringLiteral("Install update"))) return;
-                if (installAppImage(this,image,{QStringLiteral("--update-gui"),release})) {
-                    qApp->setProperty("restartInstalled",true);
-                    qApp->quit();
-                }
-            });
+        auto *autoUpdate=addToggle(QStringLiteral("Auto update"),
+            QStringLiteral("Automatically check for and install AppImage updates when disconnected. Administrator approval is still required."),
+            settings.value(QStringLiteral("autoUpdate"),true).toBool());
+        connect(autoUpdate,&QAbstractButton::clicked,this,[this](bool enabled){
+            settings.setValue(QStringLiteral("autoUpdate"),enabled);
+            if (enabled) {
+                updateChecked.invalidate();
+                QTimer::singleShot(0,this,[this]{autoUpdateTick();});
+            } else pendingUpdate.clear();
         });
+        auto *closeToTray=addToggle(QStringLiteral("Close to tray"),
+            QStringLiteral("Keep Mustela VPN in the system tray when the window is closed."),
+            settings.value(QStringLiteral("closeToTray"),true).toBool());
+        connect(closeToTray,&QAbstractButton::clicked,this,[this](bool enabled){
+            settings.setValue(QStringLiteral("closeToTray"),enabled);
+        });
+        layout->addWidget(options);
+        auto *versionRow=new QHBoxLayout;
+        versionRow->addWidget(label(QStringLiteral("Mustela VPN %1").arg(QCoreApplication::applicationVersion()),"settingsLabel"));
+        versionRow->addStretch();
+        updates=new QPushButton(QStringLiteral("Check for updates"));
+        versionRow->addWidget(updates);
+        layout->addLayout(versionRow);
+        connect(updates,&QPushButton::clicked,this,[this]{checkUpdates(true);});
         layout->addStretch();
         return page;
+    }
+
+    bool canInstallUpdate() const {
+        return initialized && !operationBusy && !choosingProfile && vpnState!=QStringLiteral("unknown") &&
+            !active(vpnState) && !firewallArmed && !offlineLock->isChecked();
+    }
+    void autoUpdateTick() {
+        if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || appImage().isEmpty() ||
+                !canInstallUpdate() || !updates->isEnabled()) return;
+        if (!pendingUpdate.isEmpty()) {
+            const auto release=std::exchange(pendingUpdate,QString());
+            applyUpdate(release);
+        } else if (!updateChecked.isValid() || updateChecked.hasExpired(6*60*60*1000)) {
+            checkUpdates(false);
+        }
+    }
+    void checkUpdates(bool manual) {
+        updateChecked.start();
+        updates->setEnabled(false);
+        updates->setText(QStringLiteral("Checking…"));
+        background([]{return invoke(QStringLiteral("check_updates"));},[this,manual](const QJsonObject &reply){
+            updates->setEnabled(true);
+            updates->setText(QStringLiteral("Check for updates"));
+            const auto release=reply.value(QStringLiteral("mustela")).toString();
+            const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
+            if (!tag.match(release).hasMatch()) {
+                if (manual) error(QStringLiteral("The release check is unavailable."));
+                return;
+            }
+            if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
+                if (manual) prompt(this,QStringLiteral("Up to date"),QStringLiteral("You’re running the latest version of Mustela VPN."));
+                return;
+            }
+            if (!manual) {
+                if (settings.value(QStringLiteral("autoUpdate"),true).toBool()) {
+                    pendingUpdate=release;
+                    QTimer::singleShot(0,this,[this]{autoUpdateTick();});
+                }
+                return;
+            }
+            if (appImage().isEmpty()) {
+                QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY
+                    "/releases/tag/")+release));
+                return;
+            }
+            if (!canInstallUpdate()) {
+                error(QStringLiteral("Disconnect and turn off the kill switch before updating the service."));
+                return;
+            }
+            if (prompt(this,QStringLiteral("Update available"),
+                QStringLiteral("Install %1 and restart Mustela VPN.").arg(release),QStringLiteral("Install update")))
+                applyUpdate(release);
+        });
+    }
+    void applyUpdate(const QString &release) {
+        if (!canInstallUpdate()) return;
+        pendingUpdate.clear();
+        operationBusy=true;
+        updates->setEnabled(false);
+        updates->setText(QStringLiteral("Installing…"));
+        render();
+        if (installAppImage(this,appImage(),{QStringLiteral("--update-gui"),release})) {
+            qApp->setProperty("restartInstalled",true);
+            qApp->quit();
+            return;
+        }
+        operationBusy=false;
+        updates->setEnabled(true);
+        updates->setText(QStringLiteral("Check for updates"));
+        render();
     }
 
     QWidget *dnsPage() {
         auto *page=new QWidget;
         auto *box=providerLayout(page);
-        dnsProvider=settings.value(QStringLiteral("dnsProfile"),QStringLiteral("default")).toString();
+        dnsProvider=settings.value(QStringLiteral("dnsProfile"),QStringLiteral("quad9")).toString();
         if (!QStringList{QStringLiteral("default"),QStringLiteral("quad9"),QStringLiteral("adguard")}.contains(dnsProvider))
-            dnsProvider=QStringLiteral("default");
+            dnsProvider=QStringLiteral("quad9");
         auto *dnsCards=new QButtonGroup(page);
         const auto add=[&](const QString &id,const QString &name,const QIcon &icon,const QStringList &tags) {
             auto *card=new ProviderCard(name,icon,tags,privacyPolicy(id),accent,cardBorder,mutedText);
@@ -882,9 +1005,9 @@ private:
             box->addWidget(card);
             connect(card->choice,&QPushButton::clicked,this,[this,id]{selectDns(id);});
         };
-        add(QStringLiteral("default"),QStringLiteral("VPN Default"),icons::get(icons::Shield),{});
         add(QStringLiteral("quad9"),QStringLiteral("Quad9"),brand("quad9"),{QStringLiteral("Malware Filtering"),QStringLiteral("No Logs")});
         add(QStringLiteral("adguard"),QStringLiteral("AdGuard DNS"),brand("adguard"),{QStringLiteral("Ad Blocking"),QStringLiteral("Minimal Logs")});
+        add(QStringLiteral("default"),QStringLiteral("VPN Default"),icons::get(icons::Shield),{});
         dnsChoices.value(QStringLiteral("default"))->choice->setToolTip(QStringLiteral("Use DNS from the VPN profile."));
         dnsChoices.value(QStringLiteral("quad9"))->choice->setToolTip(QStringLiteral("Use Quad9’s encrypted resolver on the Mustela VPN connection."));
         dnsChoices.value(QStringLiteral("adguard"))->choice->setToolTip(QStringLiteral("Use AdGuard’s encrypted resolver on the Mustela VPN connection."));
@@ -907,8 +1030,7 @@ private:
         fallback->addStretch();
         dnsFallback=new Switch(QStringLiteral("Enable Fallbacks"));
         dnsFallback->setToolTip(QStringLiteral("Try encrypted DNS over HTTP/2 with the same provider if the preferred protocol fails."));
-        dnsFallback->setChecked(settings.value(QStringLiteral("dnsFallback"),
-            settings.value(QStringLiteral("dnsMode")).toString()==QStringLiteral("auto")).toBool());
+        dnsFallback->setChecked(settings.value(QStringLiteral("dnsFallback"),true).toBool());
         fallback->addWidget(dnsFallback);
         rows->addLayout(fallback);
         box->addWidget(dnsOptions);
