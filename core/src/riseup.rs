@@ -362,11 +362,20 @@ pub(crate) fn avoid(uuid: &str) -> bool {
     true
 }
 
-fn demote_avoided(endpoints: &mut Vec<std::net::SocketAddr>) {
+/// Moves failed gateways, and others in the same city (they usually share the
+/// resolver's verdict), to the end of the list.
+fn demote_avoided(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Option<f64>)]) {
     let Ok(list) = AVOID.lock() else { return; };
-    let avoided = |endpoint: &std::net::SocketAddr| matches!(endpoint, std::net::SocketAddr::V4(address)
-        if list.iter().any(|(ip, since)| ip == address.ip() && since.elapsed() < AVOID_FOR));
-    endpoints.sort_by_key(avoided);
+    let failed = |ip: &Ipv4Addr| list.iter().any(|(avoided, since)| avoided == ip && since.elapsed() < AVOID_FOR);
+    let cities: Vec<&str> = gateways.iter().filter(|(gateway, _)| failed(&gateway.ip))
+        .map(|(gateway, _)| gateway.label.as_str()).collect();
+    let rank = |endpoint: &std::net::SocketAddr| match endpoint {
+        std::net::SocketAddr::V4(address) if failed(address.ip()) => 2,
+        std::net::SocketAddr::V4(address) if gateways.iter().any(|(gateway, _)|
+            gateway.ip == *address.ip() && cities.contains(&gateway.label.as_str())) => 1,
+        _ => 0,
+    };
+    endpoints.sort_by_key(rank);
 }
 
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
@@ -392,7 +401,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
             .ok().and_then(|value| value.parse().ok());
         prefer_saved_gateway(&mut endpoints, saved);
     }
-    demote_avoided(&mut endpoints);
+    demote_avoided(&mut endpoints, &ranked);
     crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
@@ -420,11 +429,15 @@ mod tests {
     fn avoided_gateways_move_last() {
         let bad = Ipv4Addr::new(198, 51, 100, 7);
         AVOID.lock().unwrap().push((bad, Instant::now()));
+        let same_city = Ipv4Addr::new(198, 51, 100, 9);
+        let other = Ipv4Addr::new(198, 51, 100, 8);
+        let gateway = |ip, label: &str| (Gateway { host: String::new(), ip, ports: vec![1194],
+            region: String::new(), label: label.into() }, None);
+        let gateways = [gateway(bad, "Paris"), gateway(same_city, "Paris"), gateway(other, "Miami")];
         let mut endpoints: Vec<std::net::SocketAddr> = vec![
-            (bad, 1194).into(), (Ipv4Addr::new(198, 51, 100, 8), 1194).into(), (bad, 53).into()];
-        demote_avoided(&mut endpoints);
-        assert_eq!(endpoints[0], (Ipv4Addr::new(198, 51, 100, 8), 1194).into());
-        assert_eq!(endpoints[1..], [(bad, 1194).into(), (bad, 53).into()]);
+            (bad, 1194).into(), (same_city, 1194).into(), (other, 1194).into(), (bad, 53).into()];
+        demote_avoided(&mut endpoints, &gateways);
+        assert_eq!(endpoints, [(other, 1194).into(), (same_city, 1194).into(), (bad, 1194).into(), (bad, 53).into()]);
     }
     fn metadata(ip: &str, proto: &str) -> String {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
