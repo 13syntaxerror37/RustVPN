@@ -1,31 +1,19 @@
-//! Privileged control plane. It accepts only active RustVPN profile metadata.
+//! Privileged control plane. It accepts only active Mustela VPN profile metadata.
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, ipv6, kill_switch, System};
 use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
-pub const STATUS: &str = "/run/rustvpn-dns-status";
+pub const STATUS: &str = "/run/mustela-dns-status";
 #[cfg(unix)]
-const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-rustvpn-service.conf";
+const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 #[cfg(unix)]
-const LEGACY_CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\n";
-#[cfg(unix)]
-const CONFIG: &str = "# RustVPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
-pub const VERSION: &str = "/run/rustvpn-dns-version";
+const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
+pub const VERSION: &str = "/run/mustela-dns-version";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const SUFFIX: &str = " / DNS ";
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection { uuid: String, device: &'static str, mode: String }
 
-fn profile_mode<'a>(name: &'a str, base: &str) -> Option<&'a str> {
-    let name=if base==crate::riseup::NAME {ipv6::base_name(name)} else {name};
-    let mode=name.strip_prefix(base)?.strip_prefix(SUFFIX)?;
-    dns::valid_mode(mode).then_some(mode)
-}
-pub(crate) fn matches_name(name:&str,base:&str) -> bool {
-    (if base==crate::riseup::NAME {ipv6::base_name(name)} else {name})==base ||
-        profile_mode(name,base).is_some()
-}
 fn selected(r: &System) -> Option<Selection> {
     let wireguard = crate::gota::active().map(|(provider, uuid, mode)| {
         Selection { uuid, mode, device: provider.interface() }
@@ -54,11 +42,11 @@ pub fn cleanup() -> Result<(),String> {
     let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let removed = match fs::read_to_string(OVERRIDE) {
-        Ok(config) if config == CONFIG || config == LEGACY_CONFIG => {
+        Ok(config) if config == CONFIG => {
             fs::remove_file(OVERRIDE).map_err(|error| error.to_string())?;
             true
         }
-        Ok(_) => return Err("The RustVPN runtime DNS override differs from the service configuration.".into()),
+        Ok(_) => return Err("The Mustela VPN runtime DNS override differs from the service configuration.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.to_string()),
     };
@@ -85,7 +73,7 @@ pub fn cleanup() -> Result<(),String> {
     }
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
     if restored()? { Ok(()) }
-    else { Err("systemd-resolved still points to the RustVPN listener after cleanup.".into()) }
+    else { Err("systemd-resolved still points to the Mustela VPN listener after cleanup.".into()) }
 }
 #[cfg(any(unix, test))]
 fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
@@ -210,7 +198,7 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
     #[cfg(windows)]
-    if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("RustVPN DNS policy cleanup: {error}"); }
+    if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL);
     let tunnels = stop_tunnels();
     let dns = cleanup();
@@ -231,7 +219,7 @@ pub fn serve() -> Result<(),String> {
     let r=System;
     // Windows: a leftover from a crash must not keep the service from starting.
     #[cfg(windows)]
-    if let Err(error) = recover_network() { eprintln!("RustVPN network recovery at startup: {error}"); }
+    if let Err(error) = recover_network() { eprintln!("Mustela VPN network recovery at startup: {error}"); }
     #[cfg(unix)]
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
@@ -250,7 +238,7 @@ pub fn serve() -> Result<(),String> {
                     if cfg!(unix) { return Err(error); }
                     // Windows: stopping here would leave the app without its
                     // service, so keep running and try again.
-                    if error!=previous_error {eprintln!("RustVPN DNS cleanup failed: {error}"); previous_error=error;}
+                    if error!=previous_error {eprintln!("Mustela VPN DNS cleanup failed: {error}"); previous_error=error;}
                     thread::sleep(Duration::from_millis(400));
                     continue;
                 }
@@ -263,15 +251,15 @@ pub fn serve() -> Result<(),String> {
                     })();
                     match setup {
                         Ok(()) => {
-                            eprintln!("RustVPN DNS applied on {} ({})",choice.device,choice.mode);
+                            eprintln!("Mustela VPN DNS applied on {} ({})",choice.device,choice.mode);
                             previous_error.clear();
                             active=Some(choice);
                         }
                         Err(error) => {
-                            fs::write(crate::sys::path("/run/rustvpn-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
+                            fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
                             if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
-                            if error!=previous_error {eprintln!("RustVPN DNS setup failed: {error}"); previous_error=error;}
+                            if error!=previous_error {eprintln!("Mustela VPN DNS setup failed: {error}"); previous_error=error;}
                             thread::sleep(Duration::from_secs(2));
                         }
                     }
@@ -300,14 +288,8 @@ mod tests {
     use super::*;
     #[test]
     fn identifies_our_catch_all_without_accepting_other_default_routes() {
-        assert_eq!(catch_all_links("Global: ~.\nLink 10 (rustvpn0): ~.", "rustvpn0"), Ok(true));
-        assert_eq!(catch_all_links("Global: ~.\nLink 2 (wlan0): lan", "rustvpn0"), Ok(false));
-        assert!(catch_all_links("Link 10 (rustvpn0): ~.\nLink 2 (wlan0): ~.", "rustvpn0").is_err());
-    }
-    #[test]
-    fn metadata_only_selects_supported_dns_modes() {
-        assert_eq!(profile_mode("RustVPN Riseup / DNS quad9-h3","RustVPN Riseup"),Some("quad9-h3"));
-        assert_eq!(profile_mode("RustVPN Riseup / DNS arbitrary.service","RustVPN Riseup"),None);
-        assert!(matches_name("RustVPN Riseup","RustVPN Riseup"));
+        assert_eq!(catch_all_links("Global: ~.\nLink 10 (mustela0): ~.", "mustela0"), Ok(true));
+        assert_eq!(catch_all_links("Global: ~.\nLink 2 (wlan0): lan", "mustela0"), Ok(false));
+        assert!(catch_all_links("Link 10 (mustela0): ~.\nLink 2 (wlan0): ~.", "mustela0").is_err());
     }
 }

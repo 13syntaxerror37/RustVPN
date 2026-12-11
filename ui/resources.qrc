@@ -1,6 +1,7 @@
 <RCC>
-  <qresource prefix="/rustvpn">
+  <qresource prefix="/mustela">
     <file>style.qss</file>
+    <file>assets/mustela.png</file>
     <file>assets/riseup.png</file>
     <file>assets/warp.png</file>
     <file>assets/proton.png</file>

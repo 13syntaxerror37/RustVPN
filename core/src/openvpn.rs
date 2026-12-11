@@ -11,9 +11,9 @@ use std::{
 };
 
 const DEVICE: &str = riseup::IFACE;
-const DIRECTORY: &str = "/run/rustvpn-openvpn";
-const STATUS: &str = "/run/rustvpn-openvpn-status";
-const READY: &str = "/run/rustvpn-openvpn/core-ready";
+const DIRECTORY: &str = "/run/mustela-openvpn";
+const STATUS: &str = "/run/mustela-openvpn-status";
+const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 /// Riseup needs the OpenVPN 3 client, which is not built for Windows yet.
 pub(crate) const UNSUPPORTED: &str = "Riseup is not available on Windows yet. Use Cloudflare WARP or Proton VPN.";
@@ -97,7 +97,7 @@ pub fn start(request: &str) -> Result<(), String> {
         crate::masque::active().is_some() {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
-    crate::ensure_nm_clear(&System, None)?;
+    crate::ensure_nm_clear(&System)?;
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
     let ca = pem_blocks(&credentials(ca)?, &["CERTIFICATE"])?;
@@ -113,7 +113,7 @@ pub fn start(request: &str) -> Result<(), String> {
     crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
-        eprintln!("RustVPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        eprintln!("Mustela VPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
             .spawn().map_err(|error| error.to_string())?;
         *process = Some(child);
@@ -124,11 +124,11 @@ pub fn start(request: &str) -> Result<(), String> {
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
-                return Err(format!("OpenVPN exited with {exit}. See the RustVPN service journal."));
+                return Err(format!("OpenVPN exited with {exit}. See the Mustela VPN service journal."));
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
-                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN 3"], 4)?;
+                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
                     if mode == "default" { provider_dns(&servers)?; }
                     crate::attempt::check()?;
                     let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
@@ -142,7 +142,7 @@ pub fn start(request: &str) -> Result<(), String> {
             }
             thread::sleep(Duration::from_millis(100));
         }
-        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the RustVPN service journal.".into())
+        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the Mustela VPN service journal.".into())
     })();
     if result.is_err() {
         stop_process(&mut process)?;
@@ -171,7 +171,7 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
             #[cfg(unix)] {
                 extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
                 if unsafe { kill(child.id() as i32, 15) } != 0 {
-                    eprintln!("RustVPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
+                    eprintln!("Mustela VPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
                 }
             }
             for _ in 0..30 {
@@ -203,7 +203,7 @@ pub fn reap() -> Result<(), String> {
     let Ok(mut process) = PROCESS.try_lock() else { return Ok(()); };
     if let Some(child) = process.as_mut() {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            eprintln!("RustVPN OpenVPN stopped unexpectedly ({status})");
+            eprintln!("Mustela VPN OpenVPN stopped unexpectedly ({status})");
             kill_switch::after_disconnect_service()?;
             stop_process(&mut process)?;
         }

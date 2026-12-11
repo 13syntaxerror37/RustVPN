@@ -1,4 +1,4 @@
-// OpenVPN 3 Core runs in a supervised subprocess of the RustVPN executable.
+// OpenVPN 3 Core runs in a supervised subprocess of the Mustela VPN executable.
 #define OPENVPN_CORE_API_VISIBILITY_HIDDEN
 #define OPENVPN_USE_SITNL
 #include <client/ovpncli.cpp>
@@ -20,8 +20,8 @@
 
 namespace {
 using namespace openvpn::ClientAPI;
-constexpr char readyPath[] = "/run/rustvpn-openvpn/core-ready";
-constexpr char pendingPath[] = "/run/rustvpn-openvpn/core-ready.tmp";
+constexpr char readyPath[] = "/run/mustela-openvpn/core-ready";
+constexpr char pendingPath[] = "/run/mustela-openvpn/core-ready.tmp";
 std::atomic_bool stopping = false;
 volatile std::sig_atomic_t signalOutput = -1;
 
@@ -93,7 +93,7 @@ public:
         std::cerr << "OpenVPN 3 " << event.name << ": " << event.info << '\n';
         if (event.name == "CONNECTED") {
             const auto session = connection_info();
-            if (session.tunName != "rustvpn0") {
+            if (session.tunName != "mustela0") {
                 std::cerr << "OpenVPN 3 created an unexpected tunnel interface\n";
                 shutdown.stop();
                 return;
@@ -114,7 +114,7 @@ public:
 };
 }
 
-int rustvpnOpenVpn3Client() {
+int mustelaOpenVpn3Client() {
     // Only the privileged service may invoke this internal transport entry.
     if (geteuid() != 0) return 1;
     SignalPipe signals;
@@ -128,7 +128,7 @@ int rustvpnOpenVpn3Client() {
             if (config.content.size() > 65536) return 1;
         }
         if (stopping || config.content.empty()) return 1;
-        config.guiVersion = "RustVPN";
+        config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
         // The local obfs4 bridge uses TCP. Keep that path in userspace.
         config.dco = udp;

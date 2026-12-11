@@ -1,4 +1,4 @@
-// Linux WARP CONNECT-IP transport linked into the RustVPN service.
+// Linux WARP CONNECT-IP transport linked into the Mustela VPN service.
 package main
 
 /*
@@ -26,8 +26,8 @@ import (
     "golang.org/x/sys/unix"
 )
 
-const device = "rustvpn0"
-const credentials = "/var/lib/rustvpn/masque.json"
+const device = "mustela0"
+const credentials = "/var/lib/mustela/masque.json"
 
 type identity struct { Secret []byte; Pin, Endpoint, IPv4, IPv6 string }
 
@@ -39,8 +39,8 @@ func loadIdentity() (identity,error) {
     return id, err
 }
 
-//export rustvpn_masque_endpoint
-func rustvpn_masque_endpoint() *C.char {
+//export mustela_masque_endpoint
+func mustela_masque_endpoint() *C.char {
     id,err:=loadIdentity(); if err!=nil {return C.CString("error: "+err.Error())}
     return C.CString(net.JoinHostPort(id.Endpoint,"443"))
 }
@@ -138,13 +138,13 @@ func start(fd C.int) error {
     return nil
 }
 
-//export rustvpn_masque_start
-func rustvpn_masque_start(fd C.int) *C.char {
+//export mustela_masque_start
+func mustela_masque_start(fd C.int) *C.char {
     if err:=start(fd);err!=nil{return C.CString(fmt.Sprint(err))};return nil
 }
 
-//export rustvpn_masque_stop
-func rustvpn_masque_stop(){
+//export mustela_masque_stop
+func mustela_masque_stop(){
     state.Lock();sess:=state.current;state.Unlock()
     if sess!=nil{sess.close();<-sess.done}
 }

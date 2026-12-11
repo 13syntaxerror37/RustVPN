@@ -160,41 +160,12 @@ fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &s
         quote(secret), quote(pin), quote(endpoint), quote(ipv4), quote(ipv6))
 }
 
-fn repair_masque_identity(stored: &str) -> Result<Option<String>, String> {
-    use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
-    use sec1::{EcParameters, EcPrivateKey};
-    let identity = json::parse(stored)?;
-    let secret = STANDARD.decode(text(&identity, "Secret")?)
-        .map_err(|_| "Invalid saved MASQUE private key encoding.")?;
-    let sec1 = EcPrivateKey::from_der(&secret).map_err(|_| "Invalid saved MASQUE private key.")?;
-    match sec1.parameters {
-        Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID => return Ok(None),
-        Some(_) => return Err("The saved MASQUE private key uses an unsupported curve.".into()),
-        None => {}
-    }
-    let key = SecretKey::from_sec1_der(&secret).map_err(|_| "Invalid saved MASQUE P-256 private key.")?;
-    Ok(Some(masque_identity(&STANDARD.encode(masque_key_der(&key)?),
-        text(&identity, "Pin")?, text(&identity, "Endpoint")?,
-        text(&identity, "IPv4")?, text(&identity, "IPv6")?)))
-}
-
-// The transport reads the same on-disk identity used by previous versions.
 pub(crate) fn prepare_masque() -> Result<(), String> {
     use p256::{pkcs8::EncodePublicKey, SecretKey};
-    let path = crate::sys::path("/var/lib/rustvpn/masque.json");
+    let path = crate::sys::path("/var/lib/mustela/masque.json");
     const REGISTER: &str = "/v0a4471/reg";
     let path = path.as_path();
-    match std::fs::read_to_string(path) {
-        Ok(stored) => {
-            if let Some(repaired) = repair_masque_identity(&stored)? {
-                user::write_private_file(path, repaired.as_bytes())?;
-                crate::diagnostic("INFO", "Repaired the saved MASQUE private key encoding.");
-            }
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("Could not read the saved MASQUE identity: {error}")),
-    }
+    if path.is_file() { return Ok(()); }
     let (_, public) = key_pair()?;
     let mut serial = [0u8; 8];
     crate::sys::random(&mut serial)
@@ -211,7 +182,7 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     let key = SecretKey::from_slice(&key_bytes).map_err(|error| error.to_string())?;
     let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
     let secret = masque_key_der(&key)?;
-    let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"RustVPN"}}"#,
+    let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"Mustela VPN"}}"#,
         quote(&STANDARD.encode(public.as_bytes())));
     let record = request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)?;
     let config = record.get("config").ok_or(ERR)?;
@@ -238,25 +209,14 @@ mod tests {
         assert_eq!(format_utc(1_796_947_199), "2026-12-10T23:59:59.000Z");
     }
     #[test]
-    fn repairs_parameterless_masque_key_without_changing_identity() {
+    fn masque_key_names_the_p256_curve() {
         use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
         use sec1::{EcParameters, EcPrivateKey};
         let key = SecretKey::from_slice(&[7; 32]).unwrap();
-        let legacy = key.to_sec1_der().unwrap();
-        assert!(EcPrivateKey::from_der(legacy.as_slice()).unwrap().parameters.is_none());
-        let identity = masque_identity(&STANDARD.encode(legacy.as_slice()), "test pin",
-            "192.0.2.1", "172.16.0.2", "2001:db8::2");
-        let repaired = repair_masque_identity(&identity).unwrap().unwrap();
-        let before = json::parse(&identity).unwrap();
-        let after = json::parse(&repaired).unwrap();
-        for field in ["Pin", "Endpoint", "IPv4", "IPv6"] {
-            assert_eq!(before.get(field), after.get(field));
-        }
-        let der = STANDARD.decode(text(&after, "Secret").unwrap()).unwrap();
+        let der = masque_key_der(&key).unwrap();
         let parsed = EcPrivateKey::from_der(&der).unwrap();
         assert!(matches!(parsed.parameters, Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID));
         assert_eq!(SecretKey::from_sec1_der(&der).unwrap().public_key(), key.public_key());
-        assert!(repair_masque_identity(&repaired).unwrap().is_none());
     }
 
     #[test]

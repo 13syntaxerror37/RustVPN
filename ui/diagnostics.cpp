@@ -1,7 +1,6 @@
-#include "../compatibility.h"
 #include "diagnostics.h"
 #ifdef _WIN32
-// Windows: the log lives in %LOCALAPPDATA%\RustVPN, which only the signed-in
+// Windows: the log lives in %LOCALAPPDATA%\MustelaVPN, which only the signed-in
 // user can open, so no extra permission handling is needed.
 #include <cstdint>
 #include <cstdio>
@@ -29,7 +28,7 @@ std::string initialize() {
     if (log.file) return log.path.string();
     const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
     if (!local || !*local) return {};
-    const auto dir = std::filesystem::path(local)/L"RustVPN";
+    const auto dir = std::filesystem::path(local)/L"MustelaVPN";
     std::error_code error;
     std::filesystem::create_directories(dir, error);
     if (error) return {};
@@ -112,15 +111,8 @@ std::string initialize() {
     if (state && *state == '/') base = state;
     else if (home && *home == '/') base = std::filesystem::path(home)/".local/state";
     else return {};
-    const auto dir = base/"rustvpn";
+    const auto dir = base/"mustela";
     std::error_code error;
-    const auto old=base/legacy::DataDirectory;
-    struct stat previous {};
-    if (!std::filesystem::exists(dir) && !lstat(old.c_str(),&previous) &&
-        S_ISDIR(previous.st_mode) && previous.st_uid==geteuid()) {
-        std::filesystem::rename(old,dir,error);
-        if(error) return {};
-    }
     std::filesystem::create_directories(dir, error);
     struct stat meta {};
     if (error || lstat(dir.c_str(), &meta) || !S_ISDIR(meta.st_mode) ||

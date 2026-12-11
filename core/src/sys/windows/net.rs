@@ -198,7 +198,7 @@ impl Drop for Routes {
         for row in self.rows.drain(..).rev() {
             let code = unsafe { DeleteIpForwardEntry2(&row) };
             if code != NO_ERROR && code != ERROR_NOT_FOUND {
-                eprintln!("RustVPN route cleanup failed (Windows error {code}).");
+                eprintln!("Mustela VPN route cleanup failed (Windows error {code}).");
             }
         }
     }

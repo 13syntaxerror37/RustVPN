@@ -21,12 +21,6 @@ fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
         None => Ok(home()?.join(fallback)),
     }
 }
-fn import_directory(old:&Path,new:&Path)->Result<(),String> {
-    if new.exists() || !old.exists() {return Ok(());}
-    let meta=fs::symlink_metadata(old).map_err(|e|e.to_string())?;
-    if !meta.is_dir() || !sys::owned_by_user(&meta) {return Err("Previous app directory is not owned by this user".into());}
-    fs::rename(old,new).map_err(|e|format!("Could not import previous app data: {e}"))
-}
 #[cfg(unix)]
 fn data_root() -> Result<PathBuf, String> { base("XDG_DATA_HOME", ".local/share") }
 /// %LOCALAPPDATA% holds per-user application data on Windows.
@@ -37,13 +31,8 @@ fn data_root() -> Result<PathBuf, String> {
     Ok(root)
 }
 pub fn data_dir() -> Result<PathBuf, String> {
-    let root=data_root()?;
-    let new=root.join("rustvpn");
-    static IMPORTED:std::sync::OnceLock<Result<(),String>>=std::sync::OnceLock::new();
-    IMPORTED.get_or_init(||import_directory(&root.join(crate::legacy::DATA_DIR),&new)).clone()?;
-    Ok(new)
+    Ok(data_root()?.join("mustela"))
 }
-pub fn text(path: &Path) -> Result<&str, String> { path.to_str().ok_or_else(|| "Path is not valid UTF-8".into()) }
 pub fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -62,7 +51,7 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String
     if !metadata.is_dir() || !sys::owned_by_user(&metadata) || sys::shared_writable(&metadata) {
         return Err(format!("Unsafe parent directory: {}", parent.display()));
     }
-    let temporary = parent.join(format!(".rustvpn-{}-{}.tmp",
+    let temporary = parent.join(format!(".mustela-{}-{}.tmp",
         std::process::id(), path.file_name().ok_or("Invalid filename")?.to_string_lossy()));
     let result = (|| {
         let mut file = sys::create_private_file(&temporary).map_err(|e| e.to_string())?;
@@ -75,22 +64,4 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String
 pub fn lock() -> Result<File, String> {
     let directory = data_dir()?; private_dir(&directory)?;
     sys::lock_file(&directory.join("control.lock"))
-}
-#[cfg(test)] mod tests {
-    use super::*;
-    #[test] fn imports_existing_identity_and_preserves_an_existing_destination() {
-        let root=std::env::temp_dir().join(format!("rustvpn-import-{}-{}",std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
-        let _cleanup=Cleanup(root.clone());
-        let old=root.join("previous");let new=root.join("rustvpn");
-        private_dir(&old).unwrap(); fs::write(old.join("profile.uuid"),"existing-uuid").unwrap();
-        import_directory(&old,&new).unwrap();
-        assert!(!old.exists()); assert_eq!(fs::read_to_string(new.join("profile.uuid")).unwrap(),"existing-uuid");
-        private_dir(&old).unwrap();fs::write(old.join("profile.uuid"),"other-uuid").unwrap();
-        import_directory(&old,&new).unwrap();
-        assert_eq!(fs::read_to_string(new.join("profile.uuid")).unwrap(),"existing-uuid");
-        assert!(old.exists());
-    }
 }

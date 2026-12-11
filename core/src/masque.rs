@@ -3,17 +3,17 @@ use crate::{checked, dns, kill_switch, System};
 use std::{fs, net::SocketAddr};
 
 pub const DEVICE: &str = crate::TUNNEL;
-const STATUS: &str = "/run/rustvpn-masque";
+const STATUS: &str = "/run/mustela-masque";
 
 #[cfg(not(any(test, windows)))]
 mod native {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
-        fn rustvpn_masque_endpoint() -> *mut c_char;
-        fn rustvpn_masque_start(fd: std::ffi::c_int) -> *mut c_char;
-        fn rustvpn_masque_stop();
-        fn rustvpn_bridge_open(endpoint:*const c_char,cert:*const c_char,iat:*const c_char) -> *mut c_char;
-        fn rustvpn_bridge_stop();
+        fn mustela_masque_endpoint() -> *mut c_char;
+        fn mustela_masque_start(fd: std::ffi::c_int) -> *mut c_char;
+        fn mustela_masque_stop();
+        fn mustela_bridge_open(endpoint:*const c_char,cert:*const c_char,iat:*const c_char) -> *mut c_char;
+        fn mustela_bridge_stop();
         fn free(p: *mut c_void);
     }
     unsafe fn take(p: *mut c_char) -> Option<String> {
@@ -26,17 +26,17 @@ mod native {
         use std::ffi::CString;
         let arg=|s:&str|CString::new(s).map_err(|_|"Invalid bridge argument");
         let (ep,cert,iat)=(arg(endpoint)?,arg(cert)?,arg(iat)?);
-        let out=unsafe{take(rustvpn_bridge_open(ep.as_ptr(),cert.as_ptr(),iat.as_ptr()))}.ok_or("Bridge failed")?;
+        let out=unsafe{take(mustela_bridge_open(ep.as_ptr(),cert.as_ptr(),iat.as_ptr()))}.ok_or("Bridge failed")?;
         out.parse().map_err(|_|out)
     }
-    pub fn close_bridge(){unsafe{rustvpn_bridge_stop()}}
+    pub fn close_bridge(){unsafe{mustela_bridge_stop()}}
     pub fn endpoint() -> Result<String,String> {
-        unsafe { take(rustvpn_masque_endpoint()) }.ok_or_else(|| "Could not enroll WARP".to_owned())
+        unsafe { take(mustela_masque_endpoint()) }.ok_or_else(|| "Could not enroll WARP".to_owned())
     }
     pub fn start() -> Result<(),String> {
-        unsafe { take(rustvpn_masque_start(crate::attempt::source())) }.map_or(Ok(()), Err)
+        unsafe { take(mustela_masque_start(crate::attempt::source())) }.map_or(Ok(()), Err)
     }
-    pub fn stop() { unsafe { rustvpn_masque_stop() } }
+    pub fn stop() { unsafe { mustela_masque_stop() } }
 }
 #[cfg(any(test, windows))]
 mod native {
@@ -79,7 +79,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     if crate::gota::active().is_some() || crate::openvpn::active().is_some() {
         return Err("Disconnect the existing tunnel first.".into());
     }
-    crate::ensure_nm_clear(&System,None)?;
+    crate::ensure_nm_clear(&System)?;
     if crate::sys::interface_exists(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
@@ -87,7 +87,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     native::start()?;
     let result=(|| {
         crate::attempt::check()?;
-        checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN MASQUE"], 4)?;
+        checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN MASQUE"], 4)?;
         if !crate::tunnel_has_ipv4_route(&System,DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
         let v6=checked(&System,"ip",&["-6","route","get","2620:fe::fe"],4)?;
         if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|p|p==("dev",DEVICE)){
@@ -113,10 +113,10 @@ pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
         return Err("Invalid bridge parameters".into());
     }
     let port=native::bridge(endpoint,cert,iat)?;
-    if let Err(e)=fs::write(crate::sys::path("/run/rustvpn-bridge"),port.to_string()){native::close_bridge();return Err(e.to_string());}
+    if let Err(e)=fs::write(crate::sys::path("/run/mustela-bridge"),port.to_string()){native::close_bridge();return Err(e.to_string());}
     Ok(())
 }
 pub fn close_bridge(){
     native::close_bridge();
-    let _=fs::remove_file(crate::sys::path("/run/rustvpn-bridge"));
+    let _=fs::remove_file(crate::sys::path("/run/mustela-bridge"));
 }

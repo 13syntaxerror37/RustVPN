@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case ${1-} in
+    --install)
+        [ -n "${APPIMAGE:-}" ] || { echo 'Run --install from the AppImage file.' >&2; exit 1; }
+        # Root may be unable to read files on the desktop user's FUSE mount.
+        scratch=$(mktemp -d)
+        trap 'rm -rf -- "$scratch"' EXIT
+        mkdir "$scratch/packaging"
+        cp "$APPDIR/usr/share/mustela/install.sh" "$scratch/install.sh"
+        cp "$APPDIR/usr/share/mustela/packaging/"* "$scratch/packaging/"
+        cp "$APPDIR/usr/share/mustela/mustela.desktop" "$scratch/packaging/"
+        /bin/sh "$scratch/install.sh" --appimage "$APPIMAGE"
+        ;;
+    --uninstall)
+        shift
+        exec /bin/bash "$APPDIR/usr/share/mustela/uninstall.sh" "$@"
+        ;;
+esac
+export LD_LIBRARY_PATH="$APPDIR/usr/lib"
+export QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+exec "$APPDIR/usr/bin/mustela" "$@"

@@ -1,8 +1,8 @@
 //! Windows implementation.
 //!
-//! Service state that Linux keeps in /run, /var/lib/rustvpn and /etc lives in
-//! %ProgramData%\RustVPN, which the service restricts to SYSTEM and
-//! administrators for writing. Desktop state lives in %LOCALAPPDATA%\RustVPN.
+//! Service state that Linux keeps in /run, /var/lib/mustela and /etc lives in
+//! %ProgramData%\MustelaVPN, which the service restricts to SYSTEM and
+//! administrators for writing. Desktop state lives in %LOCALAPPDATA%\MustelaVPN.
 pub(crate) mod dns;
 pub(crate) mod ipc;
 pub(crate) mod net;
@@ -68,17 +68,17 @@ pub(crate) fn is_admin() -> bool {
 
 pub(crate) fn is_local_system() -> bool { user_id() == "S-1-5-18" }
 
-/// %ProgramData%\RustVPN: service state and markers.
+/// %ProgramData%\MustelaVPN: service state and markers.
 pub(crate) fn state_dir() -> PathBuf {
     let base = std::env::var_os("ProgramData").map(PathBuf::from).filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    base.join("RustVPN")
+    base.join("MustelaVPN")
 }
 
 /// Maps the Linux service paths used by the core to their Windows location.
 pub(crate) fn path(linux: &str) -> PathBuf {
     let state = state_dir();
-    if let Some(rest) = linux.strip_prefix("/var/lib/rustvpn/") { return state.join(rest.replace('/', "\\")); }
+    if let Some(rest) = linux.strip_prefix("/var/lib/mustela/") { return state.join(rest.replace('/', "\\")); }
     if let Some(rest) = linux.strip_prefix("/run/") { return state.join("run").join(rest.replace('/', "\\")); }
     if let Some(rest) = linux.strip_prefix("/etc/") { return state.join(rest.replace('/', "\\")); }
     PathBuf::from(linux)

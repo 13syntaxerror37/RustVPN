@@ -1,5 +1,5 @@
 //! Name resolution through the tunnel, the Windows form of the `~.` routing
-//! domain that RustVPN gives the tunnel in systemd-resolved.
+//! domain that Mustela VPN gives the tunnel in systemd-resolved.
 //!
 //! The tunnel adapter carries the chosen resolvers and a firewall filter
 //! keeps queries from leaving through any other adapter. A catch-all Name
@@ -30,7 +30,7 @@ pub(crate) fn clear() -> Result<(), String> {
     if net::interface_exists(TUNNEL) { net::set_dns(TUNNEL, &[]) } else { Ok(()) }
 }
 
-/// Removes the policy rule that RustVPN 0.9.3 and earlier left after a crash.
+/// Removes the policy rule that Mustela VPN 0.9.3 and earlier left after a crash.
 pub(crate) fn remove_old_rule() -> Result<(), String> {
     checked(&System, "powershell", &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         "$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RustVPN' } | \

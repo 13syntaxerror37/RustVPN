@@ -75,14 +75,14 @@ func listenBridge(endpoint,cert,iat string) (int,error) {
     return listener.Addr().(*net.TCPAddr).Port,nil
 }
 
-//export rustvpn_bridge_open
-func rustvpn_bridge_open(endpoint,cert,iat *C.char) *C.char {
+//export mustela_bridge_open
+func mustela_bridge_open(endpoint,cert,iat *C.char) *C.char {
     port,err:=listenBridge(C.GoString(endpoint),C.GoString(cert),C.GoString(iat))
     if err!=nil{return C.CString(fmt.Sprint(err))};return C.CString(strconv.Itoa(port))
 }
 
-//export rustvpn_bridge_stop
-func rustvpn_bridge_stop(){
+//export mustela_bridge_stop
+func mustela_bridge_stop(){
     bridge.Lock();defer bridge.Unlock()
     if bridge.stop!=nil{bridge.stop();<-bridge.done;bridge.stop=nil}
 }
