@@ -200,9 +200,15 @@ fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), S
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
     let interface = curl_interface(device)?;
-    let trace = checked(r, "curl", &["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error",
-        "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
-        "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"], 5)?;
+    // Windows curl (Schannel) may fetch a revocation list during the handshake,
+    // which can outlast the probe's time limit for the service account. The
+    // probe only checks egress; it sends nothing that needs revocation checks.
+    let revocation: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
+    let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error"];
+    args.extend_from_slice(revocation);
+    args.extend_from_slice(&["--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
+        "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"]);
+    let trace = checked(r, "curl", &args, 5)?;
     if confirms_egress(provider, &trace) { Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
 }
