@@ -86,6 +86,9 @@ pub(crate) fn install(owner: &str, owner_file: &std::path::Path) -> Result<(), S
     let failure = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 86_400, cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(), ..Default::default() };
     unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&failure as *const SERVICE_FAILURE_ACTIONSW).cast()) };
+    // Also restart after the service stops itself with an error, not only after a crash.
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast()) };
     let mut status = SERVICE_STATUS::default();
     if unsafe { QueryServiceStatus(service.0, &mut status) } != 0 && status.dwCurrentState == SERVICE_RUNNING {
         stop(&service);
