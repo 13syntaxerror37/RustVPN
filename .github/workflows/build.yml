@@ -62,7 +62,7 @@ jobs:
           touch build/masque/masque.go
           cmake --build build --target masque_archive
           test "$resolved" = "$(stat -c '%y' "$module")"
-      - name: Verify the staged single-binary installation
+      - name: Verify the staged desktop and service installation
         id: installed
         run: |
           stage=$(mktemp -d)
@@ -70,8 +70,8 @@ jobs:
           touch "$stage/opt/packaging-test/libexec/unrelated"
           DESTDIR="$stage" cmake --install build --prefix /opt/packaging-test
           prefix="$stage/opt/packaging-test"
-          test -L "$prefix/bin/mustela"
-          test "$prefix/bin/mustela" -ef "$prefix/mustela/mustela-service"
+          test -f "$prefix/bin/mustela"
+          test ! "$prefix/bin/mustela" -ef "$prefix/mustela/mustela-service"
           chmod o+x "$stage"
           sudo -u nobody test -x "$prefix/bin/mustela"
           test "$(stat -c '%a' "$prefix/libexec")" = 700
@@ -80,8 +80,8 @@ jobs:
           test -f "$prefix/share/applications/mustela.desktop"
           bytes=$(stat -c '%s' "$prefix/mustela/mustela-service")
           printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
-      - name: Release executable size ${{ steps.installed.outputs.size }}
-        run: stat -c '%s bytes' build/mustela
+      - name: Release service executable size ${{ steps.installed.outputs.size }}
+        run: stat -c '%s bytes' build/mustela-service
       - name: Headless UI smoke test
         env:
           QT_QPA_PLATFORM: offscreen
@@ -109,8 +109,8 @@ jobs:
           nft 'add table ip6 mustela_ipv6 { comment "Mustela VPN Riseup IPv6 guard"; }'
           mkdir /run/mustela-openvpn
           touch /run/mustela-killswitch-armed
-          ./build/mustela --recover-network
-          ./build/mustela --recover-network
+          ./build/mustela-service --recover-network
+          ./build/mustela-service --recover-network
           test ! -e /sys/class/net/mustela0
           test -e /sys/class/net/thirdparty0
           test ! -e /run/mustela-openvpn
@@ -123,7 +123,7 @@ jobs:
         run: |
           set +e
           sudo modprobe ovpn 2>/dev/null
-          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela" 2>&1 | tee openvpn-smoke.log
+          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" 2>&1 | tee openvpn-smoke.log
           status=${PIPESTATUS[0]}
           if grep -q '^Kernel ovpn available\.' openvpn-smoke.log; then
             printf '%s\n' 'offload=true' >> "$GITHUB_OUTPUT"
@@ -153,7 +153,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mustela-appimage
-          path: dist/MustelaVPN-*.AppImage*
+          path: |
+            dist/MustelaVPN-*.AppImage*
+            dist/MustelaService-*.tar.gz*
           if-no-files-found: error
       - name: Save resolved dependency files
         if: always()
@@ -235,7 +237,8 @@ jobs:
           tag=${image#MustelaVPN-}
           tag=${tag%-x86_64.AppImage}
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          sha256sum -c "$image.sha256"
+          service=MustelaService-$tag-x86_64.tar.gz
+          sha256sum -c "$image.sha256" "$service.sha256"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$tag" "$image" "$image.sha256" "$service" "$service.sha256" --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "Mustela VPN $tag" --generate-notes

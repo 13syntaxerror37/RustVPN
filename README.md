@@ -17,14 +17,14 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the app, launcher, and system service.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The AppImage installs the desktop launcher and keeps a user-owned copy of the app.
 
 ```sh
-chmod +x MustelaVPN-v0.9.10-x86_64.AppImage
-./MustelaVPN-v0.9.10-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.11-x86_64.AppImage
+./MustelaVPN-v0.9.11-x86_64.AppImage
 ```
 
-The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
+The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
 
 ### Build from source
 
@@ -35,7 +35,7 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl a
 ./install.sh
 ```
 
-Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop launcher and service share one executable in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
+Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
@@ -45,7 +45,7 @@ AppImages check for updates automatically by default. Updates wait until the VPN
 
 Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. The installed AppImage and its extracted files are removed automatically. To also delete the download you launched, run it with `--uninstall --remove-appimage`.
 
-Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. Installed AppImages are extracted once so the desktop and system service can launch directly.
+Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. The desktop AppImage is extracted once under the user data directory. The service is published as a separate asset and installs without Qt or an AppImage runtime.
 
 ## DNS and traffic protection
 

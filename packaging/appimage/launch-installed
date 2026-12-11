@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-bundle=/usr/local/mustela
+bundle=$(dirname -- "$(readlink -f -- "$0")")
 unset APPIMAGE APPDIR
 export MUSTELA_APPIMAGE="$bundle/MustelaVPN.AppImage"
 export LD_LIBRARY_PATH="$bundle/app/usr/lib"

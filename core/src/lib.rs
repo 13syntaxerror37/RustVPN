@@ -410,7 +410,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
     result.unwrap_or_else(|e| failure(&e))
 }
 
-/// Internal modes of the same executable. Called before QApplication exists.
+/// System-service entry point, which does not require a desktop session.
 #[no_mangle]
 pub extern "C" fn mustela_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {

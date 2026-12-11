@@ -10,11 +10,13 @@ directory=/usr/local/mustela
 unit=/etc/systemd/system/mustela.service
 legacy_policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
 owner=/etc/mustela-firewall-owner
-if [ "$#" = 1 ] && [ -n "${PKEXEC_UID-}" ]; then
+if [ "$#" = 2 ] && [ -n "${PKEXEC_UID-}" ]; then
+    approval=$2
     uid=$PKEXEC_UID
     unit_source=$(dirname -- "$0")/mustela.service
 else
-    [ "$#" = 3 ] || die 'Run the desktop installer to install the service.'
+    [ "$#" = 4 ] || die 'Run the desktop installer to install the service.'
+    approval=$4
     uid=$3
     unit_source=$2
     [ -z "${PKEXEC_UID-}" ] || [ "$PKEXEC_UID" = "$uid" ] ||
@@ -43,7 +45,7 @@ if [ -e "$unit" ]; then
 fi
 if [ -d "$directory" ]; then
     unexpected=$(find "$directory" -mindepth 1 -maxdepth 1 \
-        ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service \
+        ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service ! -name lib \
         ! -name '.mustela-service.*' -print -quit)
     [ -z "$unexpected" ] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
@@ -51,29 +53,29 @@ fi
 temp=$(mktemp -d /usr/local/.mustela-install.XXXXXXXX)
 trap 'rm -rf -- "$temp"' EXIT
 install -d -m 0755 "$temp/new"
-install -m 0755 "$1" "$temp/new/mustela-service"
 install -m 0644 "$unit_source" "$temp/new-unit"
-# Type 2 AppImage magic is stored in the ELF identification padding.
-magic=$(od -An -tx1 -j8 -N3 "$temp/new/mustela-service" | tr -d '[:space:]')
-if [ "$magic" = 414902 ]; then
-    mv -- "$temp/new/mustela-service" "$temp/new/MustelaVPN.AppImage"
-    (cd "$temp" && env -u APPIMAGE -u APPDIR -u TARGET_APPIMAGE -u APPIMAGE_EXTRACT_AND_RUN \
-        "$temp/new/MustelaVPN.AppImage" --appimage-extract >/dev/null)
-    app=$temp/squashfs-root
-    resources=$app/usr/share/mustela/packaging
-    # Verify the AppDir before taking the running service down.
-    [ -x "$app/usr/bin/mustela" ] && [ -d "$app/usr/lib" ] && [ -d "$app/usr/plugins" ] ||
-        die 'The AppImage is missing the desktop or service files.'
-    install -m 0755 "$resources/launch-installed" "$temp/new/mustela-service"
-    install -m 0644 "$resources/mustela.service" "$temp/new-unit"
-    # The extractor inherits the installer's private umask. Restore access to
-    # the packaged files before handing the AppDir to the desktop user.
-    chmod -R a+rX,go-w "$app"
-    chmod 0755 "$app/usr/bin/mustela"
-    mv -- "$app" "$temp/new/app"
-elif [ "$#" = 1 ]; then
-    die 'Select a Mustela VPN AppImage.'
-fi
+case $approval in keep|disconnect) ;; *) die 'Invalid service update choice.';; esac
+magic=$(od -An -tx1 -N4 "$1" | tr -d '[:space:]')
+case $magic in
+    1f8b*)
+        install -m 0600 "$1" "$temp/service.tar.gz"
+        tar --extract --gzip --file "$temp/service.tar.gz" --directory "$temp/new" --no-same-owner --no-same-permissions
+        [ -f "$temp/new/mustela-service" ] && [ -d "$temp/new/lib" ] ||
+            die 'The service package is incomplete.'
+        invalid=$(find "$temp/new" ! -type f ! -type d -print -quit)
+        [ -z "$invalid" ] || die 'The service package contains an unexpected file type.'
+        chmod -R a+rX,go-w "$temp/new"
+        chmod 0755 "$temp/new/mustela-service"
+        ;;
+    7f454c46)
+        [ "$#" = 4 ] || die 'Use the Mustela VPN service package.'
+        [ "$(od -An -tx1 -j8 -N3 "$1" | tr -d '[:space:]')" != 414902 ] ||
+            die 'Install the service package rather than the desktop AppImage.'
+        install -m 0755 "$1" "$temp/new/mustela-service"
+        ;;
+    *) die 'Unrecognized Mustela VPN service package.';;
+esac
+"$temp/new/mustela-service" --version >/dev/null || die 'The Mustela VPN service cannot run on this system.'
 grep -Fxq "ExecStart=$directory/mustela-service --dns-router" "$temp/new-unit" ||
     die 'The package contains an invalid Mustela VPN unit.'
 
@@ -83,12 +85,12 @@ for item in unit owner; do
 done
 if [ -f "$unit" ]; then
     if systemctl is-active --quiet mustela.service; then
-        [ ! -e /run/mustela-openvpn-status ] && [ ! -e /run/mustela-riseup-ipv6 ] &&
-            [ ! -e /run/mustela-wireguard-status ] && [ ! -e /run/mustela-masque ] ||
-            die 'Disconnect the VPN before updating the Mustela VPN service.'
-        [ ! -e /run/mustela-killswitch-armed ] || die 'Release the kill switch before updating the Mustela VPN service.'
+        [ "$approval" = disconnect ] || [ ! -e /sys/class/net/mustela0 ] ||
+            die 'The VPN is connected. Disconnect it or approve disconnecting when opening the new AppImage.'
     fi
-    systemctl stop mustela.service
+    systemctl stop mustela.service || {
+        if systemctl is-active --quiet mustela.service; then die 'The previous service could not be stopped.'; fi
+    }
 fi
 service_ready() {
     systemctl daemon-reload && systemctl enable --now mustela.service || return 1
@@ -104,12 +106,6 @@ apply_install() {
     if [ -d "$directory" ]; then mv -- "$directory" "$temp/previous" || return 1; fi
     mv -- "$temp/new" "$directory" && install -m 0644 "$temp/new-unit" "$unit" &&
         printf '%s\n' "$uid" > "$temp/new-owner" && install -m 0644 "$temp/new-owner" "$owner" || return 1
-    if [ -d "$directory/app" ]; then
-        desktop_user=$(getent passwd "$uid" | cut -d: -f1)
-        [ -n "$desktop_user" ] &&
-            runuser -u "$desktop_user" -- test -x "$directory/app/usr/bin/mustela" &&
-            runuser -u "$desktop_user" -- test -x "$directory/app/usr/plugins/platforms" || return 1
-    fi
     rm -f -- /run/mustela-dns-version && service_ready
 }
 if ! apply_install; then
