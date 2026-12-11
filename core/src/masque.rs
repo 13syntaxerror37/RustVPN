@@ -5,7 +5,7 @@ use crate::{dns, kill_switch, System};
 use std::{fs, net::SocketAddr};
 
 pub const DEVICE: &str = crate::TUNNEL;
-const STATUS: &str = "/run/mustela-masque";
+pub(crate) const STATUS: &str = "/run/mustela-masque";
 
 #[cfg(all(unix, not(test)))]
 mod native {

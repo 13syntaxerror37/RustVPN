@@ -10,7 +10,7 @@ use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
 use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 
-const STATUS: &str = "/run/mustela-wireguard-status";
+pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 #[cfg(unix)] const TABLE: &str = "42427";
 #[cfg(unix)] const MARK: &str = "42427";
 #[cfg(unix)] const PRIORITY: &str = "11027";

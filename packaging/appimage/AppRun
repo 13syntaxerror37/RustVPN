@@ -15,9 +15,22 @@ case ${1-} in
         share=$APPDIR/usr/share/mustela
         repo=$(cat "$share/release-repository.txt")
         tag=v$(cat "$share/release-version.txt")
-        . "$share/release-download.sh"
-        release_download "$repo" "$tag" "MustelaService-$tag-x86_64.tar.gz" "$scratch/service.tar.gz" ||
-            { echo 'Could not verify or download the Mustela VPN system service.' >&2; exit 1; }
+        staged=0
+        LD_LIBRARY_PATH="$APPDIR/usr/lib" "$APPDIR/usr/bin/mustela" \
+            --stage-service "$tag" "$scratch/service.tar.gz" || staged=$?
+        case $staged in
+            0) ;;
+            2)
+                if [ "$(cat /run/mustela-killswitch-armed 2>/dev/null || :)" = offline ]; then
+                    echo 'The installed service predates in-app downloads. Connect using your existing Mustela app, then reopen the new AppImage. The kill switch can stay enabled.' >&2
+                    exit 1
+                fi
+                . "$share/release-download.sh"
+                release_download "$repo" "$tag" "MustelaService-$tag-x86_64.tar.gz" "$scratch/service.tar.gz" ||
+                    { echo 'Could not verify or download the Mustela VPN system service.' >&2; exit 1; }
+                ;;
+            *) exit "$staged" ;;
+        esac
         install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
         install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
         if [ "$1" = --install-gui ]; then

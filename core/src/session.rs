@@ -37,12 +37,12 @@ fn service_mode() -> Option<(String,String)> {
     let mode=fields.next()?;
     (crate::valid_uuid(uuid) && dns::valid_mode(mode) && fields.next().is_none()).then(||(uuid.into(),mode.into()))
 }
-pub(crate) fn wait_for_service<R: Runner>(r: &R, uuid: &str, mode: &str) -> Result<(),String> {
+pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         crate::attempt::check()?;
         if service_mode().is_some_and(|(active,configured)|active==uuid && configured==mode) {
-            if resolver_state(r)?.0 { return Ok(()); }
+            return Ok(());
         }
         if Instant::now() >= deadline { break; }
         thread::sleep(Duration::from_millis(50));

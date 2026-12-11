@@ -15,10 +15,15 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEnterEvent>
 #include <QEventLoop>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QProgressBar>
+#include <QPlainTextEdit>
+#include <QGraphicsOpacityEffect>
+#include <QVariantAnimation>
+#include <QTextCursor>
 #include <QDialog>
 #include <QFrame>
 #include <QFile>
@@ -201,25 +206,98 @@ static bool installAppImage(QWidget *parent,const QString &image,const QStringLi
     return false;
 }
 
+static bool animateUi() {
+    return QGuiApplication::platformName()!=QStringLiteral("offscreen") &&
+        !QCoreApplication::arguments().contains(QStringLiteral("--smoke-test"));
+}
+
+static void animateTo(QVariantAnimation &animation, const QVariant &from, const QVariant &to) {
+    animation.stop();
+    animation.setStartValue(from);
+    animation.setEndValue(to);
+    if (animateUi()) animation.start();
+    else animation.setCurrentTime(animation.duration());
+}
+
+class PowerButton final : public QPushButton {
+public:
+    PowerButton() {
+        zoom.setDuration(150);
+        zoom.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&zoom,&QVariantAnimation::valueChanged,this,[this](const QVariant &value){
+            scale=value.toReal();
+            update();
+        });
+    }
+protected:
+    bool event(QEvent *event) override {
+        const auto type=event->type();
+        if (type==QEvent::Enter || type==QEvent::Leave || type==QEvent::EnabledChange) {
+            const bool hover=isEnabled() && (type==QEvent::Enter || (type!=QEvent::Leave && underMouse()));
+            animateTo(zoom,scale,hover?1.0:0.93);
+        }
+        return QPushButton::event(event);
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QPointF center=QRectF(rect()).center();
+        painter.translate(center);
+        painter.scale(scale,scale);
+        painter.translate(-center);
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        style()->drawControl(QStyle::CE_PushButton,&option,&painter,this);
+    }
+private:
+    QVariantAnimation zoom;
+    qreal scale=0.93;
+};
+
 class Switch final : public QAbstractButton {
 public:
     explicit Switch(const QString &name) {
         setCheckable(true); setFixedSize(48,28); setCursor(Qt::PointingHandCursor);
         setAccessibleName(name);
+        slide.setDuration(125);
+        slide.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&slide,&QVariantAnimation::valueChanged,this,[this](const QVariant &value) {
+            position=value.toReal();
+            update();
+        });
+        connect(this,&QAbstractButton::toggled,this,[this](bool checked) {
+            if (isVisible() && animateUi()) animateTo(slide,position,checked?1.0:0.0);
+            else {slide.stop();position=checked?1.0:0.0;update();}
+        });
     }
 protected:
+    void enterEvent(QEnterEvent *event) override {
+        QAbstractButton::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent *event) override {
+        QAbstractButton::leaveEvent(event);
+        update();
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
         if (!isEnabled()) p.setOpacity(.65);
         const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
         const auto mint=QColor("#9ecfb0");
-        p.setPen(QPen(isChecked()?mint:foreground,1));
-        p.setBrush(isChecked()?mint:palette().color(QPalette::Window));
+        const bool hover=isEnabled() && underMouse();
+        const auto track=isChecked()?(hover?mint.lighter(115):mint):
+            palette().color(hover?QPalette::AlternateBase:QPalette::Window);
+        p.setPen(QPen(isChecked() || hover?mint:foreground,1));
+        p.setBrush(track);
         p.drawRoundedRect(QRectF(1,1,46,26),13,13);
         p.setPen(Qt::NoPen);
         p.setBrush(isChecked()?QColor("#142822"):foreground);
-        p.drawEllipse(QPointF(isChecked()?34:14,14),9,9);
+        const qreal radius=hover?9.75:9.0;
+        p.drawEllipse(QPointF(14+20*position,14),radius,radius);
     }
+private:
+    QVariantAnimation slide;
+    qreal position=0;
 };
 class PillTabs final : public QTabBar {
 public:
@@ -228,6 +306,16 @@ public:
         setExpanding(false);
         setCursor(Qt::PointingHandCursor);
         setAccessibleName(QStringLiteral("Mustela VPN pages"));
+        slide.setDuration(145);
+        slide.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&slide,&QVariantAnimation::valueChanged,this,[this]{update();});
+        connect(this,&QTabBar::currentChanged,this,[this](int index) {
+            const QRect target=tabRect(index);
+            const QRect from=slide.state()==QAbstractAnimation::Running?slide.currentValue().toRect():previous;
+            previous=target;
+            if (isVisible() && animateUi() && from.isValid() && target.isValid()) animateTo(slide,from,target);
+            else {slide.stop();update();}
+        });
     }
 protected:
     QSize tabSizeHint(int index) const override {
@@ -236,20 +324,22 @@ protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        const QRect selection=slide.state()==QAbstractAnimation::Running?slide.currentValue().toRect():tabRect(currentIndex());
+        if (selection.isValid()) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(QRectF(selection).adjusted(1,0,-1,0),15,15);
+        }
         for (int index=0; index<count(); ++index) {
             const auto bounds=tabRect(index);
-            const bool selected=index==currentIndex();
-            if (selected) {
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(fill);
-                painter.drawRoundedRect(QRectF(bounds).adjusted(1,0,-1,0),15,15);
-            }
-            painter.setPen(selected?ink:muted);
+            painter.setPen(selection.contains(bounds.center())?ink:muted);
             painter.drawText(bounds,Qt::AlignCenter,tabText(index));
         }
     }
 private:
     QColor fill, ink, muted;
+    QVariantAnimation slide;
+    QRect previous;
 };
 
 class RoundedCombo final : public QComboBox {
@@ -368,13 +458,24 @@ public:
         name->style()->unpolish(name);
         name->style()->polish(name);
         name->update();
+        update();
     }
 protected:
+    void enterEvent(QEnterEvent *event) override {
+        QWidget::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent *event) override {
+        QWidget::leaveEvent(event);
+        update();
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const bool selected=choice->isChecked();
-        painter.setPen(QPen(selected?accent:border,1));
+        const auto outline=selected?accent:border;
+        const bool highlight=choice->isEnabled() && underMouse();
+        painter.setPen(QPen(highlight?outline.lighter(135):outline,1));
         painter.setBrush(palette().color(selected?QPalette::AlternateBase:QPalette::Base));
         painter.drawRoundedRect(QRectF(rect()).adjusted(.5,.5,-.5,-.5),12,12);
     }
@@ -441,8 +542,8 @@ public:
         addPage(dnsPage(),QStringLiteral("DNS"));
         addPage(settingsPage(),QStringLiteral("Settings"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
-            pages->setCurrentIndex(index);
-            pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
+            slidePage(index);
+            fadeText(pageTitle,index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):
                 index==3?QStringLiteral("Settings"):QStringLiteral("Mustela VPN"));
             if (index==1) refreshRegions();
@@ -475,6 +576,11 @@ public:
             updateTimer->start();
             QTimer::singleShot(15000,this,[this]{autoUpdateTick();});
         }
+        clock.setInterval(1000);
+        connect(&clock,&QTimer::timeout,this,[this]{renderDuration();});
+        reconnect.setSingleShot(true);
+        reconnect.setInterval(250);
+        connect(&reconnect,&QTimer::timeout,this,[this]{refreshConnection();});
         render();
     }
     ~Window() override {
@@ -498,16 +604,33 @@ public:
             })) return false;
         }
         if (tabs->tabText(3)!=QStringLiteral("Settings") ||
-                !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup)) return false;
+                !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup) ||
+                torSetup->accessibleName()!=QStringLiteral("Use Tor in app")) return false;
         for (auto *button : settingsPage->findChildren<QAbstractButton *>()) {
-            if (!button->isCheckable() || button->isChecked()) continue;
+            if (!button->isCheckable()) continue;
+            const bool enabled=button->isEnabled();
+            button->setEnabled(true);
+            button->setAttribute(Qt::WA_UnderMouse,false);
             const auto picture=button->grab().toImage();
             const auto scale=picture.devicePixelRatio();
             if (picture.isNull() || picture.pixelColor(qRound(14*scale),qRound(14*scale))==
                     picture.pixelColor(qRound(34*scale),qRound(14*scale))) {
-                qCritical()<<"An unchecked Settings switch was not visible";
+                qCritical()<<"A Settings switch was not visible";
                 return false;
             }
+            button->setAttribute(Qt::WA_UnderMouse,true);
+            if (button->grab().toImage()==picture) {
+                qCritical()<<"A Settings switch did not highlight on hover";
+                return false;
+            }
+            button->setEnabled(false);
+            const auto disabled=button->grab().toImage();
+            button->setAttribute(Qt::WA_UnderMouse,false);
+            if (button->grab().toImage()!=disabled) {
+                qCritical()<<"A disabled Settings switch reacted to hover";
+                return false;
+            }
+            button->setEnabled(enabled);
         }
         // Include the Proton setup panel and the missing-profile state in the layout check.
         latest.insert(QStringLiteral("proton"), QJsonObject{{"state","needs_setup"}});
@@ -519,13 +642,17 @@ public:
         vpnState=QStringLiteral("connected");
         render();
         for (auto *card : dnsChoices) {
-            if (card->choice->isEnabled()) return false;
+            if (!card->choice->isEnabled()) return false;
         }
-        if (dnsMode->isEnabled() || dnsFallback->isEnabled() ||
+        if (!dnsMode->isEnabled() || !dnsFallback->isEnabled() ||
                 !offlineLock->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
         dnsSetup=DnsSetup::Confirmed;
+        connectedBase=3723;
+        connectedClock.start();
         render();
-        if (stateLabel->text()!=QStringLiteral("Connected")) return false;
+        if (stateLabel->text()!=QStringLiteral("Connected") || durationLabel->isHidden() ||
+                durationLabel->text()!=QStringLiteral("Connected for 01:02:03")) return false;
+        connectedClock.invalidate();
         dnsSetup=DnsSetup::Failed;
         render();
         if (stateLabel->text()!=QStringLiteral("VPN active") ||
@@ -558,6 +685,10 @@ public:
         intent=Intent::Connect;
         render();
         if (power->property("phase").toString()!=QStringLiteral("connecting")) return false;
+        for (int index=1;index<pages->count();++index) {
+            auto *effect=qobject_cast<QGraphicsOpacityEffect *>(pages->widget(index)->graphicsEffect());
+            if (!effect || !effect->isEnabled() || effect->opacity()>=1.0) return false;
+        }
         operationBusy=true;
         render();
         if (!power->isEnabled() || power->accessibleName()!=QStringLiteral("Cancel connection")) return false;
@@ -568,6 +699,9 @@ public:
         operationBusy=false;
         intent=Intent::None;
         render();
+        for (int index=1;index<pages->count();++index) {
+            if (pages->widget(index)->graphicsEffect()->isEnabled()) return false;
+        }
         // Exercise each fixed-size page, including encrypted DNS options and the error banner.
         for(bool warning : {false,true}) {
             noticeText->setText(QStringLiteral("A connection error appears here. Full details are available in the log."));
@@ -619,12 +753,20 @@ public:
         // The paint path must provide an outline even for an unselected DNS card.
         dnsChoices.value(QStringLiteral("quad9"))->choice->setChecked(true);
         for (const auto &id : {QStringLiteral("quad9"),QStringLiteral("adguard"),QStringLiteral("default")}) {
-            auto *button=dnsChoices.value(id)->choice;
-            if (button->isChecked()) continue;
-            const auto outline=button->parentWidget()->grab().toImage();
+            auto *card=dnsChoices.value(id);
+            if (card->choice->isChecked()) continue;
+            card->setAttribute(Qt::WA_UnderMouse,false);
+            const auto outline=card->grab().toImage();
             if (outline.isNull()) return false;
             const auto x=outline.width()/2;
-            if (outline.pixelColor(x,0)==outline.pixelColor(x,qRound(outline.devicePixelRatio()))) return false;
+            const auto border=outline.pixelColor(x,0);
+            if (border==outline.pixelColor(x,qRound(outline.devicePixelRatio()))) return false;
+            card->setAttribute(Qt::WA_UnderMouse,true);
+            if (card->grab().toImage().pixelColor(x,0)==border) return false;
+            card->choice->setEnabled(false);
+            if (card->grab().toImage().pixelColor(x,0)!=border) return false;
+            card->choice->setEnabled(true);
+            card->setAttribute(Qt::WA_UnderMouse,false);
         }
         qInfo()<<"Fixed-window page layout smoke passed"; return true;
     }
@@ -655,11 +797,31 @@ protected:
                 dragging=true;
                 manualDrag=!nativeMove;
                 if (auto *button=qobject_cast<QAbstractButton *>(dragWidget.data())) button->setDown(false);
+                if (nativeMove) {
+                    // Wayland can consume the release during a compositor move.
+                    // Clear our drag state and reset Qt's pressed control now.
+                    auto pressed=dragWidget;
+                    dragWidget.clear();
+                    deferredCombo.clear();
+                    dragging=false;
+                    if (pressed) {
+                        QMouseEvent release(QEvent::MouseButtonRelease,QPointF(-1,-1),
+                            mouse->globalPosition(),Qt::LeftButton,Qt::NoButton,mouse->modifiers());
+                        QApplication::sendEvent(pressed,&release);
+                    }
+                    return true;
+                }
             }
             if (!dragging) break;
             if (manualDrag) move(position-dragOffset);
             return true;
         }
+        case QEvent::UngrabMouse:
+        case QEvent::WindowDeactivate:
+            dragWidget.clear();
+            deferredCombo.clear();
+            dragging=false;
+            break;
         case QEvent::MouseButtonRelease: {
             const auto *mouse=static_cast<QMouseEvent *>(event);
             if (mouse->button()!=Qt::LeftButton) break;
@@ -697,7 +859,15 @@ private:
     DnsSetup dnsSetup=DnsSetup::Pending;
     quint64 generation=0;
     Intent intent=Intent::None;
-    QTimer timer;
+    QTimer timer, clock, reconnect;
+    QElapsedTimer connectedClock;
+    qint64 connectedBase=0;
+    QVariantAnimation pageMotion;
+    QPointer<QWidget> movingPage;
+    QString activeProvider, activeOptions;
+    bool restartAfterDisconnect=false;
+    QLabel *durationLabel=nullptr;
+    QPointer<QDialog> logDialog;
     QElapsedTimer updateChecked;
     QPushButton *updates=nullptr;
     QPointer<QWidget> dragWidget;
@@ -715,7 +885,7 @@ private:
         progress->setWindowModality(Qt::WindowModal);
         progress->setWindowFlag(Qt::WindowCloseButtonHint,false);
         progress->show();
-        background([release]{return invoke(QStringLiteral("download_update"),release);},[this,progress](const QJsonObject &reply){
+        background([release]{return invoke(QStringLiteral("download_update"),release,QStringLiteral("windows"));},[this,progress](const QJsonObject &reply){
             progress->deleteLater();
             updating=false;
             const auto path=QDir::toNativeSeparators(reply.value(QStringLiteral("path")).toString());
@@ -723,9 +893,12 @@ private:
                 error(reply.value(QStringLiteral("message")).toString(QStringLiteral("The update could not be downloaded.")));
                 return;
             }
+            const auto installer=QDir(QString::fromStdString(diagnostics::dataDirectory()))
+                .filePath(QFileInfo(path).fileName());
+            if (!saveUpdate(path,installer)) return;
             // ShellExecute shows the administrator prompt the installer needs;
             // CreateProcess would refuse an executable that requires elevation.
-            const auto result=reinterpret_cast<quintptr>(ShellExecuteW(nullptr,L"open",reinterpret_cast<LPCWSTR>(path.utf16()),
+            const auto result=reinterpret_cast<quintptr>(ShellExecuteW(nullptr,L"open",reinterpret_cast<LPCWSTR>(installer.utf16()),
                 L"/SILENT",nullptr,SW_SHOWNORMAL));
             if (result<=32) {
                 error(QStringLiteral("The update was downloaded but not started. Approve the administrator prompt to install it."));
@@ -818,13 +991,117 @@ private:
         return file.open(QIODevice::WriteOnly) && file.write(content)==content.size() && file.commit();
     }
 #endif
+    void slidePage(int index) {
+        const int previous=pages->currentIndex();
+        if (previous==index) return;
+        pageMotion.stop();
+        pageMotion.disconnect(this);
+        if (movingPage) movingPage->move(pages->contentsRect().topLeft());
+        pages->setCurrentIndex(index);
+        if (!isVisible() || !animateUi()) return;
+        movingPage=pages->currentWidget();
+        const auto origin=pages->contentsRect().topLeft();
+        pageMotion.setDuration(145);
+        pageMotion.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&pageMotion,&QVariantAnimation::valueChanged,this,[this,origin](const QVariant &value) {
+            if (movingPage) movingPage->move(origin+QPoint(value.toInt(),0));
+        });
+        animateTo(pageMotion,index>previous?15:-15,0);
+    }
+    void fadeText(QLabel *target, const QString &value) {
+        if (target->text()==value) return;
+        target->setText(value);
+        if (!target->isVisible() || !animateUi()) return;
+        auto *effect=qobject_cast<QGraphicsOpacityEffect *>(target->graphicsEffect());
+        if (!effect) {
+            effect=new QGraphicsOpacityEffect(target);
+            target->setGraphicsEffect(effect);
+        }
+        auto *animation=effect->findChild<QVariantAnimation *>();
+        if (!animation) {
+            animation=new QVariantAnimation(effect);
+            animation->setDuration(145);
+            connect(animation,&QVariantAnimation::valueChanged,effect,[effect](const QVariant &opacity) {
+                effect->setOpacity(opacity.toReal());
+            });
+        }
+        animateTo(*animation,0.45,1.0);
+    }
+    void revealRow(QLabel *row, bool visible) {
+        auto *motion=row->findChild<QVariantAnimation *>(QStringLiteral("revealRow"));
+        if (!animateUi() || !row->parentWidget()->isVisible()) {
+            if (motion) motion->stop();
+            row->setMaximumHeight(QWIDGETSIZE_MAX);
+            row->setProperty("revealed",visible);
+            row->setVisible(visible);
+            return;
+        }
+        if (row->property("revealed").isValid() && row->property("revealed").toBool()==visible) return;
+        row->setProperty("revealed",visible);
+        if (!motion) {
+            motion=new QVariantAnimation(row);
+            motion->setObjectName(QStringLiteral("revealRow"));
+            motion->setEasingCurve(QEasingCurve::OutCubic);
+            motion->setDuration(145);
+            connect(motion,&QVariantAnimation::valueChanged,row,[row](const QVariant &height) {
+                row->setMaximumHeight(height.toInt());
+            });
+            connect(motion,&QVariantAnimation::finished,row,[row] {
+                row->setVisible(row->property("revealed").toBool());
+                row->setMaximumHeight(QWIDGETSIZE_MAX);
+            });
+        }
+        const auto height=row->isHidden()?0:row->height();
+        if (visible && row->isHidden()) {row->setMaximumHeight(0);row->show();}
+        if (height || visible) animateTo(*motion,height,visible?row->sizeHint().height():0);
+    }
+    void fadeSettings(bool dimmed) {
+        for (int index=1;index<pages->count();++index) {
+            auto *page=pages->widget(index);
+            auto *effect=qobject_cast<QGraphicsOpacityEffect *>(page->graphicsEffect());
+            if (!effect && !dimmed) continue;
+            if (!effect) {
+                effect=new QGraphicsOpacityEffect(page);
+                effect->setOpacity(1.0);
+                page->setGraphicsEffect(effect);
+                auto *motion=new QVariantAnimation(effect);
+                motion->setDuration(155);
+                motion->setEasingCurve(QEasingCurve::OutCubic);
+                connect(motion,&QVariantAnimation::valueChanged,effect,[effect](const QVariant &value) {
+                    effect->setOpacity(value.toReal());
+                });
+                connect(motion,&QVariantAnimation::finished,effect,[effect] {
+                    effect->setEnabled(effect->opacity()<1.0);
+                });
+            }
+            if (effect->property("dimmed").toBool()==dimmed) continue;
+            effect->setProperty("dimmed",dimmed);
+            const qreal opacity=dimmed?0.55:1.0;
+            auto *motion=effect->findChild<QVariantAnimation *>();
+            if (page->isVisible() && animateUi()) {
+                effect->setEnabled(true);
+                animateTo(*motion,effect->opacity(),opacity);
+            } else {
+                motion->stop();
+                effect->setOpacity(opacity);
+                effect->setEnabled(dimmed);
+            }
+        }
+    }
+    void renderDuration() {
+        if (!durationLabel || !connectedClock.isValid()) return;
+        const qint64 seconds=connectedBase+connectedClock.elapsed()/1000;
+        const auto elapsed=QStringLiteral("%1:%2:%3").arg(seconds/3600,2,10,QLatin1Char('0'))
+            .arg(seconds/60%60,2,10,QLatin1Char('0')).arg(seconds%60,2,10,QLatin1Char('0'));
+        if (!durationLabel->isHidden()) durationLabel->setText(QStringLiteral("Connected for %1").arg(elapsed));
+    }
     QWidget *connectionPage() {
         auto *page=new QWidget; auto *box=new QVBoxLayout(page); box->setContentsMargins(0,12,0,0); box->setSpacing(14);
         auto *cardBox=new QVBoxLayout;
         cardBox->setContentsMargins(12,8,12,8);
         cardBox->setSpacing(6);
         cardBox->addStretch();
-        power=new QPushButton; power->setObjectName(QStringLiteral("power")); power->setFixedSize(108,108);
+        power=new PowerButton; power->setObjectName(QStringLiteral("power")); power->setFixedSize(108,108);
         power->setIconSize({46,46}); power->setCursor(Qt::PointingHandCursor); cardBox->addWidget(power,0,Qt::AlignHCenter);
         connect(power,&QPushButton::clicked,this,[this]{toggleVpn();});
         power->setContextMenuPolicy(Qt::ActionsContextMenu);
@@ -835,6 +1112,9 @@ private:
         stateLabel=label(QStringLiteral("Checking…"),"state"); cardBox->addWidget(stateLabel,0,Qt::AlignHCenter);
         endpoint=label({},"muted"); cardBox->addWidget(endpoint,0,Qt::AlignHCenter);
         location=label({},"muted"); location->hide(); cardBox->addWidget(location,0,Qt::AlignHCenter);
+        durationLabel=label({},"muted"); durationLabel->hide();
+        durationLabel->setToolTip(QStringLiteral("Time since the current VPN tunnel connected."));
+        cardBox->addWidget(durationLabel,0,Qt::AlignHCenter);
         profileNotice=label(QStringLiteral("WireGuard Profile Missing"),"profileNotice");
         profileNotice->hide();
         cardBox->addWidget(profileNotice,0,Qt::AlignHCenter);
@@ -883,11 +1163,11 @@ private:
         region->setCurrentIndex(qMax(0,region->findData(settings.value(QStringLiteral("region")))));
         protocol->setCurrentIndex(qMax(0,protocol->findData(settings.value(QStringLiteral("riseupProtocol")))));
         connect(region,&QComboBox::currentIndexChanged,this,[this]{
-            settings.setValue(QStringLiteral("region"),region->currentData()); render();
+            settings.setValue(QStringLiteral("region"),region->currentData()); render(); queueRefresh();
         });
         connect(protocol,&QComboBox::currentIndexChanged,this,[this]{
             settings.setValue(QStringLiteral("riseupProtocol"),protocol->currentData());
-            refreshRegions(); render();
+            refreshRegions(); render(); queueRefresh();
         });
         auto *warpOptions=new QWidget;
         rows=settingsLayout(warpOptions);
@@ -895,7 +1175,7 @@ private:
         warpProtocol->addItems({QStringLiteral("WireGuard"),QStringLiteral("MASQUE")});
         warpProtocol->setCurrentIndex(settings.value(QStringLiteral("warpMasque"),false).toBool()?1:0);
         connect(warpProtocol,&QComboBox::currentIndexChanged,this,[this](int index){
-            settings.setValue(QStringLiteral("warpMasque"),index==1); render();
+            settings.setValue(QStringLiteral("warpMasque"),index==1); render(); queueRefresh();
         });
         vpnOptions->addWidget(warpOptions);
         auto *protonOptions=new QWidget;
@@ -945,8 +1225,8 @@ private:
             if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
             run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
         });
-        torSetup=addToggle(QStringLiteral("Use Tor for setup"),
-            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. When off, Mustela VPN makes those setup requests directly."),true);
+        torSetup=addToggle(QStringLiteral("Use Tor in app"),
+            QStringLiteral("Use Tor for provider setup while the kill switch blocks traffic. Updates use the VPN when connected or a scoped HTTPS exception when blocked."),true);
         connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
             torSetup->setChecked(!enabled);
             run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});
@@ -999,6 +1279,51 @@ private:
         return page;
     }
 
+    bool saveUpdate(const QString &source, const QString &destination) {
+        QFile file(source);
+        QSaveFile output(destination);
+        if (file.open(QIODevice::ReadOnly) && output.open(QIODevice::WriteOnly)) {
+            bool complete=true;
+            while (!file.atEnd()) {
+                const auto block=file.read(256*1024);
+                if (block.isEmpty() || output.write(block)!=block.size()) {complete=false;break;}
+            }
+            if (complete && file.error()==QFile::NoError && output.commit()) return true;
+        }
+        error(QStringLiteral("Could not save the update to %1.").arg(destination));
+        return false;
+    }
+#ifndef _WIN32
+    void downloadAppImage(const QString &release) {
+        const auto filename=QStringLiteral("MustelaVPN-%1-x86_64.AppImage").arg(release);
+        const auto destination=QFileDialog::getSaveFileName(this,QStringLiteral("Save Mustela VPN update"),
+            QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath(filename),
+            QStringLiteral("AppImage (*.AppImage)"));
+        if (destination.isEmpty()) return;
+        if (!appImage().isEmpty() && QFileInfo(destination).canonicalFilePath()==QFileInfo(appImage()).canonicalFilePath()) {
+            error(QStringLiteral("Choose a new path for the update. Your package manager controls the installed AppImage."));
+            return;
+        }
+        updates->setEnabled(false);
+        updates->setText(QStringLiteral("Downloading…"));
+        background([release]{return invoke(QStringLiteral("download_update"),release,QStringLiteral("appimage"));},
+            [this,destination](const QJsonObject &reply) {
+                updates->setEnabled(true);
+                updates->setText(QStringLiteral("Check for updates"));
+                if (!reply.value(QStringLiteral("ok")).toBool()) {
+                    error(reply.value(QStringLiteral("message")).toString());
+                    return;
+                }
+                if (!saveUpdate(reply.value(QStringLiteral("path")).toString(),destination)) return;
+                if (!QFile::setPermissions(destination,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner)) {
+                    error(QStringLiteral("The update was saved but could not be marked executable."));
+                    return;
+                }
+                prompt(this,QStringLiteral("Update downloaded"),
+                    QStringLiteral("Open the new AppImage to update the system service.\n\n%1").arg(destination));
+            });
+    }
+#endif
     void autoUpdateTick() {
 #ifdef _WIN32
         if (updating) return;
@@ -1016,7 +1341,7 @@ private:
             const auto release=reply.value(QStringLiteral("mustela")).toString();
             const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
             if (!tag.match(release).hasMatch()) {
-                if (manual) error(QStringLiteral("The release check is unavailable."));
+                if (manual) error(reply.value(QStringLiteral("message")).toString(QStringLiteral("The release check is unavailable.")));
                 return;
             }
             if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
@@ -1036,12 +1361,10 @@ private:
             installUpdate(release);
 #else
             if (manual) {
-                QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY
-                    "/releases/tag/")+release));
-            } else {
-                updates->setText(QStringLiteral("Update available"));
-                updates->setToolTip(QStringLiteral("Open the release page or update through your package manager."));
-            }
+                if (prompt(this,QStringLiteral("Update available"),
+                    QStringLiteral("Download Mustela VPN %1? You can open the new AppImage or add it to your package manager.").arg(release.mid(1)),
+                    QStringLiteral("Download"))) downloadAppImage(release);
+            } else updates->setText(QStringLiteral("Update available"));
 #endif
         });
     }
@@ -1094,11 +1417,11 @@ private:
         dnsMode->setCurrentIndex(qMax(0,dnsMode->findData(settings.value(QStringLiteral("dnsMode"),QStringLiteral("h3")))));
         connect(dnsMode,&QComboBox::currentIndexChanged,this,[this]{
             settings.setValue(QStringLiteral("dnsMode"),dnsMode->currentData());
-            render();
+            render(); queueRefresh();
         });
         connect(dnsFallback,&QAbstractButton::toggled,this,[this](bool enabled){
             settings.setValue(QStringLiteral("dnsFallback"),enabled);
-            render();
+            render(); queueRefresh();
         });
         return page;
     }
@@ -1111,11 +1434,25 @@ private:
     bool customDns() const { return dnsProvider==QStringLiteral("quad9") || dnsProvider==QStringLiteral("adguard"); }
     bool active(const QString &state) const { return state==QStringLiteral("connected") || state==QStringLiteral("connecting") || state==QStringLiteral("disconnecting"); }
     bool canEditDns() const {
-        if (!initialized || operationBusy || intent!=Intent::None || active(vpnState)) return false;
-        for (auto it=vpnCards.cbegin(); it!=vpnCards.cend(); ++it) {
-            if (active(latest.value(it.key()).toObject().value(QStringLiteral("state")).toString())) return false;
+        return initialized && !operationBusy && intent==Intent::None && !activeTransition();
+    }
+    void queueRefresh() {
+        if (vpnState==QStringLiteral("connected") && !activeProvider.isEmpty()) reconnect.start();
+    }
+    void refreshConnection() {
+        if (operationBusy || choosingProfile || vpnState!=QStringLiteral("connected") || activeProvider.isEmpty()) return;
+        if (selectedProvider==activeProvider && connectionOptions()==activeOptions) return;
+        if (selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) {
+            selectProvider(activeProvider);
+            return;
         }
-        return true;
+        if (selectedProvider==QStringLiteral("proton") &&
+            latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString()==QStringLiteral("needs_setup")) {
+            error(QStringLiteral("Import a Proton WireGuard profile to switch providers."));
+            return;
+        }
+        restartAfterDisconnect=true;
+        requestVpn(true);
     }
     bool dnsMatchesSelection() const {
         return dnsState.value(QStringLiteral("selected")).toBool() &&
@@ -1135,14 +1472,17 @@ private:
     void selectProvider(const QString &id) {
         auto *card=vpnCards.value(id);
         if (!card) return;
+        const bool changed=selectedProvider!=id;
         selectedProvider=id;
         settings.setValue(QStringLiteral("provider"),id);
         card->choice->setChecked(true);
         vpnOptions->setCurrentIndex(id==QStringLiteral("proton")?2:usingWireGuard()?1:0);
         if (initialized) {
             if (id==QStringLiteral("riseup")) refreshRegions();
-            vpnState=latest.value(id).toObject().value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
+            if (activeProvider.isEmpty())
+                vpnState=latest.value(id).toObject().value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
             render();
+            if (changed) queueRefresh();
         }
     }
     void render() {
@@ -1152,6 +1492,8 @@ private:
         if (intent==Intent::Disconnect && display!=QStringLiteral("disconnected")) display=QStringLiteral("disconnecting");
         const bool online=vpnState==QStringLiteral("connected") && intent!=Intent::Disconnect;
         const bool engaged=active(vpnState) || intent!=Intent::None;
+        const bool changing=activeTransition() || intent!=Intent::None || enrollingWarp || restartAfterDisconnect;
+        fadeSettings(changing);
         const bool ready=initialized && vpnState!=QStringLiteral("unknown") && vpnState!=QStringLiteral("unavailable");
         QString text=enrollingWarp?QStringLiteral("Registering WARP…"):
             display==QStringLiteral("connected")?(dnsSetup==DnsSetup::Failed?QStringLiteral("VPN active"):
@@ -1161,8 +1503,12 @@ private:
             (display==QStringLiteral("disconnected") || display==QStringLiteral("needs_setup"))?
                 (firewallArmed?QStringLiteral("Traffic blocked"):QStringLiteral("Disconnected")):
             display==QStringLiteral("unavailable")?QStringLiteral("Service unavailable"):initialized?QStringLiteral("Status unavailable"):QStringLiteral("Checking…");
+        if (restartAfterDisconnect) text=QStringLiteral("Reconnecting…");
         if (cancelling) text=QStringLiteral("Cancelling…");
-        stateLabel->setText(text);
+        fadeText(stateLabel,text);
+        revealRow(durationLabel,online && connectedClock.isValid());
+        if (online && connectedClock.isValid()) {if (!clock.isActive()) clock.start();renderDuration();}
+        else clock.stop();
         stateLabel->setToolTip(online && dnsSetup==DnsSetup::Failed && systemOwnsDns()?
             QStringLiteral("The system resolver owns the default DNS route."):QString());
         const bool protonMissing=selectedProvider==QStringLiteral("proton") && display==QStringLiteral("needs_setup");
@@ -1181,24 +1527,24 @@ private:
         const bool canCancel=operationBusy && (intent==Intent::Connect || enrollingWarp) && !cancelling;
         power->setEnabled(canCancel || (!operationBusy && ready && display!=QStringLiteral("disconnecting")));
         offlineLock->setEnabled(initialized && !operationBusy && intent==Intent::None && (online || !engaged));
-        torSetup->setEnabled(initialized && !operationBusy && intent==Intent::None && !engaged);
+        torSetup->setEnabled(initialized && !operationBusy && intent==Intent::None);
         power->setAccessibleName(canCancel?QStringLiteral("Cancel connection"):
             engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
         wireguardSetupAction->setVisible(selectedProvider==QStringLiteral("warp") && ready && !engaged);
-        protonImport->setEnabled(!operationBusy && !engaged && !choosingProfile);
+        protonImport->setEnabled(!operationBusy && !activeTransition() && !choosingProfile);
         const auto protonState=latest.value(QStringLiteral("proton")).toObject().value(QStringLiteral("state")).toString();
         const bool protonReady=protonState==QStringLiteral("disconnected") || active(protonState);
         protonInstructions->setText(protonReady?QStringLiteral("Generate a new profile to change Proton servers."):
             QStringLiteral(MUSTELA_PROTON_HINT));
         protonImport->setText(protonReady?QStringLiteral("Replace profile…"):QStringLiteral("Import profile…"));
         wireguardSetupAction->setEnabled(!operationBusy && !choosingProfile);
-        warpProtocol->setEnabled(!operationBusy && !engaged);
-        region->setEnabled(!operationBusy && !engaged && region->count()>1 && regionsProtocol==protocol->currentData().toString());
-        protocol->setEnabled(!operationBusy && !engaged);
+        warpProtocol->setEnabled(!operationBusy && !activeTransition());
+        region->setEnabled(!operationBusy && !activeTransition() && region->count()>1 && regionsProtocol==protocol->currentData().toString());
+        protocol->setEnabled(!operationBusy && !activeTransition());
         for (auto *card : vpnCards) {
-            card->choice->setEnabled(!operationBusy && !engaged);
-            card->setDimmed(engaged);
+            card->choice->setEnabled(!operationBusy && !activeTransition());
+            card->setDimmed(!changing && !card->choice->isEnabled());
         }
         const bool systemRoute=systemOwnsDns();
         const bool dnsOn=!systemRoute && dnsState.value(QStringLiteral("running")).toBool() && dnsState.value(QStringLiteral("selected")).toBool();
@@ -1207,7 +1553,7 @@ private:
         dnsFallback->setEnabled(editable);
         for (auto *card : dnsChoices) {
             card->choice->setEnabled(editable);
-            card->setDimmed(!editable);
+            card->setDimmed(!changing && !editable);
         }
         dnsMode->setEnabled(editable && customDns());
         const auto mode=dnsState.value(QStringLiteral("mode")).toString();
@@ -1215,11 +1561,12 @@ private:
             mode.startsWith(QStringLiteral("quad9-"))?QStringLiteral("Quad9"):QStringLiteral("Encrypted DNS")):
             defaultDns() && online && !systemRoute?QStringLiteral("VPN Default"):QStringLiteral("System DNS");
         const auto preferredDns=dnsChoices.value(dnsProvider)->choice->accessibleName();
-        endpoint->setText(QStringLiteral("%1 • %2").arg(providerTitle(),preferredDns));
+        const auto shownProvider=online && !activeProvider.isEmpty() ? vpnCards.value(activeProvider)->choice->accessibleName() : providerTitle();
+        fadeText(endpoint,QStringLiteral("%1 • %2").arg(shownProvider,preferredDns));
         const auto place=online?connectedLocation():QString();
-        location->setText(place);
+        if (!place.isEmpty()) fadeText(location,place);
+        revealRow(location,!place.isEmpty());
         location->setToolTip(QStringLiteral("Where your traffic leaves the VPN"));
-        location->setVisible(!place.isEmpty());
         endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the VPN provider."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
@@ -1230,14 +1577,15 @@ private:
     // Riseup reports its gateway's city; WireGuard and MASQUE report the exit
     // country and the Cloudflare data center seen by the egress check.
     QString connectedLocation() const {
-        const auto state=latest.value(selectedProvider).toObject();
+        const auto provider=activeProvider.isEmpty()?selectedProvider:activeProvider;
+        const auto state=latest.value(provider).toObject();
         const auto city=state.value(QStringLiteral("city")).toString();
         if (!city.isEmpty()) return QStringLiteral("Location: %1").arg(city);
         const auto code=state.value(QStringLiteral("country")).toString();
         const auto territory=code.isEmpty()?QLocale::AnyTerritory:QLocale::codeToTerritory(code);
         const auto country=territory==QLocale::AnyTerritory?code:QLocale::territoryToString(territory);
         const auto colo=state.value(QStringLiteral("colo")).toString();
-        if (selectedProvider==QStringLiteral("warp") && !colo.isEmpty())
+        if (provider==QStringLiteral("warp") && !colo.isEmpty())
             return country.isEmpty()?QStringLiteral("Location: Cloudflare %1").arg(colo):
                 QStringLiteral("Location: %1 · Cloudflare %2").arg(country,colo);
         return country.isEmpty()?QString():QStringLiteral("Location: %1").arg(country);
@@ -1259,14 +1607,34 @@ private:
         dnsProvider=id;
         settings.setValue(QStringLiteral("dnsProfile"),id);
         dnsChoices.value(id)->choice->setChecked(true);
-        render();
+        render(); queueRefresh();
     }
     void selectDns(const QString &id) {
         if (!canEditDns()) return;
         if (id!=dnsProvider) commitDns(id);
     }
     void openLogs() {
-        if(logPath.isEmpty() || !QDesktopServices::openUrl(QUrl::fromLocalFile(logPath))) error(QStringLiteral("Unable to open log file."));
+        if (logDialog) {logDialog->raise();logDialog->activateWindow();return;}
+        QFile file(logPath);
+        if (logPath.isEmpty() || !file.open(QIODevice::ReadOnly)) {
+            error(QStringLiteral("Could not read the application log: %1").arg(file.errorString()));
+            return;
+        }
+        constexpr qint64 tail=256*1024;
+        if (file.size()>tail && file.seek(file.size()-tail)) file.readLine();
+        auto *dialog=new QDialog(this);
+        logDialog=dialog;
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(QStringLiteral("Mustela VPN logs"));
+        dialog->resize(720,440);
+        auto *box=new QVBoxLayout(dialog);
+        auto *contents=new QPlainTextEdit(dialog);
+        contents->setReadOnly(true);
+        contents->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+        contents->setPlainText(QString::fromUtf8(file.read(tail)));
+        contents->moveCursor(QTextCursor::End);
+        box->addWidget(contents);
+        dialog->show();
     }
     template <typename Work, typename Done>
     void background(Work work, Done done) {
@@ -1335,7 +1703,23 @@ private:
                     }
                 }
             }
-            const auto next=reply.value(selectedProvider).toObject().value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
+            QString connected;
+            for (auto it=vpnCards.cbegin(); it!=vpnCards.cend(); ++it) {
+                if (reply.value(it.key()).toObject().value(QStringLiteral("state")).toString()==QStringLiteral("connected")) {
+                    connected=it.key(); break;
+                }
+            }
+            if (connected!=activeProvider) {
+                activeProvider=connected;
+                activeOptions=connectionOptions();
+            }
+            const auto provider=activeProvider.isEmpty()?selectedProvider:activeProvider;
+            const auto snapshot=reply.value(provider).toObject();
+            const auto next=snapshot.value(QStringLiteral("state")).toString(QStringLiteral("unknown"));
+            if (next==QStringLiteral("connected")) {
+                connectedBase=snapshot.value(QStringLiteral("connected_seconds")).toInteger();
+                connectedClock.start();
+            } else connectedClock.invalidate();
             const bool firstOnlineSnapshot=next==QStringLiteral("connected") && vpnState!=next;
             initialized=true;
             if(next!=vpnState) qInfo().noquote()<<"VPN state:"<<selectedProvider<<next<<reply.value(selectedProvider).toObject().value(QStringLiteral("message")).toString();
@@ -1367,7 +1751,7 @@ private:
         render();
         QElapsedTimer elapsed;
         elapsed.start();
-        background([action,a,b]{return invoke(action,a,b);},[this,action,a,elapsed](const QJsonObject &reply){
+        background([action,a,b]{return invoke(action,a,b);},[this,action,a,b,elapsed](const QJsonObject &reply){
             operationBusy=false; ++generation;
             if(action.startsWith(QStringLiteral("warp_enroll"))) enrollingWarp=false;
             const auto message=reply.value(QStringLiteral("message")).toString();
@@ -1386,6 +1770,7 @@ private:
             if(!reply.value(QStringLiteral("ok")).toBool()) {
                 qWarning().noquote()<<action<<"failed after"<<elapsed.elapsed()<<"ms";
                 intent=Intent::None;
+                restartAfterDisconnect=false;
                 error(action+QStringLiteral(": ")+message);
             }
             else {
@@ -1400,25 +1785,46 @@ private:
                     firewallArmed=offlineLock->isChecked();
                     intent=Intent::None;
                     vpnState=QStringLiteral("connected");
+                    activeProvider=a;
+                    activeOptions=b;
+                    connectedBase=0;
+                    connectedClock.start();
                     if(!dnsError.isEmpty()) error(dnsError);
                 }
                 if(action==QStringLiteral("disconnect")) {
                     intent=Intent::None;
                     vpnState=QStringLiteral("disconnected");
-                    latest.insert(selectedProvider,QJsonObject{{"state",vpnState}});
+                    latest.insert(a,QJsonObject{{"state",vpnState}});
+                    activeProvider.clear();
+                    connectedClock.invalidate();
                     firewallArmed=offlineLock->isChecked();
+                    if (std::exchange(restartAfterDisconnect,false)) {
+                        if (selectedProvider==QStringLiteral("warp") && !usingMasque() &&
+                            latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString()==QStringLiteral("needs_setup")) {
+                            enrollingWarp=true;
+                            run(QStringLiteral("warp_enroll"),{},{});
+                        } else requestVpn(false);
+                        return;
+                    }
                 }
+            }
+            if (action==QStringLiteral("wireguard_import") && reply.value(QStringLiteral("ok")).toBool() &&
+                    !activeProvider.isEmpty()) {
+                activeOptions.clear();
+                if (a!=activeProvider) latest.insert(a,QJsonObject{{"state","disconnected"}});
+                queueRefresh();
             }
             render(); poll();
         });
     }
     void chooseWireGuardProfile() {
-        if(operationBusy || choosingProfile || !usingWireGuard() || active(vpnState)) return;
+        if(operationBusy || choosingProfile || !usingWireGuard() || activeTransition()) return;
         choosingProfile=true;
+        const auto provider=selectedProvider;
         const auto path=QFileDialog::getOpenFileName(this,providerTitle()+QStringLiteral(" setup"),
             {},QStringLiteral("WireGuard profiles (*.conf)"));
         choosingProfile=false;
-        if(!path.isEmpty()) run(QStringLiteral("wireguard_import"),selectedProvider,path);
+        if(!path.isEmpty()) run(QStringLiteral("wireguard_import"),provider,path);
     }
     bool acceptWarpTerms() {
         if(settings.value(QStringLiteral("warpConsent"),settings.value(QStringLiteral("warpMasqueConsent"),false)).toBool()) return true;
@@ -1435,7 +1841,9 @@ private:
     void requestVpn(bool down) {
         intent=down?Intent::Disconnect:Intent::Connect;
         dnsSetup=DnsSetup::Pending;
-        run(down?QStringLiteral("disconnect"):QStringLiteral("connect"),selectedProvider,down?QString():connectionOptions());
+        if (down) reconnect.stop();
+        run(down?QStringLiteral("disconnect"):QStringLiteral("connect"),
+            down && !activeProvider.isEmpty()?activeProvider:selectedProvider,down?QString():connectionOptions());
     }
     void toggleVpn(bool profileSaved=false) {
         if (operationBusy && (intent==Intent::Connect || enrollingWarp) && !cancelling) {
@@ -1472,6 +1880,19 @@ int main(int argc,char **argv) {
     }
 #else
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
+    if (argc==4 && !std::strcmp(argv[1],"--stage-service")) {
+        QFile version(QStringLiteral("/run/mustela-dns-version"));
+        if (!version.open(QIODevice::ReadOnly) ||
+            QVersionNumber::fromString(QString::fromLatin1(version.read(32).trimmed()))<QVersionNumber(0,9,18)) return 2;
+        const auto reply=invoke(QStringLiteral("download_update"),QString::fromLocal8Bit(argv[2]),QStringLiteral("service"));
+        const auto source=reply.value(QStringLiteral("path")).toString();
+        if (reply.value(QStringLiteral("ok")).toBool() && !source.isEmpty() &&
+            QFile::copy(source,QString::fromLocal8Bit(argv[3]))) return 0;
+        const auto error=reply.value(QStringLiteral("message")).toString(QStringLiteral("Could not stage the verified service package."));
+        std::fputs(error.toLocal8Bit().constData(),stderr);
+        std::fputc('\n',stderr);
+        return 1;
+    }
 #endif
     QApplication app(argc,argv);
     QApplication::setWindowIcon(brand("mustela"));
