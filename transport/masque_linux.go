@@ -12,9 +12,9 @@ import (
     "golang.org/x/sys/unix"
 )
 
-const device = "rustvpn0"
+const device = "mustela0"
 
-func credentials() string { return "/var/lib/rustvpn/masque.json" }
+func credentials() string { return "/var/lib/mustela/masque.json" }
 
 type tunFile struct { *os.File }
 func (t tunFile) ReadPacket(b []byte) (int, error) { return t.Read(b) }

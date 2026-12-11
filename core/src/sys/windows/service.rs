@@ -1,6 +1,6 @@
-//! The RustVPN Windows service: registration and the service control loop.
+//! The Mustela VPN Windows service: registration and the service control loop.
 //!
-//! On Linux, systemd runs `rustvpn-service --dns-router` as root. On Windows
+//! On Linux, systemd runs `mustela-service --dns-router` as root. On Windows
 //! the Service Control Manager runs the same mode as LocalSystem. The
 //! installer registers it with `--install-service`, naming the desktop user
 //! whose requests the service accepts, as install.sh does on Linux.
@@ -11,8 +11,8 @@ use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_SERVICE_DOES_NOT_EXIST};
 use windows_sys::Win32::System::Services::*;
 
-pub(crate) const NAME: &str = "RustVPN";
-const DESCRIPTION: &str = "Manages RustVPN tunnels, encrypted DNS and the kill switch.";
+pub(crate) const NAME: &str = "MustelaVPN";
+const DESCRIPTION: &str = "Manages Mustela VPN tunnels, encrypted DNS and the kill switch.";
 
 struct Service(SC_HANDLE);
 impl Drop for Service { fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseServiceHandle(self.0) }; } } }
@@ -26,10 +26,10 @@ fn open(access: u32) -> Result<Option<Service>, String> {
     let scm = manager(SC_MANAGER_CONNECT)?;
     let handle = unsafe { OpenServiceW(scm.0, wide(NAME).as_ptr(), access) };
     if !handle.is_null() { return Ok(Some(Service(handle))); }
-    if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST { Ok(None) } else { Err("Could not open the RustVPN service.".into()) }
+    if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST { Ok(None) } else { Err("Could not open the Mustela VPN service.".into()) }
 }
 
-/// True when the RustVPN service is running.
+/// True when the Mustela VPN service is running.
 pub(crate) fn running() -> bool {
     let Ok(Some(service)) = open(SERVICE_QUERY_STATUS) else { return false; };
     let mut status = SERVICE_STATUS::default();
@@ -61,7 +61,7 @@ fn account_sid(account: &str) -> Result<String, String> {
 pub(crate) fn install(owner: &str, owner_file: &std::path::Path) -> Result<(), String> {
     let sid = if owner.starts_with("S-1-") { owner.to_owned() } else { account_sid(owner)? };
     if sid == "S-1-5-18" || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err("Name the desktop user account that will use RustVPN.".into());
+        return Err("Name the desktop user account that will use Mustela VPN.".into());
     }
     super::secure_state_dirs()?;
     std::fs::write(owner_file, &sid).map_err(|e| e.to_string())?;
@@ -71,11 +71,11 @@ pub(crate) fn install(owner: &str, owner_file: &std::path::Path) -> Result<(), S
         Some(service) => service,
         None => {
             let scm = manager(SC_MANAGER_ALL_ACCESS)?;
-            let handle = unsafe { CreateServiceW(scm.0, wide(NAME).as_ptr(), wide("RustVPN Service").as_ptr(),
+            let handle = unsafe { CreateServiceW(scm.0, wide(NAME).as_ptr(), wide("Mustela VPN Service").as_ptr(),
                 SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                 wide(&command).as_ptr(), std::ptr::null(), std::ptr::null_mut(), wide("BFE\0Dnscache\0").as_ptr(),
                 std::ptr::null(), std::ptr::null()) };
-            if handle.is_null() { return Err(format!("Could not register the RustVPN service (error {}).", unsafe { GetLastError() })); }
+            if handle.is_null() { return Err(format!("Could not register the Mustela VPN service (error {}).", unsafe { GetLastError() })); }
             Service(handle)
         }
     };
@@ -86,12 +86,15 @@ pub(crate) fn install(owner: &str, owner_file: &std::path::Path) -> Result<(), S
     let failure = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 86_400, cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(), ..Default::default() };
     unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS, (&failure as *const SERVICE_FAILURE_ACTIONSW).cast()) };
+    // Also restart after the service stops itself with an error, not only after a crash.
+    let flag = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: 1 };
+    unsafe { ChangeServiceConfig2W(service.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, (&flag as *const SERVICE_FAILURE_ACTIONS_FLAG).cast()) };
     let mut status = SERVICE_STATUS::default();
     if unsafe { QueryServiceStatus(service.0, &mut status) } != 0 && status.dwCurrentState == SERVICE_RUNNING {
         stop(&service);
     }
     if unsafe { StartServiceW(service.0, 0, std::ptr::null()) } == 0 {
-        return Err(format!("The RustVPN service did not start (error {}).", unsafe { GetLastError() }));
+        return Err(format!("The Mustela VPN service did not start (error {}).", unsafe { GetLastError() }));
     }
     Ok(())
 }
@@ -110,7 +113,7 @@ fn stop(service: &Service) {
 pub(crate) fn uninstall() -> Result<(), String> {
     let Some(service) = open(SERVICE_ALL_ACCESS)? else { return Ok(()); };
     stop(&service);
-    if unsafe { DeleteService(service.0) } == 0 { return Err("Could not remove the RustVPN service.".into()); }
+    if unsafe { DeleteService(service.0) } == 0 { return Err("Could not remove the Mustela VPN service.".into()); }
     Ok(())
 }
 
@@ -135,7 +138,7 @@ unsafe extern "system" fn handler(control: u32, _: u32, _: *mut core::ffi::c_voi
 }
 
 /// Services have no console. Send the service's diagnostics, which Linux
-/// leaves to the journal, to %ProgramData%\RustVPN\service.log instead.
+/// leaves to the journal, to %ProgramData%\MustelaVPN\service.log instead.
 /// Appends a timestamped line to service.log.
 pub(crate) fn log(message: &str) {
     use std::io::Write;
@@ -180,7 +183,7 @@ pub(crate) fn dispatch(run: fn() -> Result<(), String>, stop: fn()) -> Result<()
     let table = [SERVICE_TABLE_ENTRYW { lpServiceName: name.as_mut_ptr(), lpServiceProc: Some(service_main) },
         SERVICE_TABLE_ENTRYW::default()];
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
-        return Err("--dns-router runs only as the RustVPN Windows service.".into());
+        return Err("--dns-router runs only as the Mustela VPN Windows service.".into());
     }
     RESULT.lock().ok().and_then(|mut slot| slot.take()).unwrap_or(Ok(()))
 }

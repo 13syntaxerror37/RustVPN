@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=RustVPN
+Name=Mustela VPN
 Comment=VPN and encrypted DNS
-Exec=rustvpn
-Icon=network-vpn
+Exec=mustela
+Icon=mustela
 Terminal=false
 Categories=Network;
 StartupNotify=true

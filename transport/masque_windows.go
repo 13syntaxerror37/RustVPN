@@ -19,13 +19,13 @@ import (
     "golang.zx2c4.com/wintun"
 )
 
-const device = "RustVPN"
+const device = "MustelaVPN"
 
-// %ProgramData%\RustVPN\masque.json, as the service maps /var/lib/rustvpn.
+// %ProgramData%\MustelaVPN\masque.json, as the service maps /var/lib/mustela.
 func credentials() string {
     base := os.Getenv("ProgramData")
     if !filepath.IsAbs(base) { base = `C:\ProgramData` }
-    return filepath.Join(base, "RustVPN", "masque.json")
+    return filepath.Join(base, "MustelaVPN", "masque.json")
 }
 
 type wintunDevice struct {
@@ -41,7 +41,7 @@ type wintunDevice struct {
 var errClosed = errors.New("tunnel device closed")
 
 func openTun() (packetDevice,error) {
-    adapter,err:=wintun.CreateAdapter(device,"RustVPN",nil);if err!=nil{return nil,err}
+    adapter,err:=wintun.CreateAdapter(device,"MustelaVPN",nil);if err!=nil{return nil,err}
     session,err:=adapter.StartSession(0x400000)
     if err!=nil{adapter.Close();return nil,err}
     closing,err:=windows.CreateEvent(nil,1,0,nil)
@@ -124,5 +124,5 @@ func ignoreICMPErrors(fd uintptr) error {
     return nil
 }
 
-// The service cancels a pending handshake through rustvpn_masque_cancel.
+// The service cancels a pending handshake through mustela_masque_cancel.
 func watchCancel(C.int, func()) func() { return func() {} }

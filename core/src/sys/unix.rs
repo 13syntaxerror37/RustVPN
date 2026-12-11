@@ -62,7 +62,7 @@ pub(crate) fn install_stop_handler(handler: extern "C" fn(i32)) -> Result<(), St
 /// Desktop-to-service requests over a local socket with kernel-checked peers.
 pub(crate) mod ipc {
     use super::*;
-    const SOCKET: &str = "/run/rustvpn-firewall.sock";
+    const SOCKET: &str = "/run/mustela-firewall.sock";
 
     pub(crate) fn available() -> bool { Path::new(SOCKET).exists() }
 

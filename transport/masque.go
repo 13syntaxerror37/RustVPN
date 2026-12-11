@@ -1,4 +1,4 @@
-// WARP CONNECT-IP transport linked into the RustVPN service. The tunnel
+// WARP CONNECT-IP transport linked into the Mustela VPN service. The tunnel
 // device and the outer socket's interface binding are platform specific:
 // see masque_linux.go and masque_windows.go.
 package main
@@ -44,8 +44,8 @@ func loadIdentity() (identity,error) {
     return id, err
 }
 
-//export rustvpn_masque_endpoint
-func rustvpn_masque_endpoint() *C.char {
+//export mustela_masque_endpoint
+func mustela_masque_endpoint() *C.char {
     id,err:=loadIdentity(); if err!=nil {return C.CString("error: "+err.Error())}
     return C.CString(net.JoinHostPort(id.Endpoint,"443"))
 }
@@ -102,26 +102,26 @@ func start(fd C.int) error {
     return nil
 }
 
-//export rustvpn_masque_start
-func rustvpn_masque_start(fd C.int) *C.char {
+//export mustela_masque_start
+func mustela_masque_start(fd C.int) *C.char {
     if err:=start(fd);err!=nil{return C.CString(fmt.Sprint(err))};return nil
 }
 
-//export rustvpn_masque_cancel
-func rustvpn_masque_cancel(){
+//export mustela_masque_cancel
+func mustela_masque_cancel(){
     pending.Lock();defer pending.Unlock()
     if pending.cancel!=nil{pending.cancel()}
 }
 
-//export rustvpn_masque_stop
-func rustvpn_masque_stop(){
+//export mustela_masque_stop
+func mustela_masque_stop(){
     state.Lock();sess:=state.current;state.Unlock()
     if sess!=nil{sess.close();<-sess.done}
 }
 
 // Frees a string returned by this library. Windows loads the library as a
 // DLL with its own C runtime, so the caller cannot use its own free.
-//export rustvpn_transport_free
-func rustvpn_transport_free(p *C.char){C.free(unsafe.Pointer(p))}
+//export mustela_transport_free
+func mustela_transport_free(p *C.char){C.free(unsafe.Pointer(p))}
 
 func main(){}

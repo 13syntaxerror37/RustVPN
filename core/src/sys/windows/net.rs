@@ -7,7 +7,7 @@
 use ipnetwork::IpNetwork;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::*;
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::Networking::WinSock::*;
@@ -198,11 +198,15 @@ impl Drop for Routes {
         for row in self.rows.drain(..).rev() {
             let code = unsafe { DeleteIpForwardEntry2(&row) };
             if code != NO_ERROR && code != ERROR_NOT_FOUND {
-                eprintln!("RustVPN route cleanup failed (Windows error {code}).");
+                eprintln!("Mustela VPN route cleanup failed (Windows error {code}).");
             }
         }
     }
 }
+
+/// While Windows removes an adapter its name still resolves for a moment, but
+/// its settings are already gone.
+fn leaving(code: u32) -> bool { matches!(code, ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND) }
 
 /// The resolvers published on an adapter by `set_dns`.
 pub(crate) fn dns_servers(alias: &str) -> Result<Vec<String>, String> {
@@ -212,7 +216,9 @@ pub(crate) fn dns_servers(alias: &str) -> Result<Vec<String>, String> {
     let mut servers = Vec::new();
     for flags in [0, DNS_SETTING_IPV6] {
         let mut settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: flags as u64, ..Default::default() };
-        check(unsafe { GetInterfaceDnsSettings(guid, &mut settings) }, "Reading tunnel DNS servers")?;
+        let code = unsafe { GetInterfaceDnsSettings(guid, &mut settings) };
+        if leaving(code) { return Ok(Vec::new()); }
+        check(code, "Reading tunnel DNS servers")?;
         if !settings.NameServer.is_null() {
             servers.extend(super::from_wide(settings.NameServer).split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned));
         }
@@ -235,7 +241,9 @@ pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
             NameServer: names.as_mut_ptr(),
             ..Default::default()
         };
-        check(unsafe { SetInterfaceDnsSettings(guid, &settings) }, "Setting tunnel DNS servers")?;
+        let code = unsafe { SetInterfaceDnsSettings(guid, &settings) };
+        if servers.is_empty() && leaving(code) { return Ok(()); }
+        check(code, "Setting tunnel DNS servers")?;
     }
     Ok(())
 }

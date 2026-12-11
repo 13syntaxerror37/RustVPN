@@ -2,35 +2,68 @@
 set -eu
 cd -- "$(dirname -- "$0")"
 case ${1-} in
-    -h|--help) echo 'Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun|usque]'; exit 0 ;;
+    -h|--help)
+        echo 'Usage: ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE | --update-go-module MODULE]'
+        exit 0 ;;
 esac
-[ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
-mkdir -p build
-if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
-    [ core/src/json.rs -nt build/engine-versions ]; then
-    rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
-    mv -f -- build/engine-versions.tmp build/engine-versions
-fi
-build/engine-versions "$@"
-sh build.sh
-sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.service "$(id -u)"
-shared_binary=/usr/local/rustvpn/rustvpn-service
+[ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
+binary=build/mustela
+icon=ui/assets/mustela.png
+case ${1-} in
+    --appimage)
+        [ "$#" = 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
+        binary=$2
+        icon=packaging/mustela.png
+        ;;
+    *)
+        mkdir -p build
+        if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
+            [ core/src/json.rs -nt build/engine-versions ]; then
+            rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
+            mv -f -- build/engine-versions.tmp build/engine-versions
+        fi
+        unset MUSTELA_UPDATE_CRATE MUSTELA_UPDATE_GO
+        case ${1-} in
+            --update-crate|--update-go-module)
+                [ "$#" = 2 ] || { echo 'Specify one dependency to update.' >&2; exit 1; }
+                if [ "$1" = --update-crate ]; then
+                    awk -v name="$2" '/^\[/ { section = ($0 == "[dependencies]") } section && $1 == name && $2 == "=" { found = 1 } END { exit !found }' core/Cargo.toml ||
+                        { echo 'Unknown direct Rust dependency.' >&2; exit 1; }
+                    MUSTELA_UPDATE_CRATE=$2
+                    export MUSTELA_UPDATE_CRATE
+                else
+                    awk -v name="$2" '$1 == name && $2 ~ /^v[0-9]/ { found = 1 } END { exit !found }' transport/go.mod ||
+                        { echo 'Unknown direct Go dependency.' >&2; exit 1; }
+                    MUSTELA_UPDATE_GO=$2
+                    export MUSTELA_UPDATE_GO
+                fi
+                set -- --pinned
+                ;;
+        esac
+        build/engine-versions "$@"
+        sh build.sh
+        ;;
+esac
+sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/mustela.service "$(id -u)"
+shared_binary=/usr/local/mustela/mustela-service
 if [ ! -x "$shared_binary" ]; then
     printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
     exit 1
 fi
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-install -d "$bindir" "$apps"
+icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+install -d "$bindir" "$apps" "$icons"
+install -m 0644 "$icon" "$icons/mustela.png"
 # The desktop and service can share executable pages from one root-owned file.
-tmp=$(mktemp -d "$bindir/.rustvpn.XXXXXXXX")
-entry=$(mktemp "$apps/.rustvpn.XXXXXXXX")
-trap 'rm -f -- "$tmp/rustvpn" "$entry"; rmdir -- "$tmp"' EXIT
-ln -s "$shared_binary" "$tmp/rustvpn"
+tmp=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
+entry=$(mktemp "$apps/.mustela.XXXXXXXX")
+trap 'rm -f -- "$tmp/mustela" "$entry"; rmdir -- "$tmp"' EXIT
+ln -s "$shared_binary" "$tmp/mustela"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
-RUSTVPN_EXEC="$bindir/rustvpn" awk '
+MUSTELA_EXEC="$bindir/mustela" awk '
 /^Exec=/ {
-    path=ENVIRON["RUSTVPN_EXEC"]
+    path=ENVIRON["MUSTELA_EXEC"]
     if (path ~ /[[:cntrl:]]/) exit 1
     printf "Exec=%c", 34
     for (i=1;i<=length(path);i++) {
@@ -43,8 +76,8 @@ RUSTVPN_EXEC="$bindir/rustvpn" awk '
     printf "%c\n",34
     next
 }
-{print}' packaging/rustvpn.desktop > "$entry"
+{print}' packaging/mustela.desktop > "$entry"
 chmod 644 "$entry"
-mv -fT -- "$tmp/rustvpn" "$bindir/rustvpn"
-mv -f -- "$entry" "$apps/rustvpn.desktop"
-echo "Installed $bindir/rustvpn"
+mv -fT -- "$tmp/mustela" "$bindir/mustela"
+mv -f -- "$entry" "$apps/mustela.desktop"
+echo "Installed $bindir/mustela"

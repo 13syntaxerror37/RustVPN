@@ -2,7 +2,7 @@
 //!
 //! Linux links the Go code into the executable as a static archive. Go cannot
 //! produce an archive that links with MSVC, so Windows builds it as
-//! rustvpn-transport.dll and the service loads it from its own directory,
+//! mustela-transport.dll and the service loads it from its own directory,
 //! never from PATH. Strings the library returns are freed by the library,
 //! which has its own C runtime.
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32};
 
-pub(crate) const LIBRARY: &str = "rustvpn-transport.dll";
+pub(crate) const LIBRARY: &str = "mustela-transport.dll";
 
 struct Library {
     endpoint: unsafe extern "C" fn() -> *mut c_char,
@@ -24,7 +24,7 @@ struct Library {
 
 fn load() -> Result<Library, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(LIBRARY);
-    if !path.is_file() { return Err(format!("{LIBRARY} is missing. Reinstall RustVPN.")); }
+    if !path.is_file() { return Err(format!("{LIBRARY} is missing. Reinstall Mustela VPN.")); }
     // The full path selects the installed copy. The search flags keep its
     // own imports to the system directory.
     let module = unsafe { LoadLibraryExW(super::net::wide(&path.to_string_lossy()).as_ptr(), std::ptr::null_mut(),
@@ -35,20 +35,20 @@ fn load() -> Result<Library, String> {
     macro_rules! symbol {
         ($name:literal) => {{
             let address = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }
-                .ok_or_else(|| format!("{LIBRARY} has no {}. Reinstall RustVPN.", $name))?;
+                .ok_or_else(|| format!("{LIBRARY} has no {}. Reinstall Mustela VPN.", $name))?;
             // The Go exports have these C signatures (see transport/*.go).
             unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(address) }
         }};
     }
     // The library stays loaded for the life of the service: the Go runtime cannot be unloaded.
     Ok(Library {
-        endpoint: symbol!("rustvpn_masque_endpoint"),
-        start: symbol!("rustvpn_masque_start"),
-        cancel: symbol!("rustvpn_masque_cancel"),
-        stop: symbol!("rustvpn_masque_stop"),
-        bridge_open: symbol!("rustvpn_bridge_open"),
-        bridge_stop: symbol!("rustvpn_bridge_stop"),
-        free: symbol!("rustvpn_transport_free"),
+        endpoint: symbol!("mustela_masque_endpoint"),
+        start: symbol!("mustela_masque_start"),
+        cancel: symbol!("mustela_masque_cancel"),
+        stop: symbol!("mustela_masque_stop"),
+        bridge_open: symbol!("mustela_bridge_open"),
+        bridge_stop: symbol!("mustela_bridge_stop"),
+        free: symbol!("mustela_transport_free"),
     })
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn masque_start(source: c_int) -> Result<(), String> {
         let done = done.clone();
         std::thread::spawn(move || {
             while !done.load(std::sync::atomic::Ordering::Acquire) {
-                if crate::attempt::rustvpn_stream_cancelled(source) != 0 {
+                if crate::attempt::mustela_stream_cancelled(source) != 0 {
                     unsafe { (library.cancel)() };
                     break;
                 }

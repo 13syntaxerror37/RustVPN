@@ -20,7 +20,7 @@ use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
-const NAME: &str = r"\\.\pipe\RustVPN.service";
+const NAME: &str = r"\\.\pipe\MustelaVPN.service";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
 // Owned by SYSTEM, which has full access. Signed-in users may connect, read and write.
 const PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;AU)";
@@ -81,7 +81,7 @@ impl Client {
             unsafe { WaitNamedPipeW(name.as_ptr(), 200) };
         };
         let trusted = owner_sid(pipe.0).as_deref() == Some(LOCAL_SYSTEM);
-        if !trusted { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The RustVPN pipe is not served by the RustVPN service.")); }
+        if !trusted { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The Mustela VPN pipe is not served by the Mustela VPN service.")); }
         let mode = PIPE_READMODE_MESSAGE;
         if unsafe { SetNamedPipeHandleState(pipe.0, &mode, std::ptr::null(), std::ptr::null()) } == 0 { return Err(error()); }
         Ok(Self(pipe))
@@ -148,7 +148,7 @@ impl Listener {
         }
         let listener = Self { next: std::sync::Mutex::new(None), descriptor: Descriptor(descriptor) };
         // The first instance fails if another process already owns the name.
-        let first = listener.instance(true).map_err(|e| format!("Could not create the RustVPN service pipe: {e}"))?;
+        let first = listener.instance(true).map_err(|e| format!("Could not create the Mustela VPN service pipe: {e}"))?;
         *listener.next.lock().unwrap() = Some(first);
         Ok(listener)
     }

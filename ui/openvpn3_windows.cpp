@@ -1,7 +1,7 @@
-// OpenVPN 3 Core for Riseup on Windows, run by the RustVPN service as a
-// subprocess of its own executable (rustvpn-service.exe --openvpn3-client).
+// OpenVPN 3 Core for Riseup on Windows, run by the Mustela VPN service as a
+// subprocess of its own executable (mustela-service.exe --openvpn3-client).
 //
-// The service creates the Wintun adapter "RustVPN" and passes the profile on
+// The service creates the Wintun adapter "MustelaVPN" and passes the profile on
 // standard input, ending with a marker line. The client attaches to the
 // adapter, sets its addresses and routes through netsh, and reports the
 // gateway as the resolver in core-ready, as the Linux client does. Closing
@@ -22,17 +22,17 @@
 
 namespace {
 using namespace openvpn::ClientAPI;
-constexpr std::string_view profileEnd = "</rustvpn-profile>";
+constexpr std::string_view profileEnd = "</mustela-profile>";
 std::atomic_bool stopping = false;
 
-// %ProgramData%\RustVPN\run\rustvpn-openvpn, where the service maps /run/rustvpn-openvpn.
+// %ProgramData%\MustelaVPN\run\mustela-openvpn, where the service maps /run/mustela-openvpn.
 std::filesystem::path runtimeDirectory() {
     std::filesystem::path base = L"C:\\ProgramData";
     if (const wchar_t *value = _wgetenv(L"ProgramData")) {
         const std::filesystem::path candidate(value);
         if (candidate.is_absolute()) base = candidate;
     }
-    return base / L"RustVPN" / L"run" / L"rustvpn-openvpn";
+    return base / L"MustelaVPN" / L"run" / L"mustela-openvpn";
 }
 
 // Only the service, running as LocalSystem, may use this internal entry.
@@ -91,7 +91,7 @@ public:
 };
 }
 
-int rustvpnOpenVpn3Client() {
+int mustelaOpenVpn3Client() {
     if (!runningAsLocalSystem()) return 1;
     try {
         Config config;
@@ -103,7 +103,7 @@ int rustvpnOpenVpn3Client() {
             if (config.content.size() > 65536) return 1;
         }
         if (!ended || config.content.empty()) return 1;
-        config.guiVersion = "RustVPN";
+        config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
         config.wintun = true;
         config.dco = false;

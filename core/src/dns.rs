@@ -134,7 +134,7 @@ impl Forwarder {
         let current = self.stats.queries.load(Ordering::Relaxed);
         if current == *previous { return; }
         *previous = current;
-        eprintln!("RustVPN DNS: {current} queries, {} DoH3, {} HTTP/2, {} DoQ, {} errors",
+        eprintln!("Mustela VPN DNS: {current} queries, {} DoH3, {} HTTP/2, {} DoQ, {} errors",
             self.stats.h3.load(Ordering::Relaxed), self.stats.h2.load(Ordering::Relaxed),
             self.stats.doq.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed));
     }
@@ -202,7 +202,7 @@ impl Forwarder {
                     Err(error) => {
                         let mut last=last_error.lock().unwrap();
                         if last.map_or(true,|time|time.elapsed()>=Duration::from_secs(5)){
-                            eprintln!("RustVPN upstream DNS on {}: {error}",chosen.device);
+                            eprintln!("Mustela VPN upstream DNS on {}: {error}",chosen.device);
                             *last=Some(Instant::now());
                         }
                         stats.errors.fetch_add(1, Ordering::Relaxed);

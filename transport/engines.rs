@@ -144,8 +144,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "  \"usque\": \"{}\",\n  \"usque_rev\": \"{}\"\n}}\n"
     ), gotatun, openvpn3, usque, usque_rev))?;
     let config = [
-        ("RUSTVPN_OPENVPN3_REV", openvpn3), ("RUSTVPN_GOTATUN_TAG", gotatun),
-        ("RUSTVPN_USQUE_TAG", usque), ("RUSTVPN_USQUE_REV", usque_rev),
+        ("MUSTELA_OPENVPN3_REV", openvpn3), ("MUSTELA_GOTATUN_TAG", gotatun),
+        ("MUSTELA_USQUE_TAG", usque), ("MUSTELA_USQUE_REV", usque_rev),
     ].map(|(name, version)| format!("set({name} \"{version}\" CACHE STRING \"Selected upstream engine\" FORCE)\n")).concat();
     save(Path::new("build/engines.cmake"), &config)?;
     Ok(())

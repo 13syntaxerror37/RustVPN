@@ -127,7 +127,7 @@ pub(crate) fn request(
     crate::kill_switch::with_control_https(|route| {
         let use_tor = matches!(route, SetupRoute::Tor);
         let deadline = if use_tor {
-            crate::diagnostic("INFO", &format!("RustVPN setup HTTPS to {host} via Tor."));
+            crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
         } else { 10 };
         wait(Duration::from_secs(deadline), async {

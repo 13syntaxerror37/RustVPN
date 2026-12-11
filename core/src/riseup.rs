@@ -1,5 +1,5 @@
-//! User-owned Riseup credentials and a fresh private NetworkManager profile.
-use crate::{checked, json::{self, Json}, user, legacy, Runner, State};
+//! Riseup gateway discovery and OpenVPN credentials.
+use crate::{checked, json::{self, Json}, user, Runner, State};
 #[cfg(all(test, unix))] use crate::System;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -39,52 +39,12 @@ fn network_key()->String {
     key
 }
 pub const IFACE: &str = crate::TUNNEL;
-pub(crate) const NAME: &str = "RustVPN Riseup";
 pub fn valid_region(s: &str) -> bool {
     if let Some(id) = s.strip_prefix("loc-") {
         return (2..=96).contains(&id.len()) && id.len()%2==0 &&
             id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
     }
     (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-}
-fn phase(text: &str) -> State {
-    match text.trim() {
-        "activated" => State::Connected,
-        "activating" => State::Connecting,
-        "deactivating" => State::Disconnecting,
-        "" | "--" | "deactivated" => State::Disconnected,
-        _ => State::Unknown,
-    }
-}
-pub fn legacy_running<R: Runner>(r: &R) -> bool {
-    checked(r, "systemctl", &["show", legacy::ROOT_VPN_UNIT, "--property=ActiveState", "--value"], 5)
-        .map(|s| matches!(s.trim(), "active" | "activating" | "deactivating")).unwrap_or(false)
-}
-fn profile_file() -> Result<std::path::PathBuf, String> { Ok(user::data_dir()?.join("profile.uuid")) }
-pub fn own_uuid() -> Option<String> {
-    let s = fs::read_to_string(profile_file().ok()?).ok()?;
-    let value = s.trim();
-    if crate::valid_uuid(value) { Some(value.into()) } else { None }
-}
-fn matches_identity<R: Runner>(r: &R, uuid: &str) -> bool {
-    checked(r, "nmcli", &["--escape", "no", "--get-values", "connection.id,vpn.service-type",
-        "connection", "show", "uuid", uuid], 5)
-        .map(|s| { let lines:Vec<_>=s.lines().collect(); lines.len()==2 && (crate::routing_service::matches_name(lines[0],NAME) || lines[0]==legacy::PROFILE) && lines[1]=="org.freedesktop.NetworkManager.openvpn" })
-        .unwrap_or(false)
-}
-pub fn rename_profile<R:Runner>(r:&R)->Result<(),String> {
-    if let Some(uuid)=own_uuid() {
-        let name=checked(r,"nmcli", &["--get-values","connection.id","connection","show","uuid",&uuid],5);
-        if name.as_deref()==Ok(legacy::PROFILE) && matches_identity(r,&uuid) {
-            let directory=user::data_dir()?.join("riseup");
-            let ca=directory.join("ca.pem");let pem=directory.join("client.pem");
-            let paths=format!("ca={},cert={},key={}",escape_data(user::text(&ca)?),escape_data(user::text(&pem)?),escape_data(user::text(&pem)?));
-            let mut args=vec!["connection","modify","--temporary","uuid",&uuid,"connection.id",NAME];
-            if ca.is_file() && pem.is_file() {args.extend_from_slice(&["+vpn.data",&paths]);}
-            checked(r,"nmcli", &args,15)?;
-        }
-    }
-    Ok(())
 }
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     if let Some((uuid, _)) = crate::openvpn::active() {
@@ -93,29 +53,6 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
         }
         return Ok((State::Connecting,"Waiting for the OpenVPN route.".into()));
     }
-    if let Some(uuid)=own_uuid() {
-        if let Ok(text)=checked(r,"nmcli", &["--escape","no","--get-values", "connection.id,vpn.service-type,GENERAL.STATE",
-            "connection","show","uuid",&uuid],5) {
-            let lines:Vec<_>=text.lines().collect();
-            if lines.len()>=2 && (crate::routing_service::matches_name(lines[0],NAME) || lines[0]==legacy::PROFILE) && lines[1]=="org.freedesktop.NetworkManager.openvpn" {
-                let state=phase(lines.get(2).copied().unwrap_or(""));
-                if state==State::Unknown {return Ok((state,"Unknown NetworkManager state".into()));}
-                if state==State::Connected {
-                    if !crate::ipv6::confirmed(&uuid) {
-                        return Ok((State::Connecting,"Waiting for IPv6 protection.".into()));
-                    }
-                    if !crate::tunnel_has_ipv4_route(r,"tunriseup") {
-                        return Ok((State::Connecting,"Waiting for the VPN's IPv4 route.".into()));
-                    }
-                }
-                if matches!(state,State::Connected|State::Connecting|State::Disconnecting) {
-                    let detail=if state==State::Connected { offload(r) } else { "OpenVPN".into() };
-                    return Ok((state,detail));
-                }
-            }
-        }
-    }
-    if legacy_running(r) { return Ok((State::Legacy,"Previous prototype VPN is active.".into())); }
     Ok((State::Disconnected,"Ready".into()))
 }
 #[cfg(windows)]
@@ -133,11 +70,11 @@ fn offload<R:Runner>(r:&R)->String {
     remember(cache,key,text.clone()); text
 }
 #[derive(Clone, Debug, PartialEq)]
-struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, bridge: Option<(String,String)>, region: String, label: String, legacy_region: String }
+struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, bridge: Option<(String,String)>, region: String, label: String }
 
-fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String, String) {
+fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String) {
     let hostname = host.split('.').next().unwrap_or(host);
-    let legacy = hostname.rsplit_once('-').map_or(hostname, |(_, suffix)| suffix).to_ascii_lowercase();
+    let suffix = hostname.rsplit_once('-').map_or(hostname, |(_, suffix)| suffix).to_ascii_lowercase();
     let valid = |value: &str| !value.is_empty() && value.len() <= 48 && !value.chars().any(char::is_control);
     if let Some(location) = g.get("location").and_then(Json::text).map(str::trim).filter(|name| valid(name)) {
         let id = location.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
@@ -145,11 +82,11 @@ fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String, St
             .and_then(|entry| entry.get("name")).and_then(Json::text).map(str::trim)
             .filter(|name| valid(name));
         let label = if location.len() <= 4 { name.unwrap_or(location) } else { location };
-        return (format!("loc-{id}"), label.to_owned(), legacy);
+        return (format!("loc-{id}"), label.to_owned());
     }
-    let fallback = if valid_region(&legacy) && legacy != "auto" { legacy.as_str() } else { hostname };
+    let fallback = if valid_region(&suffix) && suffix != "auto" { suffix.as_str() } else { hostname };
     let id = fallback.as_bytes().iter().take(48).map(|byte| format!("{byte:02x}")).collect::<String>();
-    (format!("loc-{id}"), fallback.to_ascii_uppercase(), legacy)
+    (format!("loc-{id}"), fallback.to_ascii_uppercase())
 }
 pub(crate) fn public_ipv4(ip: Ipv4Addr) -> bool {
     let [a,b,c,_] = ip.octets();
@@ -175,8 +112,8 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
             !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
             return Err("Unexpected Riseup gateway host".into());
         }
-        let (id, label, legacy_region) = gateway_region(g, &root, host);
-        if region != "auto" && region != id && region != legacy_region { continue; }
+        let (id, label) = gateway_region(g, &root, host);
+        if region != "auto" && region != id { continue; }
         let ip: Ipv4Addr = g.get("ip_address").and_then(Json::text).ok_or("Missing IPv4 gateway")?
             .parse().map_err(|_| "Invalid IPv4 gateway")?;
         if !public_ipv4(ip) { return Err("Riseup advertised a non-public gateway address".into()); }
@@ -205,13 +142,13 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
             }
             if bridge_mode && !ports.is_empty() {
                 out.push(Gateway {host:host.into(),ip,ports:std::mem::take(&mut ports),bridge:bridge.take(),
-                    region:id.clone(),label:label.clone(),legacy_region:legacy_region.clone()});
+                    region:id.clone(),label:label.clone()});
             }
         }
         // Prefer the usual OpenVPN port, followed by the other advertised ports.
         ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
         if !ports.is_empty() && !out.iter().any(|g: &Gateway| g.ip == ip) {
-            out.push(Gateway { host: host.into(), ip, ports, bridge, region:id, label, legacy_region });
+            out.push(Gateway { host: host.into(), ip, ports, bridge, region:id , label });
         }
     }
     if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
@@ -247,7 +184,6 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     results.sort_by(|a, b| a.1.unwrap_or(f64::INFINITY).total_cmp(&b.1.unwrap_or(f64::INFINITY)));
     results
 }
-fn escape_data(value: &str) -> String { value.replace('\\', "\\\\").replace(',', "\\,") }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
     if crate::kill_switch::offline_armed() {
@@ -325,7 +261,6 @@ pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
     entries.dedup_by(|a,b| a.region==b.region);
     let rows = entries.iter().map(|entry| crate::object(&[
         ("id",crate::quote(&entry.region)), ("name",crate::quote(&entry.label)),
-        ("legacy",crate::quote(&entry.legacy_region)),
     ])).collect::<Vec<_>>().join(",");
     Ok(crate::object(&[("ok","true".into()),("regions",format!("[{rows}]"))]))
 }
@@ -380,7 +315,6 @@ pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &
 }
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
-    if legacy_running(r) { return Err("Stop the previous tunnel-riseup service before connecting.".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let source = crate::attempt::source();
@@ -409,7 +343,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         }
         selected.ok_or(last_error)?;
         lease.0=true;
-        let port=fs::read_to_string(crate::sys::path("/run/rustvpn-bridge")).map_err(|e| e.to_string())?
+        let port=fs::read_to_string(crate::sys::path("/run/mustela-bridge")).map_err(|e| e.to_string())?
             .parse::<u16>().map_err(|_| "Invalid bridge port")?;
         vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
@@ -445,21 +379,10 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         .unwrap_or_default();
     Ok((format!("VPN activated.{remote}"), uuid))
 }
-pub fn disconnect<R: Runner>(r: &R) -> Result<String, String> {
-    if crate::openvpn::active().is_some() {
-        crate::kill_switch::request("openvpn-stop")?;
-        return Ok("Riseup OpenVPN disconnected.".into());
-    }
-    let uuid = own_uuid().ok_or("No app-managed NetworkManager connection exists yet")?;
-    if !matches_identity(r, &uuid) { return Err("The cached profile is missing or is not this app's VPN. No connection was changed.".into()); }
-    checked(r, "nmcli", &["--wait","15","connection","down","uuid",&uuid],20)?;
-    if crate::sys::path("/run/rustvpn-bridge").exists(){crate::kill_switch::request("bridge-stop")?;}
-    let deadline=Instant::now()+Duration::from_secs(6);
-    while crate::ipv6::confirmed(&uuid) {
-        if Instant::now()>=deadline{return Err("Riseup disconnected but the service has not released its IPv6 block.".into());}
-        std::thread::sleep(Duration::from_millis(75));
-    }
-    Ok("App-managed VPN disconnected.".into())
+pub fn disconnect() -> Result<String, String> {
+    if crate::openvpn::active().is_none() { return Err("No active Riseup connection.".into()); }
+    crate::kill_switch::request("openvpn-stop")?;
+    Ok("Riseup OpenVPN disconnected.".into())
 }
 #[cfg(test)]
 mod tests {
@@ -468,9 +391,9 @@ mod tests {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
     }
     #[test] fn udp_gateways_are_typed_and_port_ordered() {
-        let list = gateways(&metadata("199.58.83.11", "udp"), "mtl", "udp").unwrap();
+        let list = gateways(&metadata("199.58.83.11", "udp"), "auto", "udp").unwrap();
         assert_eq!(list[0].ports, vec![1194, 53, 80]);
-        assert!(gateways(&metadata("199.58.83.11", "tcp"), "mtl", "udp").is_err());
+        assert!(gateways(&metadata("199.58.83.11", "tcp"), "auto", "udp").is_err());
         assert!(gateways(&metadata("199.58.83.11", "udp"), "par", "udp").is_err());
     }
     #[test] fn new_provider_location_is_discovered_and_selectable() {
@@ -484,18 +407,11 @@ mod tests {
     }
     #[test] fn refuses_private_addresses_and_config_injection() {
         for ip in ["127.0.0.1", "10.0.0.1", "192.168.1.1", "100.100.100.100", "1.1.1.1\nup evil"] {
-            assert!(gateways(&metadata(ip, "udp"), "mtl", "udp").is_err());
+            assert!(gateways(&metadata(ip, "udp"), "auto", "udp").is_err());
         }
         let bad = metadata("199.58.83.11", "udp").replace("vpn10-mtl.riseup.net", "vpn10-mtl.evil.example");
-        assert!(gateways(&bad, "mtl", "udp").is_err());
+        assert!(gateways(&bad, "auto", "udp").is_err());
         assert!(!valid_region("--config"));
-    }
-    #[test] fn pending_and_unknown_states_are_never_connected() {
-        for raw in ["activating","deactivating","deactivated","--","unexpected"] {
-            assert_ne!(phase(raw),State::Connected);
-        }
-        assert_eq!(phase("deactivating"),State::Disconnecting);
-        assert_eq!(phase("activated"),State::Connected);
     }
     #[test] fn guarded_reconnect_prefers_a_saved_gateway_still_in_the_directory() {
         let mut endpoints = ["51.159.197.108:1194", "199.58.83.11:1194", "51.159.197.108:80"]
@@ -534,7 +450,7 @@ mod tests {
             fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
         }
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = Temporary(std::env::temp_dir().join(format!("rustvpn-certificate-test-{}-{nonce}", std::process::id())));
+        let dir = Temporary(std::env::temp_dir().join(format!("mustela-certificate-test-{}-{nonce}", std::process::id())));
         fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
         let path = |name: &str| dir.0.join(name).to_str().unwrap().to_string();
         let run = |args: &[&str]| checked(&System, "openssl", args, 5).unwrap();

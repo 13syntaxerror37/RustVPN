@@ -1,7 +1,7 @@
 //! Kill switch on the Windows Filtering Platform.
 //!
 //! The Linux kill switch is one nftables table with a drop policy and scoped
-//! accept rules. Here the same rules are WFP filters in a RustVPN sublayer:
+//! accept rules. Here the same rules are WFP filters in a Mustela VPN sublayer:
 //! a low-weight block for every connection, and higher-weight permits for
 //! loopback, DHCP, the tunnel adapter, the VPN endpoints and, while offline,
 //! the service's own setup connections. Filters are replaced in one
@@ -123,7 +123,7 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
         };
         conditions.push(FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: matching, conditionValue: value });
     }
-    let mut name = wide(if rule.permit { "RustVPN permit" } else { "RustVPN block" });
+    let mut name = wide(if rule.permit { "Mustela VPN permit" } else { "Mustela VPN block" });
     let mut provider = scope.provider;
     let mut filter = FWPM_FILTER0::default();
     filter.displayData.name = name.as_mut_ptr();
@@ -139,12 +139,12 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
 }
 
 fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
-    let mut name = wide("RustVPN");
+    let mut name = wide("MustelaVPN");
     let mut provider = FWPM_PROVIDER0::default();
     provider.providerKey = scope.provider;
     provider.displayData.name = name.as_mut_ptr();
     let code = unsafe { FwpmProviderAdd0(engine.0, &provider, std::ptr::null_mut()) };
-    if code != ALREADY_EXISTS { check(code, "Registering the RustVPN filter provider")?; }
+    if code != ALREADY_EXISTS { check(code, "Registering the Mustela VPN filter provider")?; }
     let mut key = scope.provider;
     let mut sublayer = FWPM_SUBLAYER0::default();
     sublayer.subLayerKey = scope.sublayer;
@@ -152,11 +152,11 @@ fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
     sublayer.providerKey = &mut key;
     sublayer.weight = u16::MAX;
     let code = unsafe { FwpmSubLayerAdd0(engine.0, &sublayer, std::ptr::null_mut()) };
-    if code != ALREADY_EXISTS { check(code, "Registering the RustVPN filter sublayer")?; }
+    if code != ALREADY_EXISTS { check(code, "Registering the Mustela VPN filter sublayer")?; }
     Ok(())
 }
 
-/// Filter ids that RustVPN owns, in every layer it uses.
+/// Filter ids that Mustela VPN owns, in every layer it uses.
 fn owned(engine: &Engine) -> Result<Vec<u64>, String> {
     let mut ids = Vec::new();
     for (layer, _) in LAYERS {
@@ -182,7 +182,7 @@ fn owned(engine: &Engine) -> Result<Vec<u64>, String> {
     Ok(ids)
 }
 
-/// Replaces RustVPN's filters with `rules` in one transaction.
+/// Replaces Mustela VPN's filters with `rules` in one transaction.
 fn replace(rules: &[Rule]) -> Result<(), String> {
     let engine = Engine::open()?;
     let app = AppId::current()?;
@@ -220,7 +220,7 @@ fn base_rules() -> Vec<Rule> {
     ]
 }
 
-/// True while RustVPN filters are installed.
+/// True while Mustela VPN filters are installed.
 pub(crate) fn installed() -> Result<bool, String> { Ok(!owned(&Engine::open()?)?.is_empty()) }
 
 /// Blocks everything except loopback, DHCP and the chosen setup route.
@@ -253,7 +253,7 @@ pub(crate) fn block_except_tunnel(tunnel: &str, endpoints: &[Endpoint]) -> Resul
     replace(&rules)
 }
 
-/// Removes every RustVPN filter.
+/// Removes every Mustela VPN filter.
 pub(crate) fn clear() -> Result<(), String> { replace(&[]) }
 
 /// Blocks DNS queries that would leave outside the tunnel. Windows asks the
@@ -288,7 +288,7 @@ const IPV6: Scope = Scope { provider: GUID::from_u128(0x6f1e1a52_5b0c_4c2e_9a51_
     sublayer: GUID::from_u128(0x6f1e1a53_5b0c_4c2e_9a51_52757374564e) };
 
 /// Blocks every IPv6 connection except loopback, the Windows form of the
-/// Linux `rustvpn_ipv6` nftables table. Like `DnsGuard`, the filters belong
+/// Linux `mustela_ipv6` nftables table. Like `DnsGuard`, the filters belong
 /// to a dynamic session and disappear with this value or the service.
 pub(crate) struct Ipv6Guard(#[allow(dead_code)] Engine);
 // The engine handle is not tied to a thread.
