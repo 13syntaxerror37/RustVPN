@@ -32,9 +32,26 @@ FetchContent_Declare(openvpn3
     URL "https://github.com/OpenVPN/openvpn3/archive/${MUSTELA_OPENVPN3_REV}.tar.gz"
     SOURCE_SUBDIR mustela-source-only)
 FetchContent_MakeAvailable(openvpn3)
+# The service applies the tunnel's DNS itself (core/src/sys/windows/dns.rs).
+# With no pushed DNS server, OpenVPN 3 would still write NRPT and DNS client
+# settings and run ipconfig /flushdns. Each change makes Windows reread the
+# hosts file, which stalls every lookup for seconds when the file is large,
+# so skip that block in an include overlay of the header.
+set(OPENVPN3_WINDOWS_DIR "${CMAKE_CURRENT_BINARY_DIR}/openvpn3-windows")
+set(tunsetup_header "openvpn/tun/win/client/tunsetup.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${openvpn3_SOURCE_DIR}/${tunsetup_header}")
+file(READ "${openvpn3_SOURCE_DIR}/${tunsetup_header}" contents)
+set(dns_branch "            if (!pull.dns_options.from_dhcp_options)\n")
+string(FIND "${contents}" "${dns_branch}" dns_branch_at)
+if(dns_branch_at EQUAL -1)
+    message(FATAL_ERROR "OpenVPN 3's ${tunsetup_header} changed; update the DNS overlay in Windows.cmake.")
+endif()
+string(REPLACE "${dns_branch}" "            if (pull.dns_options.servers.empty())\n            {\n            }\n            else if (!pull.dns_options.from_dhcp_options)\n"
+    contents "${contents}")
+file(WRITE "${OPENVPN3_WINDOWS_DIR}/${tunsetup_header}" "${contents}")
 add_library(mustela_openvpn3 STATIC ui/openvpn3_windows.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
 set_target_properties(mustela_openvpn3 PROPERTIES CXX_STANDARD 20 CXX_EXTENSIONS OFF)
-target_include_directories(mustela_openvpn3 SYSTEM PRIVATE "${ASIO_INCLUDE_DIR}" "${TAP_WINDOWS_INCLUDE_DIR}" "${openvpn3_SOURCE_DIR}")
+target_include_directories(mustela_openvpn3 SYSTEM PRIVATE "${OPENVPN3_WINDOWS_DIR}" "${ASIO_INCLUDE_DIR}" "${TAP_WINDOWS_INCLUDE_DIR}" "${openvpn3_SOURCE_DIR}")
 # Definitions from OpenVPN 3's own Windows build (cmake/findcoredeps.cmake).
 # Riseup uses compressionMode=no, so the optional LZ4 backend is left out.
 target_compile_definitions(mustela_openvpn3 PRIVATE ASIO_STANDALONE USE_ASIO USE_OPENSSL HAVE_JSONCPP
