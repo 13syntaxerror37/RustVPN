@@ -154,10 +154,6 @@ static bool prompt(QWidget *parent,const QString &title,const QString &body,
 }
 
 static const QString installedService=QStringLiteral("/usr/local/mustela/mustela-service");
-static QString installedLauncher() {
-    return QDir::home().filePath(QStringLiteral(".local/bin/mustela"));
-}
-
 static QString appImage() {
     return qEnvironmentVariable("APPIMAGE");
 }
@@ -168,17 +164,6 @@ static QProcessEnvironment hostEnvironment() {
         environment.remove(QLatin1String(name));
     }
     return environment;
-}
-
-static bool startInstalledImage() {
-    QProcess launch;
-    launch.setProgram(installedLauncher());
-    launch.setProcessEnvironment(hostEnvironment());
-    launch.setWorkingDirectory(QDir::homePath());
-    launch.setStandardInputFile(QProcess::nullDevice());
-    launch.setStandardOutputFile(QProcess::nullDevice());
-    launch.setStandardErrorFile(QProcess::nullDevice());
-    return launch.startDetached();
 }
 
 static bool installAppImage(QWidget *parent,const QString &image,const QStringList &arguments) {
@@ -501,7 +486,12 @@ public:
         if (dnsSelection()!=QStringLiteral("quad9-h3-fallback") ||
             minimumSize()!=QSize(548,450) || maximumSize()!=minimumSize()) return false;
         auto *settingsPage=pages->widget(3);
-        for (const auto *name : {"Auto update","Close to tray"}) {
+#ifdef _WIN32
+        const auto updateLabel="Auto update";
+#else
+        const auto updateLabel="Auto check for updates";
+#endif
+        for (const auto *name : {updateLabel,"Close to tray"}) {
             const auto controls=settingsPage->findChildren<QAbstractButton *>();
             if (std::none_of(controls.cbegin(),controls.cend(),[name](QAbstractButton *button){
                 return button->accessibleName()==QLatin1String(name) && button->isChecked();
@@ -710,7 +700,6 @@ private:
     QTimer timer;
     QElapsedTimer updateChecked;
     QPushButton *updates=nullptr;
-    QString pendingUpdate;
     QPointer<QWidget> dragWidget;
     QPointer<QComboBox> deferredCombo;
     QPoint dragStart, dragOffset;
@@ -812,7 +801,7 @@ private:
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
         if (!enabled) return !QFileInfo::exists(path) || QFile::remove(path);
-        const auto executable=appImage().isEmpty()?QCoreApplication::applicationFilePath():installedLauncher();
+        const auto executable=QCoreApplication::applicationFilePath();
         if (executable.contains(QLatin1Char('\n')) || executable.contains(QLatin1Char('\r')) ||
             !QDir().mkpath(QFileInfo(path).absolutePath())) return false;
         QString quoted;
@@ -968,18 +957,21 @@ private:
             settings.setValue(QStringLiteral("autoConnect"),enabled);
             if (!enabled) autoConnectPending=false;
         });
-        auto *autoStart=addToggle(QStringLiteral("Start at login"),
-            QStringLiteral("Start Mustela VPN in the system tray when you log in."),startsAtLogin());
-        connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
-            if (setStartAtLogin(enabled)) return;
-            autoStart->setChecked(!enabled);
-            error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
-        });
-        auto *autoUpdate=addToggle(QStringLiteral("Auto update"),
+        if (appImage().isEmpty()) {
+            auto *autoStart=addToggle(QStringLiteral("Start at login"),
+                QStringLiteral("Start Mustela VPN in the system tray when you log in."),startsAtLogin());
+            connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
+                if (setStartAtLogin(enabled)) return;
+                autoStart->setChecked(!enabled);
+                error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
+            });
+        }
 #ifdef _WIN32
+        auto *autoUpdate=addToggle(QStringLiteral("Auto update"),
             QStringLiteral("Check for new versions automatically and offer to install them. Administrator approval is still required."),
 #else
-            QStringLiteral("Automatically check for and install AppImage updates when disconnected. Administrator approval is still required."),
+        auto *autoUpdate=addToggle(QStringLiteral("Auto check for updates"),
+            QStringLiteral("Check for new Mustela VPN releases."),
 #endif
             settings.value(QStringLiteral("autoUpdate"),true).toBool());
         connect(autoUpdate,&QAbstractButton::clicked,this,[this](bool enabled){
@@ -987,7 +979,7 @@ private:
             if (enabled) {
                 updateChecked.invalidate();
                 QTimer::singleShot(0,this,[this]{autoUpdateTick();});
-            } else pendingUpdate.clear();
+            }
         });
         auto *closeToTray=addToggle(QStringLiteral("Close to tray"),
             QStringLiteral("Keep Mustela VPN in the system tray when the window is closed."),
@@ -1007,25 +999,12 @@ private:
         return page;
     }
 
-    bool canInstallUpdate() const {
-        return initialized && !operationBusy && !choosingProfile && vpnState!=QStringLiteral("unknown") &&
-            !active(vpnState) && !firewallArmed && !offlineLock->isChecked();
-    }
     void autoUpdateTick() {
 #ifdef _WIN32
-        // Windows asks before each update, so it checks whether or not a VPN is connected.
-        if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || updating || !updates->isEnabled()) return;
-        if (!updateChecked.isValid() || updateChecked.hasExpired(6*60*60*1000)) checkUpdates(false);
-        return;
+        if (updating) return;
 #endif
-        if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || appImage().isEmpty() ||
-                !canInstallUpdate() || !updates->isEnabled()) return;
-        if (!pendingUpdate.isEmpty()) {
-            const auto release=std::exchange(pendingUpdate,QString());
-            applyUpdate(release);
-        } else if (!updateChecked.isValid() || updateChecked.hasExpired(6*60*60*1000)) {
-            checkUpdates(false);
-        }
+        if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || !updates->isEnabled()) return;
+        if (!updateChecked.isValid() || updateChecked.hasExpired(6*60*60*1000)) checkUpdates(false);
     }
     void checkUpdates(bool manual) {
         updateChecked.start();
@@ -1055,45 +1034,16 @@ private:
                 return;
             }
             installUpdate(release);
-            return;
-#endif
-            if (!manual) {
-                if (settings.value(QStringLiteral("autoUpdate"),true).toBool()) {
-                    pendingUpdate=release;
-                    QTimer::singleShot(0,this,[this]{autoUpdateTick();});
-                }
-                return;
-            }
-            if (appImage().isEmpty()) {
+#else
+            if (manual) {
                 QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY
                     "/releases/tag/")+release));
-                return;
+            } else {
+                updates->setText(QStringLiteral("Update available"));
+                updates->setToolTip(QStringLiteral("Open the release page or update through your package manager."));
             }
-            if (!canInstallUpdate()) {
-                error(QStringLiteral("Disconnect and turn off the kill switch before updating the service."));
-                return;
-            }
-            if (prompt(this,QStringLiteral("Update available"),
-                QStringLiteral("Install %1 and restart Mustela VPN.").arg(release),QStringLiteral("Install update")))
-                applyUpdate(release);
+#endif
         });
-    }
-    void applyUpdate(const QString &release) {
-        if (!canInstallUpdate()) return;
-        pendingUpdate.clear();
-        operationBusy=true;
-        updates->setEnabled(false);
-        updates->setText(QStringLiteral("Installing…"));
-        render();
-        if (installAppImage(this,appImage(),{QStringLiteral("--update-gui"),release})) {
-            qApp->setProperty("restartInstalled",true);
-            qApp->quit();
-            return;
-        }
-        operationBusy=false;
-        updates->setEnabled(true);
-        updates->setText(QStringLiteral("Check for updates"));
-        render();
     }
 
     QWidget *dnsPage() {
@@ -1562,13 +1512,13 @@ int main(int argc,char **argv) {
     const auto image=qEnvironmentVariable("APPIMAGE");
     if (!smoke && !image.isEmpty()) {
         QFile serviceVersion(QStringLiteral("/run/mustela-dns-version"));
-        const bool registered=QFileInfo(installedLauncher()).canonicalFilePath()==QFileInfo(image).canonicalFilePath() &&
-            serviceVersion.open(QIODevice::ReadOnly) && serviceVersion.read(32).trimmed()==MUSTELA_VERSION;
+        const bool registered=serviceVersion.open(QIODevice::ReadOnly) &&
+            serviceVersion.read(32).trimmed()==MUSTELA_VERSION;
         if (!registered) {
             const bool upgrade=QFileInfo::exists(installedService);
-            const auto detail=upgrade?QStringLiteral("Use this AppImage in its current location and update the separate VPN service. Any active Mustela VPN connection will disconnect."):
-                QStringLiteral("Use this AppImage in its current location and install the separate system service for connections, DNS, and the kill switch.");
-            if (!prompt(nullptr,upgrade?QStringLiteral("Update Mustela VPN"):QStringLiteral("Set up Mustela VPN"),
+            const auto detail=upgrade?QStringLiteral("Update the separate VPN service. Any active Mustela VPN connection will disconnect."):
+                QStringLiteral("Install the separate system service for connections, DNS, and the kill switch.");
+            if (!prompt(nullptr,upgrade?QStringLiteral("Update VPN service"):QStringLiteral("Set up Mustela VPN"),
                         detail,upgrade?QStringLiteral("Update"):QStringLiteral("Set up"))) return 0;
             if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")})) return 1;
         }
@@ -1616,6 +1566,5 @@ int main(int argc,char **argv) {
     const int result=app.exec();
     qInfo()<<"Application exiting:"<<result;
     lock.unlock();
-    if (app.property("restartInstalled").toBool() && !startInstalledImage()) return 1;
     return result;
 }

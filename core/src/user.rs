@@ -1,4 +1,4 @@
-//! All application-owned files are written under the current user's directories.
+//! Private storage primitives and the desktop user’s application data path.
 use crate::sys;
 use std::fs::{self, File};
 use std::io::Write;

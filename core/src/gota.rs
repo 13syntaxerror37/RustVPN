@@ -102,11 +102,12 @@ fn profile_value<'a>(profile: &'a str, field: &str) -> Option<&'a str> {
 }
 
 pub fn start(request: &str) -> Result<(), String> {
-    let mut fields = request.splitn(3, ' ');
+    let mut fields = request.split_ascii_whitespace();
     let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
     let mode = fields.next().ok_or("Missing WireGuard DNS mode")?;
     if mode != "default" && !dns::valid_mode(mode) { return Err("Invalid WireGuard DNS mode".into()); }
-    let profile = crate::wireguard::validate(fields.next().ok_or("Missing WireGuard profile")?)?;
+    if fields.next().is_some() { return Err("Invalid WireGuard request.".into()); }
+    let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
     let get = |field| profile_value(&profile, field);
     let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
     let public_key = PublicKey::from(key(get("PublicKey").ok_or("Missing peer key")?)?);

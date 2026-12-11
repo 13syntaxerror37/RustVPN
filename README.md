@@ -2,8 +2,8 @@
   <img src="ui/assets/mustela.png" width="92" height="92" alt="Mustela VPN ferret">
 </p>
 <h1 align="center">Mustela VPN</h1>
-<p align="center">An open-source Linux VPN client with encrypted DNS and a system-wide kill switch.</p>
-<p align="center"><a href="../../releases">Download for Linux</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
+<p align="center">An open-source VPN client for Linux and Windows with encrypted DNS and a system-wide kill switch.</p>
+<p align="center"><a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
 
 ## Choose a VPN
 
@@ -17,11 +17,11 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The desktop launcher points to the AppImage where you saved it. Keep the download in that location.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v0.9.15-x86_64.AppImage
-./MustelaVPN-v0.9.15-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.16-x86_64.AppImage
+./MustelaVPN-v0.9.16-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
@@ -58,7 +58,7 @@ How the Windows build maps the Linux design:
 | systemd-resolved `~.` domain | DNS servers on the tunnel adapter, and a filter that blocks port 53 outside the tunnel while connected |
 | systemd unit as root | Windows service running as LocalSystem |
 | Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
-| `/run`, `/var/lib/mustela`, `/etc` | `%ProgramData%\MustelaVPN`, writable only by SYSTEM and administrators |
+| `/run`, `/usr/local/mustela` | `%ProgramData%\MustelaVPN`, writable only by SYSTEM and administrators |
 | `~/.local/share/mustela` | `%LOCALAPPDATA%\MustelaVPN` |
 
 Service logs go to `%ProgramData%\MustelaVPN\service.log`. The desktop log is `%LOCALAPPDATA%\MustelaVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
@@ -67,11 +67,20 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 ### Update or uninstall
 
-AppImages check for updates automatically by default and replace the original AppImage at the same path. Updates wait until the VPN is disconnected and the kill switch is off, then ask for administrator approval. On Windows, Mustela VPN asks before each update, then downloads the installer from the release, verifies its SHA-256 digest and runs it. Use **Check for updates** in **Settings** to check manually, or turn off **Auto update** to use manual checks only. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
+On Linux, **Check for updates** opens the release page when an update is available. Automatic checks are on by default. Update the AppImage with your package manager or download the new release. When you open it, Mustela VPN asks for approval to install or update the matching system service.
 
-Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. Mustela removes its desktop launcher, service, and any old extracted desktop files. To also delete the original AppImage, run it with `--uninstall --remove-appimage`.
+On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
-Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. The desktop runs directly from the original AppImage. The service is published as a separate asset and installs without Qt or an AppImage runtime.
+Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops the service, restores system DNS and firewall settings, and removes app data. Add `--audit` to audit its installation paths. For a package-managed AppImage, remove the AppImage and its desktop entry using that same package manager. For a standalone download, pass `--uninstall --remove-appimage` to delete the original file too.
+
+### Linux storage
+
+| Directory | Contents |
+| --- | --- |
+| `$XDG_DATA_HOME/mustela` (usually `~/.local/share/mustela`) | Desktop settings, logs and public provider cache |
+| `/usr/local/mustela` | Service executable, libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, Riseup credentials, Tor state and firewall preferences. |
+
+systemd links to the service unit. Sockets, status and the active DNS configuration live under `/run` until reboot.
 
 ## DNS and traffic protection
 

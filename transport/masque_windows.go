@@ -21,7 +21,7 @@ import (
 
 const device = "MustelaVPN"
 
-// %ProgramData%\MustelaVPN\masque.json, as the service maps /var/lib/mustela.
+// %ProgramData%\MustelaVPN\masque.json, as the service maps Linux’s state directory.
 func credentials() string {
     base := os.Getenv("ProgramData")
     if !filepath.IsAbs(base) { base = `C:\ProgramData` }

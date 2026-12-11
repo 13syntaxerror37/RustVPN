@@ -436,7 +436,13 @@ fn check_updates<R: Runner>(r: &R) -> String {
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "startup" => Ok(success("Mustela VPN ready")),
+        "startup" => {
+            if kill_switch::available() {
+                wireguard::migrate_legacy();
+                riseup::migrate_legacy();
+            }
+            Ok(success("Mustela VPN ready"))
+        }
         "lock_on" => enable_lock(runner,arg1,arg2),
         "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
         "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),

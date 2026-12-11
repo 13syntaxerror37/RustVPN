@@ -21,11 +21,10 @@ appdir=$tools/AppDir
 share=$appdir/usr/share/mustela
 plugins=$appdir/usr/plugins
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
-install -m 0755 install.sh uninstall.sh "$share/"
+install -m 0755 uninstall.sh "$share/"
 install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service "$share/packaging/"
 install -m 0644 packaging/mustela.desktop build/release-repository.txt packaging/appimage/release-download.sh "$share/"
 printf '%s\n' "$version" > "$share/release-version.txt"
-install -m 0644 ui/assets/mustela.png "$share/packaging/"
 install -m 0644 ui/assets/mustela.png "$appdir/"
 install -m 0755 build/mustela "$appdir/usr/bin/"
 install -m 0755 packaging/appimage/AppRun "$appdir/"

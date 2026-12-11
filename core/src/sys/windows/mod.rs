@@ -1,6 +1,6 @@
 //! Windows implementation.
 //!
-//! Service state that Linux keeps in /run, /var/lib/mustela and /etc lives in
+//! Service state that Linux keeps in /run and /usr/local/mustela lives in
 //! %ProgramData%\MustelaVPN, which the service restricts to SYSTEM and
 //! administrators for writing. Desktop state lives in %LOCALAPPDATA%\MustelaVPN.
 pub(crate) mod dns;
@@ -81,7 +81,8 @@ pub(crate) fn state_dir() -> PathBuf {
 /// Maps the Linux service paths used by the core to their Windows location.
 pub(crate) fn path(linux: &str) -> PathBuf {
     let state = state_dir();
-    if let Some(rest) = linux.strip_prefix("/var/lib/mustela/") { return state.join(rest.replace('/', "\\")); }
+    if linux == "/usr/local/mustela/owner" { return state.join("mustela-firewall-owner"); }
+    if let Some(rest) = linux.strip_prefix("/usr/local/mustela/state/") { return state.join(rest.replace('/', "\\")); }
     if let Some(rest) = linux.strip_prefix("/run/") { return state.join("run").join(rest.replace('/', "\\")); }
     if let Some(rest) = linux.strip_prefix("/etc/") { return state.join(rest.replace('/', "\\")); }
     PathBuf::from(linux)

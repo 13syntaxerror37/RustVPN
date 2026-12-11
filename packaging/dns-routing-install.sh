@@ -9,7 +9,9 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 directory=/usr/local/mustela
 unit=/etc/systemd/system/mustela.service
 legacy_policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
-owner=/etc/mustela-firewall-owner
+owner=$directory/owner
+legacy_owner=/etc/mustela-firewall-owner
+legacy_state=/var/lib/mustela
 if [ "$#" = 2 ] && [ -n "${PKEXEC_UID-}" ]; then
     approval=$2
     uid=$PKEXEC_UID
@@ -32,12 +34,15 @@ for path in /usr/local /etc/systemd /etc/systemd/system; do
     [ -d "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %u "$path")" = 0 ] &&
         [ "$((0$(stat -c %a "$path") & 022))" -eq 0 ] || die "Unsafe directory: $path"
 done
-for path in "$directory" "$directory/mustela-service" "$unit" "$owner"; do
+for path in "$directory" "$directory/mustela-service" "$directory/state" "$owner" "$directory/mustela.service" "$legacy_state"; do
     [ ! -L "$path" ] || die "Refusing symbolic link: $path"
 done
 if [ -e "$directory" ]; then
     [ -d "$directory" ] && [ "$(stat -c %u "$directory")" = 0 ] &&
         [ "$((0$(stat -c %a "$directory") & 022))" -eq 0 ] || die "Unsafe directory: $directory"
+fi
+if [ -L "$unit" ] && [ "$(readlink -- "$unit")" != "$directory/mustela.service" ]; then
+    die "Refusing an unrelated service link: $unit"
 fi
 if [ -e "$unit" ]; then
     [ -f "$unit" ] && grep -Fxq "ExecStart=$directory/mustela-service --dns-router" "$unit" ||
@@ -46,7 +51,7 @@ fi
 if [ -d "$directory" ]; then
     unexpected=$(find "$directory" -mindepth 1 -maxdepth 1 \
         ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service ! -name lib \
-        ! -name '.mustela-service.*' -print -quit)
+        ! -name state ! -name owner ! -name mustela.service ! -name '.mustela-service.*' -print -quit)
     [ -z "$unexpected" ] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
 
@@ -79,12 +84,28 @@ esac
 grep -Fxq "ExecStart=$directory/mustela-service --dns-router" "$temp/new-unit" ||
     die 'The package contains an invalid Mustela VPN unit.'
 
-for item in unit owner; do
-    case $item in unit) path=$unit;; owner) path=$owner;; esac
-    if [ -f "$path" ]; then cp -p -- "$path" "$temp/previous-$item"; fi
-done
+if [ -L "$unit" ]; then
+    touch "$temp/previous-unit-link"
+elif [ -f "$unit" ]; then
+    cp -p -- "$unit" "$temp/previous-unit"
+fi
+install -d -m 0700 "$temp/new/state"
+install -m 0644 "$temp/new-unit" "$temp/new/mustela.service"
+printf '%s\n' "$uid" > "$temp/new-owner"
+install -m 0644 "$temp/new-owner" "$temp/new/owner"
+
+state=$directory/state
+if [ ! -d "$state" ]; then state=$legacy_state; fi
+if [ -d "$state" ]; then
+    [ "$(stat -c %u "$state")" = 0 ] && [ "$((0$(stat -c %a "$state") & 022))" -eq 0 ] ||
+        die "Unsafe Mustela state directory: $state"
+    invalid=$(find "$state" \( ! -type f ! -type d -o ! -user root \) -print -quit)
+    [ -z "$invalid" ] || die 'Unexpected file in Mustela service state.'
+fi
+was_active=false
 if [ -f "$unit" ]; then
     if systemctl is-active --quiet mustela.service; then
+        was_active=true
         [ "$approval" = disconnect ] || [ ! -e /sys/class/net/mustela0 ] ||
             die 'The VPN is connected. Disconnect it or approve disconnecting when opening the new AppImage.'
     fi
@@ -92,8 +113,19 @@ if [ -f "$unit" ]; then
         if systemctl is-active --quiet mustela.service; then die 'The previous service could not be stopped.'; fi
     }
 fi
+# Copy after stopping the service so that live credentials cannot change during the upgrade.
+if [ -d "$state" ] && ! (cp -a -- "$state/." "$temp/new/state/" &&
+    chmod -R go-rwx "$temp/new/state"); then
+    if $was_active; then
+        systemctl start mustela.service || die 'Could not copy the service data or restart the previous service.'
+    fi
+    die 'Could not copy the service data.'
+fi
+
 service_ready() {
-    systemctl daemon-reload && systemctl enable --now mustela.service || return 1
+    service_name=mustela.service
+    [ ! -L "$unit" ] || service_name=$directory/mustela.service
+    systemctl daemon-reload && systemctl enable --now "$service_name" || return 1
     attempts=0
     while [ "$attempts" -lt 80 ]; do
         if [ -s /run/mustela-dns-version ] && systemctl is-active --quiet mustela.service; then return 0; fi
@@ -104,19 +136,21 @@ service_ready() {
 }
 apply_install() {
     if [ -d "$directory" ]; then mv -- "$directory" "$temp/previous" || return 1; fi
-    mv -- "$temp/new" "$directory" && install -m 0644 "$temp/new-unit" "$unit" &&
-        printf '%s\n' "$uid" > "$temp/new-owner" && install -m 0644 "$temp/new-owner" "$owner" || return 1
+    mv -- "$temp/new" "$directory" && ln -sfn -- "$directory/mustela.service" "$unit" || return 1
     rm -f -- /run/mustela-dns-version && service_ready
 }
 if ! apply_install; then
     systemctl disable --now mustela.service || :
     if [ ! -d "$temp/new" ]; then rm -rf -- "$directory"; fi
     if [ -d "$temp/previous" ]; then mv -- "$temp/previous" "$directory"; fi
-    for item in unit owner; do
-        case $item in unit) path=$unit;; owner) path=$owner;; esac
-        if [ -f "$temp/previous-$item" ]; then install -m 0644 "$temp/previous-$item" "$path"
-        else rm -f -- "$path"; fi
-    done
+    if [ -f "$temp/previous-unit-link" ]; then
+        ln -sfn -- "$directory/mustela.service" "$unit"
+    elif [ -f "$temp/previous-unit" ]; then
+        rm -f -- "$unit"
+        install -m 0644 "$temp/previous-unit" "$unit"
+    else
+        rm -f -- "$unit"
+    fi
     rm -f -- /run/mustela-dns-version
     if [ -f "$unit" ]; then
         service_ready || die 'The previous installation was restored but its service could not start.'
@@ -125,4 +159,5 @@ if ! apply_install; then
     systemctl daemon-reload
     die 'The Mustela VPN service could not start.'
 fi
-rm -f -- "$legacy_policy"
+rm -f -- "$legacy_policy" "$legacy_owner"
+rm -rf -- "$legacy_state"

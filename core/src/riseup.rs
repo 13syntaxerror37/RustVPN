@@ -199,7 +199,7 @@ fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
         result=>result
     }.map_err(|e|format!("Riseup HTTPS {url}: {e}"))
 }
-fn read_credential(path: &std::path::Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_credential(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     fs::File::open(path).and_then(|file| file.take(65_537).read_to_end(&mut bytes))
         .map_err(|error| error.to_string())?;
@@ -207,26 +207,62 @@ fn read_credential(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn credentials<R: Runner>(r: &R, dir: &std::path::Path) -> Result<(), String> {
-    use crate::riseup_pem::{validate_ca, validate_client};
+pub(crate) fn credential_directory() -> std::path::PathBuf {
+    crate::sys::path("/usr/local/mustela/state/riseup")
+}
 
-    let ca_path = dir.join("ca.pem");
-    let client_path = dir.join("client.pem");
-    let fresh_ca = fs::metadata(&ca_path).ok().and_then(|meta| meta.modified().ok())
-        .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
-    if (!fresh_ca && !crate::kill_switch::armed())
-        || read_credential(&ca_path).and_then(|bytes| validate_ca(&bytes)).is_err()
-    {
-        let ca = download(r, "riseup-ca")?;
+pub(crate) fn service_import(name: &str, pem: &str) -> Result<(),String> {
+    if pem.len()>12_288 { return Err("Riseup credential file is too large.".into()); }
+    let (file,validate): (&str,fn(&[u8])->Result<(),String>)=match name {
+        "ca" => ("ca.pem",crate::riseup_pem::validate_ca),
+        "client" => ("client.pem",crate::riseup_pem::validate_client),
+        _ => return Err("Unknown Riseup credential.".into()),
+    };
+    let destination=credential_directory().join(file);
+    if read_credential(&destination).and_then(|bytes| validate(&bytes)).is_ok() { return Ok(()); }
+    validate(pem.as_bytes())?;
+    user::write_private(&destination,pem.as_bytes())
+}
+
+pub(crate) fn migrate_legacy() {
+    let Ok(data)=user::data_dir() else { return; };
+    for (name,file) in [("ca","ca.pem"),("client","client.pem")] {
+        let path=data.join("riseup").join(file);
+        if !path.is_file() || path.is_symlink() { continue; }
+        let result=read_credential(&path).and_then(|bytes| {
+            let pem=std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+            crate::kill_switch::request(&format!("riseup-migrate {name} {pem}"))
+        });
+        if result.is_ok() {
+            if let Err(error)=fs::remove_file(&path) {
+                crate::diagnostic("WARN",&format!("Could not remove legacy Riseup credential: {error}"));
+            }
+        } else {
+            crate::diagnostic("WARN","Kept an existing Riseup credential because the service could not migrate it.");
+        }
+    }
+}
+
+pub(crate) fn service_credentials() -> Result<(), String> {
+    prepare_credentials(&credential_directory(), crate::kill_switch::control_get)
+}
+
+fn prepare_credentials(dir: &std::path::Path, fetch: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
+    use crate::riseup_pem::{validate_ca, validate_client};
+    let ca_path=dir.join("ca.pem");
+    let client_path=dir.join("client.pem");
+    let fresh_ca=fs::metadata(&ca_path).ok().and_then(|meta|meta.modified().ok())
+        .and_then(|modified|modified.elapsed().ok()).is_some_and(|age| age<Duration::from_secs(86_400));
+    if (!fresh_ca && !crate::kill_switch::armed()) ||
+        read_credential(&ca_path).and_then(|bytes|validate_ca(&bytes)).is_err() {
+        let ca=fetch("riseup-ca")?;
         validate_ca(ca.as_bytes())?;
-        user::write_private(&ca_path, ca.as_bytes())?;
+        user::write_private(&ca_path,ca.as_bytes())?;
     }
-    if read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_ok() {
-        return Ok(());
-    }
-    let client = download(r, "riseup-cert")?;
+    if read_credential(&client_path).and_then(|bytes|validate_client(&bytes)).is_ok() { return Ok(()); }
+    let client=fetch("riseup-cert")?;
     validate_client(client.as_bytes())?;
-    user::write_private(&client_path, client.as_bytes())
+    user::write_private(&client_path,client.as_bytes())
 }
 
 fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
@@ -282,9 +318,7 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
 }
 
 pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),String>{
-    let dir=user::data_dir()?.join("riseup");
-    user::private_dir(&dir)?;
-    credentials(r,&dir)?;
+    crate::kill_switch::request("riseup-prepare")?;
     prepare_gateways(r,region,protocol).map(drop)
 }
 
@@ -318,13 +352,12 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let source = crate::attempt::source();
     let mut ranked=std::thread::scope(|scope| {
-        let certificates=scope.spawn(||crate::attempt::scoped(source, || credentials(r,&dir)));
+        let certificates=scope.spawn(||crate::attempt::scoped(source, || crate::kill_switch::request("riseup-prepare")));
         let list=prepare_gateways(r,region,protocol);
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
         list
     })?;
     crate::attempt::check()?;
-    let ca = dir.join("ca.pem"); let pem = dir.join("client.pem");
     // Networks that block UDP usually also block 1194/tcp silently, so try web ports first.
     if protocol == "tcp" { for (gateway, _) in &mut ranked { gateway.ports.sort_by_key(|port| tcp_port_rank(*port)); } }
     let port_count = ranked.iter().map(|(gateway, _)| gateway.ports.len()).max().unwrap_or(0);
@@ -338,13 +371,8 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     }
     crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-    let encode = |path: &std::path::Path| fs::read(path).map(|bytes| {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
-    }).map_err(|error| format!("Could not read Riseup credentials: {error}"));
-    let ca = encode(&ca)?;
-    let client = encode(&pem)?;
     let mode = mode.unwrap_or("default");
-    if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes} {ca} {client}")) {
+    if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")) {
         crate::kill_switch::after_disconnect()?;
         return Err(error);
     }
@@ -460,14 +488,10 @@ mod tests {
         let prepared=dir.0.join("prepared"); fs::create_dir(&prepared).unwrap();
         fs::copy(path("server.pem"),prepared.join("ca.pem")).unwrap();
         fs::copy(path("combined.pem"),prepared.join("client.pem")).unwrap();
-        credentials(&System,&prepared).unwrap();
-        struct NoCommands;
-        impl Runner for NoCommands {
-            fn run(&self,_:&str,_:&[&str],_:u64)->Result<crate::Reply,String> {Err("Unexpected subprocess".into())}
-        }
-        credentials(&NoCommands,&prepared).unwrap();
-        fs::write(prepared.join("client.pem"),"changed").unwrap();
-        assert!(credentials(&NoCommands,&prepared).is_err());
+        let offline = |_: &str| Err("Unexpected network request".to_owned());
+        prepare_credentials(&prepared, offline).unwrap();
+        fs::write(prepared.join("client.pem"), "changed").unwrap();
+        assert!(prepare_credentials(&prepared, offline).is_err());
         let wrong_key = fs::read_to_string(path("server.key")).unwrap();
         fs::write(path("mismatch.pem"), format!("{wrong_key}{certificate}")).unwrap();
         assert!(crate::riseup_pem::validate_client(&fs::read(path("mismatch.pem")).unwrap()).is_err());
