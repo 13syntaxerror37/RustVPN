@@ -21,7 +21,7 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl a
 
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install `rustvpn.service`, and adds a launcher to your application menu. The desktop launcher and service share one executable in the root-owned `/usr/local/rustvpn` directory. The service authorizes privileged requests from the installing account.
 
-For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, libcurl, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, and iputils.
+For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
 ### Update or uninstall
 
@@ -31,8 +31,8 @@ Quit RustVPN before uninstalling. Run `bash uninstall.sh --audit` to list curren
 
 ## DNS and traffic protection
 
-- **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. DoH3 requires HTTP/3 support in libcurl. DoQ requires QUIC support in OpenSSL. RustVPN binds these queries to the tunnel and uses systemd-resolved for local caching.
-- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While disconnected, the service can briefly use its own HTTPS sockets for provider registration, Riseup directory and certificate requests, and engine-update checks, including HTTPS DNS bootstrap.
+- **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. RustVPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
+- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and engine-update checks use embedded Arti by default. The temporary exception admits only marked Tor relay sockets. If Tor setup is disabled or fails, these offline requests are blocked. VPN handshake traffic still uses the provider endpoint or bridge.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
 ## Troubleshooting

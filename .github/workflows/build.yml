@@ -6,7 +6,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     outputs:
-      compiler-error: ${{ steps.compile.outputs.error || steps.openvpn-smoke.outputs.error }}
+      compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -23,7 +23,15 @@ jobs:
           sudo apt-get install -y qt6-base-dev cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
-        run: cargo test --lib
+        id: rust-tests
+        run: |
+          set +e
+          cargo test --lib 2>&1 | tee rust-test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf 'error=%s\n' "$(awk '/^error/ {print; getline; print}' rust-test.log | head -8 | paste -sd ' ' | cut -c1-240)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
       - name: Verify pinned installer engine selection
         run: |
           mkdir -p build
@@ -148,7 +156,7 @@ jobs:
           set -o pipefail
           openssl version
           (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &&
-            cmake --build build --target rustvpn_openvpn3 doh_native --parallel 2) 2>&1 | tee arch-build.log
+            cmake --build build --target rustvpn_openvpn3 --parallel 2) 2>&1 | tee arch-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             printf 'error=%s\n' "$(awk '/error:|CMake Error/ {print; getline; print; exit}' arch-build.log | paste -sd ' ' | cut -c1-175)" >> "$GITHUB_OUTPUT"

@@ -125,7 +125,10 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     let path = Path::new(PATH);
     if path.is_file() { return Ok(()); }
     let (_, public) = key_pair()?;
-    let serial = checked(&crate::System, "date", &["+%s%N"], 5)?;
+    let mut serial = [0u8; 8];
+    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut serial))
+        .map_err(|error| format!("Could not generate a WARP device identifier: {error}"))?;
+    let serial = format!("{:016x}", u64::from_be_bytes(serial));
     let timestamp = checked(&crate::System, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)?;
     let payload = format!(r#"{{"key":{},"tos":{},"install_id":"","fcm_token":"","serial_number":{},"locale":"en_US","model":"PC","os_version":"","key_type":"curve25519","tunnel_type":"wireguard"}}"#,
         quote(&public), quote(&timestamp), quote(&serial));

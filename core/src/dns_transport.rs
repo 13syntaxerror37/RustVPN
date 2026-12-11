@@ -1,5 +1,6 @@
 //! Encrypted DNS connections belong to a single tunnel session.
 use bytes::{Buf, Bytes};
+use futures::{stream, StreamExt};
 use http::{header, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2;
@@ -37,9 +38,9 @@ pub(crate) struct Upstream {
 impl Upstream {
     pub(crate) fn new(device: &'static str, adguard: bool, ipv6: bool, primary: ProtocolKind, fallback: bool) -> Self {
         let (host, addresses): (_, &[_]) = if adguard {
-            ("dns.adguard-dns.com", &["94.140.14.14", "2a10:50c0::ad1:ff", "94.140.15.15", "2a10:50c0::ad2:ff"])
+            ("dns.adguard-dns.com", &["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"])
         } else {
-            ("dns.quad9.net", &["9.9.9.9", "2620:fe::fe", "149.112.112.112", "2620:fe::9"])
+            ("dns.quad9.net", &["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"])
         };
         let addresses = if ipv6 { addresses } else if adguard { &["94.140.14.14", "94.140.15.15"] }
             else { &["9.9.9.9", "149.112.112.112"] };
@@ -77,13 +78,18 @@ impl Upstream {
             let mut pool = pool.lock().await;
             if pool.as_ref().is_some_and(|(current, _)| current == index) { *pool = None; }
         }
-        for (index, ip) in self.addresses.iter().enumerate() {
-            let result = tokio::time::timeout(ATTEMPT, async {
+        let attempts = self.addresses.iter().enumerate().map(|(index, ip)| async move {
+            tokio::time::timeout(ATTEMPT, async {
+                // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
+                if self.addresses.len() == 4 && index % 2 == 1 { tokio::time::sleep(Duration::from_millis(30)).await; }
                 let conn = self.connect(ip.parse().expect("fixed resolver IP"), protocol).await?;
                 let reply = self.exchange(conn.clone(), query).await?;
                 *pool.lock().await = Some((index, conn));
                 Ok(reply)
-            }).await;
+            }).await
+        });
+        let mut attempts = Box::pin(stream::iter(attempts).buffer_unordered(2));
+        while let Some(result) = attempts.next().await {
             match result {
                 Ok(Ok(reply)) => return Ok(reply),
                 Ok(Err(error)) => last = error,

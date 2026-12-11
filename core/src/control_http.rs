@@ -44,17 +44,17 @@ async fn send(
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
         .map_err(|error| format!("HTTPS setup failed: {error}"))?;
-    let driver = tokio::spawn(connection);
-    let result = async {
-        let response = sender.send_request(request).await.map_err(|_| "HTTPS request failed")?;
-        let status = response.status().as_u16();
-        let bytes = Limited::new(response.into_body(), LIMIT).collect().await
-            .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
-        let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTPS response was not UTF-8")?;
-        Ok(Reply { status, body })
-    }.await;
-    driver.abort();
-    result
+    struct Driver(tokio::task::AbortHandle);
+    impl Drop for Driver {
+        fn drop(&mut self) { self.0.abort(); }
+    }
+    let _driver = Driver(tokio::spawn(connection).abort_handle());
+    let response = sender.send_request(request).await.map_err(|_| "HTTPS request failed")?;
+    let status = response.status().as_u16();
+    let bytes = Limited::new(response.into_body(), LIMIT).collect().await
+        .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTPS response was not UTF-8")?;
+    Ok(Reply { status, body })
 }
 
 pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {

@@ -330,6 +330,7 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("warp",warp.join().unwrap_or_else(|_|failure("WARP status unavailable"))),
             ("proton",proton.join().unwrap_or_else(|_|failure("Proton VPN status unavailable"))),
             ("firewall_armed",kill_switch::armed().to_string()), ("offline_lock",kill_switch::locked().to_string()),
+            ("tor_setup",kill_switch::tor_setup_enabled().to_string()),
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
@@ -390,6 +391,8 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
         "lock_on" => enable_lock(runner,arg1,arg2),
+        "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
+        "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "engine_updates" => return engine_updates(runner),

@@ -394,7 +394,7 @@ private:
     QLabel *stateLabel=nullptr, *endpoint=nullptr, *profileNotice=nullptr;
     QLabel *noticeText=nullptr;
     QFrame *notice=nullptr;
-    Switch *dnsFallback=nullptr, *offlineLock=nullptr;
+    Switch *dnsFallback=nullptr, *offlineLock=nullptr, *torSetup=nullptr;
     QWidget *dnsOptions=nullptr;
     QAction *trayAction=nullptr, *wireguardSetupAction=nullptr;
     QSystemTrayIcon *tray=nullptr;
@@ -472,6 +472,12 @@ private:
             offlineLock->setChecked(!enabled);
             if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
             run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
+        });
+        torSetup=addToggle(QStringLiteral("Tor for offline setup"),
+            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. Turning this off blocks those requests until a VPN is connected or the kill switch is off."),true);
+        connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
+            torSetup->setChecked(!enabled);
+            run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});
         });
         auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
             QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
@@ -680,10 +686,6 @@ private:
             (dnsFallback->isChecked()?QStringLiteral("-fallback"):QString());
     }
     bool systemOwnsDns() const { return dnsState.value(QStringLiteral("global_route")).toBool(); }
-    bool preferredDnsAvailable() const {
-        return dnsState.value(dnsMode->currentData().toString()==QStringLiteral("doq")?
-            QStringLiteral("doq_available"):QStringLiteral("available")).toBool();
-    }
     bool defaultDns() const { return dnsProvider==QStringLiteral("default"); }
     bool customDns() const { return dnsProvider==QStringLiteral("quad9") || dnsProvider==QStringLiteral("adguard"); }
     bool active(const QString &state) const { return state==QStringLiteral("connected") || state==QStringLiteral("connecting") || state==QStringLiteral("disconnecting"); }
@@ -752,6 +754,7 @@ private:
         const bool canCancel=operationBusy && (intent==Intent::Connect || enrollingWarp) && !cancelling;
         power->setEnabled(canCancel || (!operationBusy && ready && display!=QStringLiteral("disconnecting")));
         offlineLock->setEnabled(initialized && !operationBusy && intent==Intent::None && (online || !engaged));
+        torSetup->setEnabled(initialized && !operationBusy && intent==Intent::None && !engaged);
         power->setAccessibleName(canCancel?QStringLiteral("Cancel connection"):
             engaged?QStringLiteral("Disconnect VPN"):QStringLiteral("Connect VPN"));
         power->setToolTip(protonMissing?QStringLiteral("Import a WireGuard profile in the VPN tab"):power->accessibleName());
@@ -874,6 +877,7 @@ private:
             if(!reply.value(QStringLiteral("ok")).toBool()) {error(reply.value(QStringLiteral("message")).toString());return;}
             latest=reply; dnsState=reply.value(QStringLiteral("dns")).toObject();
             offlineLock->setChecked(reply.value(QStringLiteral("offline_lock")).toBool() || reply.value(QStringLiteral("firewall_armed")).toBool());
+            torSetup->setChecked(reply.value(QStringLiteral("tor_setup")).toBool(true));
             firewallArmed=reply.value(QStringLiteral("firewall_armed")).toBool();
             if(!initialized) {
                 if (!active(latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString())) {
@@ -987,10 +991,6 @@ private:
         return accepted;
     }
     void requestVpn(bool down) {
-        if (!down && customDns() && !preferredDnsAvailable() && !dnsFallback->isChecked()) {
-            error(QStringLiteral("The selected DNS protocol is unavailable. Choose another protocol or enable fallbacks."));
-            return;
-        }
         intent=down?Intent::Disconnect:Intent::Connect;
         dnsSetup=DnsSetup::Pending;
         run(down?QStringLiteral("disconnect"):QStringLiteral("connect"),selectedProvider,down?QString():connectionOptions());

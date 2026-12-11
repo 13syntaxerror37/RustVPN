@@ -6,6 +6,7 @@ use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
 
 const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
 const SOCKET: &str = "/run/rustvpn-firewall.sock";
+const TOR_OFF: &str = "/var/lib/rustvpn/tor-setup-off";
 const LOCK: &str = "/var/lib/rustvpn/block-offline";
 const ARMED: &str = "/run/rustvpn-killswitch-armed";
 const TABLE: &str = "rustvpn_killswitch";
@@ -94,6 +95,8 @@ pub(crate) fn release() -> Result<(), String> {
     if available() { request("release") } else { Ok(()) }
 }
 
+pub(crate) fn tor_setup_enabled() -> bool { !std::path::Path::new(TOR_OFF).is_file() }
+
 pub(crate) fn locked() -> bool { std::path::Path::new(LOCK).is_file() }
 
 pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
@@ -133,6 +136,9 @@ fn idle<R: Runner>(r: &R, control_https: bool) -> Result<(), String> {
 pub(crate) fn with_control_https<T>(enroll: impl FnOnce(bool) -> Result<T, String>) -> Result<T, String> {
     if !armed() || !offline_armed() { return enroll(false); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
+    if !tor_setup_enabled() {
+        return Err("Tor setup is disabled. Enable it to make setup requests while the kill switch is blocking traffic.".into());
+    }
     if !locked() || !offline_armed() {
         return Err("Direct VPN control requests are only allowed while the kill switch is idle.".into());
     }
@@ -258,6 +264,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         return enable(r, || arm(r, rule));
     }
     match message {
+        "tor-setup-on" => remove_marker(TOR_OFF),
+        "tor-setup-off" => fs::write(TOR_OFF, "off").map_err(|error| error.to_string()),
         "lock" => enable(r, || idle(r, false)),
         "idle" if locked() => idle(r, false),
         "release" if locked() => Err("Turn off the kill switch first.".into()),

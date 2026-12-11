@@ -58,7 +58,7 @@ pub fn status<R: Runner>(r: &R) -> String {
     let state=service_mode();
     let (servers,domains)=if state.is_some() {system_dns(r).unwrap_or_default()} else {Default::default()};
     let selected=state.is_some() && global_value(&servers)==dns::ADDRESS && global_conflict(&servers,&domains);
-    object(&[("ok","true".into()),("available","true".into()),("doq_available","true".into()),
+    object(&[("ok","true".into()),
         ("mode",quote(state.as_ref().map(|(_,mode)|mode.as_str()).unwrap_or(""))),
         ("running",selected.to_string()),("selected",selected.to_string()),
         ("global_route",(!selected && global_conflict(&servers,&domains)).to_string())])
