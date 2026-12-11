@@ -73,7 +73,7 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
 
 async fn connect_ipv4(address: std::net::Ipv4Addr, guarded: bool) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
-    if guarded { socket2::SockRef::from(&socket).set_mark(SETUP_MARK)?; }
+    if guarded { crate::sys::mark_socket(socket2::SockRef::from(&socket), SETUP_MARK)?; }
     socket.connect((address, 443).into()).await
 }
 

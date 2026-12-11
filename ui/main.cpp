@@ -60,13 +60,29 @@
 #include <algorithm>
 #include <utility>
 #include <cstdio>
+#include <cstring>
+#ifdef _WIN32
+#include <QSettings>
+#include <windows.h>
+#include <shellapi.h>
+#else
 #include <unistd.h>
+#endif
 #include <memory>
 
+#ifdef _WIN32
+#define MUSTELA_PROTON_HINT "Generate a WireGuard configuration in your Proton account."
+#else
+#define MUSTELA_PROTON_HINT "Generate a Linux WireGuard profile in your Proton account."
+#endif
 extern "C" {
 char *mustela_request(const char *, const char *, const char *);
 void mustela_free(char *);
 }
+#ifdef _WIN32
+extern "C" int mustela_headless();
+int mustelaOpenVpn3Client();
+#endif
 static QJsonObject invoke(const QString &action, const QString &a = {}, const QString &b = {}) {
     const auto aa=action.toUtf8(), ba=a.toUtf8(), ca=b.toUtf8();
     char *raw=mustela_request(aa.constData(),ba.constData(),ca.constData());
@@ -454,8 +470,8 @@ public:
         });
         if (!smoke && QSystemTrayIcon::isSystemTrayAvailable()) tray->show();
         qApp->installEventFilter(this);
-        selectedProvider=settings.value(QStringLiteral("provider"),QStringLiteral("riseup")).toString();
-        if (!vpnCards.contains(selectedProvider)) selectedProvider=QStringLiteral("riseup");
+        selectedProvider=settings.value(QStringLiteral("provider"),defaultProvider()).toString();
+        if (!vpnCards.contains(selectedProvider) || vpnCards.value(selectedProvider)->isHidden()) selectedProvider=defaultProvider();
         selectProvider(selectedProvider);
         autoConnectPending=!smoke && settings.value(QStringLiteral("autoConnect"),false).toBool();
         jobs.setMaxThreadCount(2);
@@ -696,6 +712,36 @@ private:
     QPoint dragStart, dragOffset;
     bool dragging=false, manualDrag=false;
 
+#ifdef _WIN32
+    bool updating=false;
+    void installUpdate(const QString &release) {
+        updating=true;
+        auto *progress=new QDialog(this);
+        setupDialog(*progress,QStringLiteral("Updating Mustela VPN"),
+            QStringLiteral("Downloading Mustela VPN %1…").arg(release.mid(1)),false);
+        progress->setWindowModality(Qt::WindowModal);
+        progress->setWindowFlag(Qt::WindowCloseButtonHint,false);
+        progress->show();
+        background([release]{return invoke(QStringLiteral("download_update"),release);},[this,progress](const QJsonObject &reply){
+            progress->deleteLater();
+            updating=false;
+            const auto path=QDir::toNativeSeparators(reply.value(QStringLiteral("path")).toString());
+            if (!reply.value(QStringLiteral("ok")).toBool() || path.isEmpty()) {
+                error(reply.value(QStringLiteral("message")).toString(QStringLiteral("The update could not be downloaded.")));
+                return;
+            }
+            // ShellExecute shows the administrator prompt the installer needs;
+            // CreateProcess would refuse an executable that requires elevation.
+            const auto result=reinterpret_cast<quintptr>(ShellExecuteW(nullptr,L"open",reinterpret_cast<LPCWSTR>(path.utf16()),
+                L"/SILENT",nullptr,SW_SHOWNORMAL));
+            if (result<=32) {
+                error(QStringLiteral("The update was downloaded but not started. Approve the administrator prompt to install it."));
+                return;
+            }
+            qApp->quit();
+        });
+    }
+#endif
     QThreadPool jobs;
     QTabBar *tabs=nullptr;
     QStackedWidget *pages=nullptr;
@@ -729,10 +775,36 @@ private:
         };
         return policies.value(provider);
     }
+#ifdef _WIN32
+    // Windows starts per-user login items from the Run key.
+    static QSettings &runKey() {
+        static QSettings key(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),QSettings::NativeFormat);
+        return key;
+    }
+    QString loginEntry() const { return QStringLiteral("MustelaVPN"); }
+    bool startsAtLogin() const {
+        // Builds released as RustVPN used that entry, for an executable an upgrade removes.
+        auto &key=runKey();
+        if (key.contains(QStringLiteral("RustVPN"))) {
+            key.remove(QStringLiteral("RustVPN"));
+            key.setValue(loginEntry(),QStringLiteral("\"%1\" --tray").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())));
+            key.sync();
+        }
+        return key.contains(loginEntry());
+    }
+    bool setStartAtLogin(bool enabled) {
+        auto &key=runKey();
+        if (!enabled) key.remove(loginEntry());
+        else key.setValue(loginEntry(),QStringLiteral("\"%1\" --tray").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())));
+        key.sync();
+        return key.status()==QSettings::NoError;
+    }
+#else
     QString loginEntry() const {
         return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation))
             .filePath(QStringLiteral("autostart/mustela-login.desktop"));
     }
+    bool startsAtLogin() const { return QFileInfo::exists(loginEntry()); }
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
         if (!enabled) return !QFileInfo::exists(path) || QFile::remove(path);
@@ -752,6 +824,7 @@ private:
         QSaveFile file(path);
         return file.open(QIODevice::WriteOnly) && file.write(content)==content.size() && file.commit();
     }
+#endif
     QWidget *connectionPage() {
         auto *page=new QWidget; auto *box=new QVBoxLayout(page); box->setContentsMargins(0,12,0,0); box->setSpacing(14);
         auto *cardBox=new QVBoxLayout;
@@ -808,11 +881,11 @@ private:
         region=addOption(QStringLiteral("VPN region"));
         region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let Mustela VPN rank the available gateways."));
         protocol=addOption(QStringLiteral("VPN protocol"));
-        protocol->setToolTip(QStringLiteral("Choose obfs4 to connect through a Riseup censorship bridge."));
+        protocol->setToolTip(QStringLiteral("Choose TCP for networks that block UDP."));
         vpnOptions->addWidget(riseupOptions);
         region->addItem(QStringLiteral("Automatic"),QStringLiteral("auto"));
         protocol->addItem(QStringLiteral("OpenVPN UDP"),QStringLiteral("udp"));
-        protocol->addItem(QStringLiteral("Censorship bridge (obfs4)"),QStringLiteral("obfs4"));
+        protocol->addItem(QStringLiteral("OpenVPN TCP"),QStringLiteral("tcp"));
         region->setCurrentIndex(qMax(0,region->findData(settings.value(QStringLiteral("region")))));
         protocol->setCurrentIndex(qMax(0,protocol->findData(settings.value(QStringLiteral("riseupProtocol")))));
         connect(region,&QComboBox::currentIndexChanged,this,[this]{
@@ -833,7 +906,7 @@ private:
         vpnOptions->addWidget(warpOptions);
         auto *protonOptions=new QWidget;
         auto *protonRows=settingsLayout(protonOptions);
-        protonInstructions=label(QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
+        protonInstructions=label(QStringLiteral(MUSTELA_PROTON_HINT));
         protonInstructions->setWordWrap(true);
         protonRows->addWidget(protonInstructions);
         auto *protonActions=new QHBoxLayout;
@@ -891,14 +964,18 @@ private:
             if (!enabled) autoConnectPending=false;
         });
         auto *autoStart=addToggle(QStringLiteral("Start at login"),
-            QStringLiteral("Start Mustela VPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
+            QStringLiteral("Start Mustela VPN in the system tray when you log in."),startsAtLogin());
         connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
             if (setStartAtLogin(enabled)) return;
             autoStart->setChecked(!enabled);
             error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
         });
         auto *autoUpdate=addToggle(QStringLiteral("Auto update"),
+#ifdef _WIN32
+            QStringLiteral("Check for new versions automatically and offer to install them. Administrator approval is still required."),
+#else
             QStringLiteral("Automatically check for and install AppImage updates when disconnected. Administrator approval is still required."),
+#endif
             settings.value(QStringLiteral("autoUpdate"),true).toBool());
         connect(autoUpdate,&QAbstractButton::clicked,this,[this](bool enabled){
             settings.setValue(QStringLiteral("autoUpdate"),enabled);
@@ -930,6 +1007,12 @@ private:
             !active(vpnState) && !firewallArmed && !offlineLock->isChecked();
     }
     void autoUpdateTick() {
+#ifdef _WIN32
+        // Windows asks before each update, so it checks whether or not a VPN is connected.
+        if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || updating || !updates->isEnabled()) return;
+        if (!updateChecked.isValid() || updateChecked.hasExpired(6*60*60*1000)) checkUpdates(false);
+        return;
+#endif
         if (!settings.value(QStringLiteral("autoUpdate"),true).toBool() || appImage().isEmpty() ||
                 !canInstallUpdate() || !updates->isEnabled()) return;
         if (!pendingUpdate.isEmpty()) {
@@ -956,6 +1039,19 @@ private:
                 if (manual) prompt(this,QStringLiteral("Up to date"),QStringLiteral("You’re running the latest version of Mustela VPN."));
                 return;
             }
+#ifdef _WIN32
+            // Asked automatically once per release; Check for updates always asks.
+            if (updating || (!manual && settings.value(QStringLiteral("declinedUpdate")).toString()==release)) return;
+            if (!prompt(this,QStringLiteral("Update available"),
+                QStringLiteral("Mustela VPN %1 is available. You have %2.\n\nDownload and install it now? "
+                    "The VPN disconnects while it updates.").arg(release.mid(1),QCoreApplication::applicationVersion()),
+                QStringLiteral("Update"))) {
+                settings.setValue(QStringLiteral("declinedUpdate"),release);
+                return;
+            }
+            installUpdate(release);
+            return;
+#endif
             if (!manual) {
                 if (settings.value(QStringLiteral("autoUpdate"),true).toBool()) {
                     pendingUpdate=release;
@@ -1073,6 +1169,13 @@ private:
     bool usingMasque() const {return selectedProvider==QStringLiteral("warp") && warpProtocol->currentIndex()==1;}
     QComboBox *warpProtocol=nullptr;
     bool usingWireGuard() const { return selectedProvider!=QStringLiteral("riseup"); }
+    static QString defaultProvider() {
+#ifdef _WIN32
+        return QStringLiteral("warp");
+#else
+        return QStringLiteral("riseup");
+#endif
+    }
     QString providerTitle() const { return vpnCards.value(selectedProvider)->choice->accessibleName(); }
     void selectProvider(const QString &id) {
         auto *card=vpnCards.value(id);
@@ -1132,7 +1235,7 @@ private:
         const auto protonState=latest.value(QStringLiteral("proton")).toObject().value(QStringLiteral("state")).toString();
         const bool protonReady=protonState==QStringLiteral("disconnected") || active(protonState);
         protonInstructions->setText(protonReady?QStringLiteral("Generate a new profile to change Proton servers."):
-            QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
+            QStringLiteral(MUSTELA_PROTON_HINT));
         protonImport->setText(protonReady?QStringLiteral("Replace profile…"):QStringLiteral("Import profile…"));
         wireguardSetupAction->setEnabled(!operationBusy && !choosingProfile);
         warpProtocol->setEnabled(!operationBusy && !engaged);
@@ -1384,7 +1487,22 @@ private:
     }
 };
 int main(int argc,char **argv) {
+#ifdef _WIN32
+    // Windows ships one executable; the service runs it as mustela-service.exe.
+    if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return mustelaOpenVpn3Client();
+    // Diagnostics and CI: run one controller request as this user and print its JSON reply.
+    if(argc>2 && argc<6 && !std::strcmp(argv[1],"--request")) {
+        char *raw=mustela_request(argv[2],argc>3?argv[3]:"",argc>4?argv[4]:"");
+        const bool ok=raw && QJsonDocument::fromJson(QByteArray(raw)).object().value(QStringLiteral("ok")).toBool();
+        std::fputs(raw?raw:"null",stdout); std::fputs("\n",stdout); std::fflush(stdout);
+        mustela_free(raw);
+        return ok?0:1;
+    }
+    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network")
+        || !std::strcmp(argv[1],"--install-service") || !std::strcmp(argv[1],"--uninstall-service"))) return mustela_headless();
+#else
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
+#endif
     QApplication app(argc,argv);
     QApplication::setWindowIcon(brand("mustela"));
     QGuiApplication::setDesktopFileName(QStringLiteral("mustela"));
@@ -1438,11 +1556,21 @@ int main(int argc,char **argv) {
     if (!smoke) {
         QSettings previous;
         const auto previousFile=previous.fileName();
-        if (QFileInfo(previousFile).isFile() && !QFileInfo::exists(settingsPath)) {
+#ifdef _WIN32
+        // Earlier Windows builds kept settings in the registry.
+        const bool hadSettings=!previous.allKeys().isEmpty();
+#else
+        const bool hadSettings=QFileInfo(previousFile).isFile();
+#endif
+        if (hadSettings && !QFileInfo::exists(settingsPath)) {
             QSettings fresh(settingsPath,QSettings::IniFormat);
             for (const auto &key : previous.allKeys()) fresh.setValue(key,previous.value(key));
             fresh.sync();
+#ifdef _WIN32
+            if (fresh.status()==QSettings::NoError && QFileInfo::exists(settingsPath)) previous.clear();
+#else
             if (fresh.status()==QSettings::NoError && QFileInfo::exists(settingsPath)) QFile::remove(previousFile);
+#endif
             QDir().rmdir(QFileInfo(previousFile).absolutePath());
         }
         auto state=qEnvironmentVariable("XDG_STATE_HOME");
@@ -1461,7 +1589,7 @@ int main(int argc,char **argv) {
         QDir().rmdir(QFileInfo(oldData).absolutePath());
     }
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
-    qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<getpid()<<"log:"<<QString::fromStdString(path);
+    qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<QCoreApplication::applicationPid()<<"log:"<<QString::fromStdString(path);
     Window window(QString::fromStdString(path),settingsPath,smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});

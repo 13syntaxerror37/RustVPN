@@ -1,6 +1,6 @@
 //! Riseup gateway discovery and OpenVPN credentials.
 use crate::{checked, json::{self, Json}, user, Runner, State};
-#[cfg(test)] use crate::System;
+#[cfg(all(test, unix))] use crate::System;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
@@ -55,6 +55,9 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     }
     Ok((State::Disconnected,"Ready".into()))
 }
+#[cfg(windows)]
+fn offload<R:Runner>(_:&R)->String { "OpenVPN · Wintun".into() }
+#[cfg(unix)]
 fn offload<R:Runner>(r:&R)->String {
     static CACHE:OnceLock<Mutex<Option<Memo<String>>>>=OnceLock::new();
     let cache=CACHE.get_or_init(||Mutex::new(None));
@@ -151,6 +154,16 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
     if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
     Ok(out)
 }
+/// Windows ping prints "time=23ms" or "time<1ms" on its reply line, with
+/// the word for time in the system language.
+#[cfg(any(windows, test))]
+fn windows_ping_ms(text: &str) -> Option<f64> {
+    let line = text.lines().find(|line| line.contains("TTL="))?;
+    line.split_whitespace().filter_map(|word| word.strip_suffix("ms"))
+        .find_map(|word| word.rsplit(['=', '<']).next()?.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+#[cfg(any(unix, test))]
 fn ping_ms(text: &str) -> Option<f64> {
     let line = text.lines().find(|s| s.starts_with("rtt ") || s.starts_with("round-trip "))?;
     let value: f64 = line.split('=').nth(1)?.trim().split('/').nth(1)?.parse().ok()?;
@@ -160,7 +173,10 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     let source = crate::attempt::source();
     let mut results = std::thread::scope(|scope| {
         let jobs: Vec<_> = list.into_iter().map(|g| scope.spawn(move || {
+            #[cfg(unix)]
             let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "1", "-W", "0.4", &g.ip.to_string()], 2)).ok().and_then(|text| ping_ms(&text));
+            #[cfg(windows)]
+            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "1", "-w", "400", "-4", &g.ip.to_string()], 2)).ok().and_then(|text| windows_ping_ms(&text));
             (g, measured)
         })).collect();
         jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
@@ -238,7 +254,7 @@ fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
 }
 
 pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
-    if !matches!(protocol,"udp"|"obfs4") { return Err("Unknown Riseup protocol.".into()); }
+    if !matches!(protocol,"udp"|"tcp"|"obfs4") { return Err("Unknown Riseup protocol.".into()); }
     let data = gateway_directory(r)?;
     let mut entries = gateways(&data,"auto",protocol)?;
     entries.sort_by(|a,b| a.label.cmp(&b.label).then(a.region.cmp(&b.region)));
@@ -302,7 +318,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let source = crate::attempt::source();
-    let ranked=std::thread::scope(|scope| {
+    let mut ranked=std::thread::scope(|scope| {
         let certificates=scope.spawn(||crate::attempt::scoped(source, || credentials(r,&dir)));
         let list=prepare_gateways(r,region,protocol);
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
@@ -327,10 +343,12 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         }
         selected.ok_or(last_error)?;
         lease.0=true;
-        let port=fs::read_to_string("/run/mustela-bridge").map_err(|e| e.to_string())?
+        let port=fs::read_to_string(crate::sys::path("/run/mustela-bridge")).map_err(|e| e.to_string())?
             .parse::<u16>().map_err(|_| "Invalid bridge port")?;
         vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
+        // Networks that block UDP usually also block 1194/tcp silently, so try web ports first.
+        if protocol == "tcp" { for (gateway, _) in &mut ranked { gateway.ports.sort_by_key(|port| tcp_port_rank(*port)); } }
         let port_count = ranked.iter().map(|(gateway, _)| gateway.ports.len()).max().unwrap_or(0);
         let mut endpoints: Vec<_> = (0..port_count).flat_map(|index| ranked.iter()
             .filter_map(move |(gateway, _)| gateway.ports.get(index)
@@ -350,7 +368,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let ca = encode(&ca)?;
     let client = encode(&pem)?;
     let mode = mode.unwrap_or("default");
-    let transport = if protocol == "obfs4" { "bridge" } else { "udp" };
+    let transport = match protocol { "obfs4" => "bridge", "tcp" => "tcp", _ => "udp" };
     if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {transport} {remotes} {ca} {client}")) {
         crate::kill_switch::after_disconnect()?;
         return Err(error);
@@ -363,6 +381,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         .unwrap_or_default();
     Ok((format!("VPN activated.{remote}"), uuid))
 }
+fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
 pub fn disconnect() -> Result<String, String> {
     if crate::openvpn::active().is_none() { return Err("No active Riseup connection.".into()); }
     crate::kill_switch::request("openvpn-stop")?;
@@ -375,6 +394,9 @@ mod tests {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
     }
     #[test] fn udp_gateways_are_typed_and_port_ordered() {
+        let mut ports = vec![53, 1194, 80, 443];
+        ports.sort_by_key(|port| tcp_port_rank(*port));
+        assert_eq!(ports, [443, 80, 53, 1194]);
         let list = gateways(&metadata("199.58.83.11", "udp"), "auto", "udp").unwrap();
         assert_eq!(list[0].ports, vec![1194, 53, 80]);
         assert!(gateways(&metadata("199.58.83.11", "tcp"), "auto", "udp").is_err());
@@ -418,7 +440,12 @@ mod tests {
     #[test] fn parses_ping_average_without_inventing_measurements() {
         assert_eq!(ping_ms("rtt min/avg/max/mdev = 21.1/23.4/25.7/2.3 ms"), Some(23.4));
         assert_eq!(ping_ms("100% packet loss"), None);
+        assert_eq!(windows_ping_ms("Reply from 198.51.100.7: bytes=32 time=23ms TTL=52"), Some(23.0));
+        assert_eq!(windows_ping_ms("Antwort von 198.51.100.7: Bytes=32 Zeit<1ms TTL=52"), Some(1.0));
+        assert_eq!(windows_ping_ms("Request timed out."), None);
     }
+    // Uses the openssl command, which the Windows build does not need.
+    #[cfg(unix)]
     #[test] fn client_credentials_can_use_a_different_ca_than_the_server() {
         // Real OpenSSL regression: two distinct roots and a client-only leaf.
         // No root permissions, provider calls or real credentials are involved.

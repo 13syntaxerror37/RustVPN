@@ -1,11 +1,15 @@
-//! Loopback-only DNS forwarder for systemd-resolved.
+//! Loopback-only DNS forwarder for systemd-resolved or the Windows DNS client.
 use crate::dns_transport::{ProtocolKind, Upstream};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 pub const ADDRESS: &str = "127.0.0.2:5053";
+// The Windows DNS client only queries port 53.
+#[cfg(windows)]
+pub const ADDRESS: &str = "127.0.0.2:53";
 #[derive(Clone, Copy)]
 struct Transport { provider: i32, protocol: i32, fallback: bool }
 fn transport(mode: &str) -> Option<Transport> {
@@ -106,6 +110,18 @@ fn handle_tcp(mut stream: TcpStream, sender: &mpsc::SyncSender<Job>) {
             stream.write_all(&reply).is_err() { return; }
     }
 }
+/// Binds the listener. On Windows a client that closed its socket before the
+/// reply arrived would otherwise fail the next receive and end the listener.
+fn bind_udp(address: &str) -> std::io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(address)?;
+    #[cfg(windows)]
+    crate::sys::udp::ignore_icmp_errors(&socket)?;
+    Ok(socket)
+}
+const WORKERS: usize = 16;
+const QUEUE: usize = 256;
+/// A query that waited longer is dropped: the client has given up or retried.
+const MAX_WAIT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct Selection { upstream: Arc<Upstream>, device: &'static str, generation: u64 }
 pub struct Forwarder {
@@ -154,13 +170,15 @@ impl Forwarder {
     pub fn clear(&self) { *self.selection.write().unwrap()=None; }
     pub fn start() -> Result<Self,String> {
         let selection=Arc::new(RwLock::new(None::<Selection>));
-        let socket = Arc::new(UdpSocket::bind(ADDRESS).map_err(|e| format!("Could not bind DNS UDP: {e}"))?);
+        let socket = Arc::new(bind_udp(ADDRESS).map_err(|e| format!("Could not bind DNS UDP: {e}"))?);
         let tcp = TcpListener::bind(ADDRESS).map_err(|e| format!("Could not bind DNS TCP: {e}"))?;
-        let (sender, receiver) = mpsc::sync_channel::<Job>(32);
+        // Each worker blocks on one upstream query, so a page that starts dozens
+        // of lookups at once needs several workers and room to queue the rest.
+        let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
         let receiver = Arc::new(Mutex::new(receiver));
         let stats = Arc::new(Stats::default());
         let last_error=Arc::new(Mutex::new(None::<Instant>));
-        for _ in 0..4 {
+        for _ in 0..WORKERS {
             let last_error=Arc::clone(&last_error);
             let receiver = Arc::clone(&receiver);
             let stats = Arc::clone(&stats);
@@ -169,7 +187,7 @@ impl Forwarder {
                 let job = { receiver.lock().unwrap().recv() };
                 let Ok(job) = job else { break; };
                 stats.queries.fetch_add(1, Ordering::Relaxed);
-                if job.created.elapsed() > Duration::from_secs(1) {
+                if job.created.elapsed() > MAX_WAIT {
                     stats.errors.fetch_add(1, Ordering::Relaxed);
                     job.reject(); continue;
                 }
@@ -240,6 +258,16 @@ mod tests {
         let mut bad = q.clone(); bad[2] |= 0x80; assert!(question_end(&bad).is_none());
         assert!(question_end(&q[..15]).is_none());
         assert!(question_end(&vec![0;4097]).is_none());
+    }
+    #[test] fn a_vanished_client_does_not_stop_the_listener() {
+        let listener = bind_udp("127.0.0.1:0").unwrap();
+        listener.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let vanished = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        listener.send_to(b"reply", vanished).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.send_to(b"query", listener.local_addr().unwrap()).unwrap();
+        assert_eq!(listener.recv_from(&mut [0;16]).unwrap(), (5, client.local_addr().unwrap()));
     }
     #[test] fn fallback_is_explicit_and_provider_scoped() {
         let doq=transport("adguard-doq").unwrap();

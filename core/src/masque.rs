@@ -1,11 +1,13 @@
 //! Cloudflare CONNECT-IP sessions run inside the existing routing service.
-use crate::{checked, dns, kill_switch, System};
-use std::{fs, net::SocketAddr, path::Path};
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, kill_switch, System};
+use std::{fs, net::SocketAddr};
 
 pub const DEVICE: &str = crate::TUNNEL;
 const STATUS: &str = "/run/mustela-masque";
 
-#[cfg(not(test))]
+#[cfg(all(unix, not(test)))]
 mod native {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
@@ -38,24 +40,47 @@ mod native {
     }
     pub fn stop() { unsafe { mustela_masque_stop() } }
 }
+/// Windows loads the same Go transport from mustela-transport.dll.
+#[cfg(all(windows, not(test)))]
+mod native {
+    use crate::sys::transport;
+    pub fn bridge(endpoint:&str,cert:&str,iat:&str)->Result<u16,String>{
+        let out=transport::bridge_open(endpoint,cert,iat)?;
+        out.parse().map_err(|_|out)
+    }
+    pub fn close_bridge(){transport::bridge_stop()}
+    pub fn endpoint() -> Result<String,String> { transport::masque_endpoint() }
+    pub fn start() -> Result<(),String> { transport::masque_start(crate::attempt::source()) }
+    pub fn stop() { transport::masque_stop() }
+}
 #[cfg(test)]
 mod native {
-    pub fn endpoint() -> Result<String,String> { Err("No live MASQUE transport in unit tests".into()) }
-    pub fn start() -> Result<(),String> { Err("No live MASQUE transport in unit tests".into()) }
+    const UNAVAILABLE: &str = "No live MASQUE transport in unit tests";
+    pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
+    pub fn start() -> Result<(),String> { Err(UNAVAILABLE.into()) }
     pub fn stop() {}
     pub fn bridge(_: &str,_: &str,_: &str)->Result<u16,String>{Err("Live bridge unavailable".into())}
     pub fn close_bridge(){}
 }
 pub fn active() -> Option<(String,String)> {
-    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
-    let data=fs::read_to_string(STATUS).ok()?;
+    if !crate::sys::interface_exists(DEVICE) { return None; }
+    let data=fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let (uuid,mode)=data.trim().split_once(' ')?;
     (crate::valid_uuid(uuid) && (mode=="default" || dns::valid_mode(mode))).then(||(uuid.into(),mode.into()))
 }
 
+/// Routes added for the Windows tunnel; Linux routes belong to the device.
+#[cfg(windows)]
+static ROUTES: std::sync::Mutex<Option<crate::sys::net::Routes>> = std::sync::Mutex::new(None);
+
 pub fn stop() -> Result<(),String> {
+    #[cfg(windows)]
+    {
+        if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
+        drop(ROUTES.lock().map_err(|_| "MASQUE route state unavailable")?.take());
+    }
     native::stop();
-    match fs::remove_file(STATUS) {
+    match fs::remove_file(crate::sys::path(STATUS)) {
         Err(e) if e.kind()!=std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(())
     }
@@ -75,13 +100,17 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System)?;
-    if Path::new("/sys/class/net").join(DEVICE).exists(){return Err("MASQUE interface already exists.".into());}
+    if crate::sys::interface_exists(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
     crate::attempt::check()?;
     native::start()?;
     let result=(|| {
         crate::attempt::check()?;
+        #[cfg(windows)]
+        return windows::setup(mode,addr);
+        #[cfg(unix)]
+        {
         checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN MASQUE"], 4)?;
         if !crate::tunnel_has_ipv4_route(&System,DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
         let v6=checked(&System,"ip",&["-6","route","get","2620:fe::fe"],4)?;
@@ -94,13 +123,49 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         }
         let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
         if !trace.lines().any(|l|matches!(l,"warp=on"|"warp=plus")) { return Err("WARP egress verification failed.".into()); }
-        let uuid=fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e|e.to_string())?;
-        fs::write(STATUS,format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+        write_status(mode)
+        }
     })();
     if result.is_err(){stop()?;}
     result
 }
 
+
+fn write_status(mode:&str)->Result<(),String>{
+    let uuid=crate::sys::random_uuid()?;
+    fs::write(crate::sys::path(STATUS),format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+}
+
+/// The adapter exists once the transport has connected. The service then
+/// gives it the WARP addresses, the full-tunnel routes and the resolvers,
+/// as it does for WireGuard.
+#[cfg(windows)]
+mod windows {
+    use super::{DEVICE, ROUTES};
+    use std::net::{IpAddr, SocketAddr};
+
+    pub(super) fn setup(mode:&str,endpoint:SocketAddr)->Result<(),String>{
+        let (ipv4,ipv6)=crate::warp::masque_addresses()?;
+        let addresses=[ipnetwork::IpNetwork::new(ipv4.into(),32).map_err(|e|e.to_string())?,
+            ipnetwork::IpNetwork::new(ipv6.into(),128).map_err(|e|e.to_string())?];
+        crate::sys::net::configure(DEVICE,1280,&addresses)?;
+        // An armed kill switch can now admit the adapter.
+        crate::kill_switch::refresh_tunnel()?;
+        let mut routes=crate::sys::net::Routes::default();
+        routes.tunnel_all(DEVICE,&[endpoint.ip()])?;
+        *ROUTES.lock().map_err(|_|"MASQUE route state unavailable")?=Some(routes);
+        if mode=="default" {
+            let servers:[IpAddr;2]=["1.1.1.1".parse().unwrap(),"2606:4700:4700::1111".parse().unwrap()];
+            crate::sys::dns::route_all(&servers)?;
+        }
+        crate::attempt::check()?;
+        crate::wireguard::verify_on(&crate::System,crate::wireguard::Provider::Warp,DEVICE).inspect_err(|error|{
+            eprintln!("Mustela VPN MASQUE: egress probe failed: {error}");
+            eprintln!("Mustela VPN MASQUE {}",crate::sys::net::diagnose(DEVICE,"104.16.123.96".parse().unwrap()));
+        }).map_err(|_|"WARP egress verification failed.".to_string())?;
+        super::write_status(mode)
+    }
+}
 
 pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
     let addr=endpoint.parse::<std::net::SocketAddrV4>().map_err(|_|"Invalid bridge endpoint")?;
@@ -108,10 +173,10 @@ pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
         return Err("Invalid bridge parameters".into());
     }
     let port=native::bridge(endpoint,cert,iat)?;
-    if let Err(e)=fs::write("/run/mustela-bridge",port.to_string()){native::close_bridge();return Err(e.to_string());}
+    if let Err(e)=fs::write(crate::sys::path("/run/mustela-bridge"),port.to_string()){native::close_bridge();return Err(e.to_string());}
     Ok(())
 }
 pub fn close_bridge(){
     native::close_bridge();
-    let _=fs::remove_file("/run/mustela-bridge");
+    let _=fs::remove_file(crate::sys::path("/run/mustela-bridge"));
 }
