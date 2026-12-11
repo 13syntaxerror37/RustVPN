@@ -172,7 +172,6 @@ pub fn start(request: &str) -> Result<(), String> {
                 if let Some(servers) = get("DNS") {
                     let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                         .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
-                    crate::sys::net::set_dns(iface, &ips)?;
                     crate::sys::dns::route_all(&ips)?;
                 }
             }

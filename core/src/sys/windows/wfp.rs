@@ -17,6 +17,12 @@ use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 
 const PROVIDER: GUID = GUID::from_u128(0x6f1e1a4e_5b0c_4c2e_9a51_52757374564e);
 const SUBLAYER: GUID = GUID::from_u128(0x6f1e1a4f_5b0c_4c2e_9a51_52757374564e);
+/// Filters that keep DNS inside the tunnel, separate from the kill switch.
+const DNS: Scope = Scope { provider: GUID::from_u128(0x6f1e1a50_5b0c_4c2e_9a51_52757374564e),
+    sublayer: GUID::from_u128(0x6f1e1a51_5b0c_4c2e_9a51_52757374564e) };
+const KILL_SWITCH: Scope = Scope { provider: PROVIDER, sublayer: SUBLAYER };
+#[derive(Clone, Copy)]
+struct Scope { provider: GUID, sublayer: GUID }
 const ALREADY_EXISTS: u32 = 0x8032_0009;
 const LAYERS: [(GUID, bool); 4] = [
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, false), (FWPM_LAYER_ALE_AUTH_CONNECT_V6, true),
@@ -39,9 +45,11 @@ fn check(code: u32, action: &str) -> Result<(), String> {
 
 struct Engine(HANDLE);
 impl Engine {
-    fn open() -> Result<Self, String> {
+    fn open() -> Result<Self, String> { Self::open_session(0) }
+    fn open_session(flags: u32) -> Result<Self, String> {
+        let session = FWPM_SESSION0 { flags, ..Default::default() };
         let mut handle = std::ptr::null_mut();
-        check(unsafe { FwpmEngineOpen0(std::ptr::null(), 10, std::ptr::null(), std::ptr::null(), &mut handle) },
+        check(unsafe { FwpmEngineOpen0(std::ptr::null(), 10, std::ptr::null(), &session, &mut handle) },
             "Opening the Windows Filtering Platform")?;
         Ok(Self(handle))
     }
@@ -68,7 +76,7 @@ struct Rule { permit: bool, weight: u8, conditions: Vec<Condition> }
 
 fn permit(weight: u8, conditions: Vec<Condition>) -> Rule { Rule { permit: true, weight, conditions } }
 
-fn add(engine: &Engine, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), String> {
+fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), String> {
     let mut wide_values: Vec<Box<u64>> = Vec::new();
     let mut v4: Vec<Box<FWP_V4_ADDR_AND_MASK>> = Vec::new();
     let mut v6: Vec<Box<FWP_V6_ADDR_AND_MASK>> = Vec::new();
@@ -115,31 +123,31 @@ fn add(engine: &Engine, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), Str
         };
         conditions.push(FWPM_FILTER_CONDITION0 { fieldKey: field, matchType: matching, conditionValue: value });
     }
-    let mut name = wide(if rule.permit { "RustVPN kill switch permit" } else { "RustVPN kill switch block" });
-    let mut provider = PROVIDER;
+    let mut name = wide(if rule.permit { "RustVPN permit" } else { "RustVPN block" });
+    let mut provider = scope.provider;
     let mut filter = FWPM_FILTER0::default();
     filter.displayData.name = name.as_mut_ptr();
     filter.providerKey = &mut provider;
     filter.layerKey = layer;
-    filter.subLayerKey = SUBLAYER;
+    filter.subLayerKey = scope.sublayer;
     filter.weight.r#type = FWP_UINT8;
     filter.weight.Anonymous.uint8 = rule.weight;
     filter.numFilterConditions = conditions.len() as u32;
     filter.filterCondition = if conditions.is_empty() { std::ptr::null_mut() } else { conditions.as_mut_ptr() };
     filter.action.r#type = if rule.permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };
-    check(unsafe { FwpmFilterAdd0(engine.0, &filter, std::ptr::null_mut(), std::ptr::null_mut()) }, "Adding a kill switch filter")
+    check(unsafe { FwpmFilterAdd0(engine.0, &filter, std::ptr::null_mut(), std::ptr::null_mut()) }, "Adding a firewall filter")
 }
 
-fn ensure_sublayer(engine: &Engine) -> Result<(), String> {
+fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
     let mut name = wide("RustVPN");
     let mut provider = FWPM_PROVIDER0::default();
-    provider.providerKey = PROVIDER;
+    provider.providerKey = scope.provider;
     provider.displayData.name = name.as_mut_ptr();
     let code = unsafe { FwpmProviderAdd0(engine.0, &provider, std::ptr::null_mut()) };
     if code != ALREADY_EXISTS { check(code, "Registering the RustVPN filter provider")?; }
-    let mut key = PROVIDER;
+    let mut key = scope.provider;
     let mut sublayer = FWPM_SUBLAYER0::default();
-    sublayer.subLayerKey = SUBLAYER;
+    sublayer.subLayerKey = scope.sublayer;
     sublayer.displayData.name = name.as_mut_ptr();
     sublayer.providerKey = &mut key;
     sublayer.weight = u16::MAX;
@@ -180,7 +188,7 @@ fn replace(rules: &[Rule]) -> Result<(), String> {
     let app = AppId::current()?;
     check(unsafe { FwpmTransactionBegin0(engine.0, 0) }, "Starting a firewall transaction")?;
     let result = (|| {
-        ensure_sublayer(&engine)?;
+        ensure_sublayer(&engine, KILL_SWITCH)?;
         for id in owned(&engine)? {
             check(unsafe { FwpmFilterDeleteById0(engine.0, id) }, "Removing a kill switch filter")?;
         }
@@ -191,7 +199,7 @@ fn replace(rules: &[Rule]) -> Result<(), String> {
                     Condition::Protocol(ICMPV6) => ipv6,
                     _ => true,
                 });
-                if family_matches { add(&engine, layer, rule, &app)?; }
+                if family_matches { add(&engine, KILL_SWITCH, layer, rule, &app)?; }
             }
         }
         Ok(())
@@ -247,3 +255,30 @@ pub(crate) fn block_except_tunnel(tunnel: &str, endpoints: &[Endpoint]) -> Resul
 
 /// Removes every RustVPN filter.
 pub(crate) fn clear() -> Result<(), String> { replace(&[]) }
+
+/// Blocks DNS queries that would leave outside the tunnel. Windows asks the
+/// resolvers of every adapter, so the tunnel's own must be the only reachable
+/// ones. The filters belong to a dynamic session: they disappear when this
+/// value is dropped or the service exits for any reason.
+pub(crate) struct DnsGuard(#[allow(dead_code)] Engine);
+// The engine handle is not tied to a thread.
+unsafe impl Send for DnsGuard {}
+
+impl DnsGuard {
+    pub(crate) fn new(tunnel: &str) -> Result<Self, String> {
+        let id = luid(tunnel).ok_or_else(|| format!("Tunnel adapter {tunnel} is missing."))?;
+        let rules = [
+            permit(15, vec![Condition::Loopback]),
+            permit(15, vec![Condition::Interface(unsafe { id.Value })]),
+            Rule { permit: false, weight: 0, conditions: vec![Condition::Protocol(UDP), Condition::RemotePort(53)] },
+            Rule { permit: false, weight: 0, conditions: vec![Condition::Protocol(TCP), Condition::RemotePort(53)] },
+        ];
+        let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+        let app = AppId::current()?;
+        ensure_sublayer(&engine, DNS)?;
+        for rule in &rules {
+            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] { add(&engine, DNS, layer, rule, &app)?; }
+        }
+        Ok(Self(engine))
+    }
+}

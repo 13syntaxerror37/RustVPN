@@ -1,40 +1,38 @@
-//! A catch-all name resolution policy, the Windows form of the `~.` routing
+//! Name resolution through the tunnel, the Windows form of the `~.` routing
 //! domain that RustVPN gives the tunnel in systemd-resolved.
 //!
-//! A Name Resolution Policy Table rule for the root namespace makes the DNS
-//! client send every query to the chosen servers, whichever adapter would
-//! otherwise answer. Rules are tagged with a comment so cleanup only removes
-//! RustVPN's own rule.
-use crate::{checked, System};
-use std::net::IpAddr;
+//! The tunnel adapter carries the chosen resolvers and a firewall filter
+//! keeps queries from leaving through any other adapter. A catch-all Name
+//! Resolution Policy rule would do the same, but every change to that policy
+//! makes the DNS client reread the hosts file, and all lookups wait for
+//! seconds when it holds a large blocklist. Adapter resolvers do not.
+use super::{net, wfp::DnsGuard};
+use crate::{checked, System, TUNNEL};
+use std::{net::IpAddr, sync::Mutex};
 
-const COMMENT: &str = "RustVPN";
-
-fn powershell(script: &str) -> Result<String, String> {
-    checked(&System, "powershell", &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], 20)
-}
-
-const OWN_RULES: &str = "Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RustVPN' }";
+static GUARD: Mutex<Option<DnsGuard>> = Mutex::new(None);
 
 /// Sends all name resolution to `servers`.
 pub(crate) fn route_all(servers: &[IpAddr]) -> Result<(), String> {
     if servers.is_empty() { return Err("No DNS servers to apply.".into()); }
-    // Addresses come from parsed IpAddr values, so they need no quoting beyond this.
-    let list = servers.iter().map(|ip| format!("'{ip}'")).collect::<Vec<_>>().join(",");
-    // Changing the policy already makes the DNS client drop its cache and
-    // reread the hosts file, which takes seconds when that file is large, so
-    // an explicit Clear-DnsClientCache would only add another pause.
-    powershell(&format!("$ErrorActionPreference='Stop'; {OWN_RULES} | Remove-DnsClientNrptRule -Force; \
-        Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{COMMENT}'")).map(drop)
+    let mut guard = GUARD.lock().map_err(|_| "DNS filter state unavailable")?;
+    // Filters name the adapter, which is new for every connection.
+    *guard = Some(DnsGuard::new(TUNNEL)?);
+    net::set_dns(TUNNEL, servers).inspect_err(|_| *guard = None)
 }
 
-/// The servers of RustVPN's catch-all rule, if one is installed.
-pub(crate) fn routed_servers() -> Result<Vec<String>, String> {
-    let output = powershell(&format!("({OWN_RULES}).NameServers"))?;
-    Ok(output.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_owned).collect())
-}
+/// The resolvers applied by `route_all`, also when asked by the desktop app.
+pub(crate) fn routed_servers() -> Result<Vec<String>, String> { net::dns_servers(TUNNEL) }
 
-/// Removes RustVPN's rule and returns name resolution to the adapters.
+/// Returns name resolution to the other adapters.
 pub(crate) fn clear() -> Result<(), String> {
-    powershell(&format!("$ErrorActionPreference='Stop'; {OWN_RULES} | Remove-DnsClientNrptRule -Force")).map(drop)
+    *GUARD.lock().map_err(|_| "DNS filter state unavailable")? = None;
+    if net::interface_exists(TUNNEL) { net::set_dns(TUNNEL, &[]) } else { Ok(()) }
+}
+
+/// Removes the policy rule that RustVPN 0.9.3 and earlier left after a crash.
+pub(crate) fn remove_old_rule() -> Result<(), String> {
+    checked(&System, "powershell", &["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+        "$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | Where-Object { $_.Comment -eq 'RustVPN' } | \
+         Remove-DnsClientNrptRule -Force"], 20).map(drop)
 }

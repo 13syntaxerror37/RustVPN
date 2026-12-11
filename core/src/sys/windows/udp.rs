@@ -1,4 +1,4 @@
-//! WireGuard's UDP transport on Windows.
+//! UDP sockets on Windows: WireGuard's transport and the DNS listener.
 //!
 //! Windows reports an ICMP port or network unreachable for an earlier
 //! datagram as WSAECONNRESET or WSAENETRESET on the next receive. gotatun
@@ -22,16 +22,20 @@ fn disable(socket: &impl AsSocket, option: u32) -> io::Result<()> {
     if code == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Keeps ICMP errors for earlier datagrams out of the receive path.
+pub(crate) fn ignore_icmp_errors(socket: &impl AsSocket) -> io::Result<()> {
+    disable(socket, SIO_UDP_CONNRESET)?;
+    disable(socket, SIO_UDP_NETRESET)
+}
+
 impl UdpTransportFactory for Factory {
     type Send = UdpSocket;
     type Recv = UdpSocket;
 
     async fn bind(&mut self, params: &UdpTransportFactoryParams) -> io::Result<(UdpSocket, UdpSocket)> {
         let (send, receive) = self.0.bind(params).await?;
-        for option in [SIO_UDP_CONNRESET, SIO_UDP_NETRESET] {
-            disable(&send, option)?;
-            disable(&receive, option)?;
-        }
+        ignore_icmp_errors(&send)?;
+        ignore_icmp_errors(&receive)?;
         Ok((send, receive))
     }
 }

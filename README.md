@@ -36,7 +36,7 @@ How the Windows build maps the Linux design:
 | TUN device `rustvpn0` | Wintun adapter `RustVPN` (signed `wintun.dll` next to the executable) |
 | fwmark policy routing | Half-default routes on the adapter, plus a host route that keeps the VPN endpoint on the physical network |
 | nftables kill switch | Windows Filtering Platform filters in a RustVPN sublayer, replaced in one transaction |
-| systemd-resolved `~.` domain | A catch-all Name Resolution Policy rule for `.`, tagged `RustVPN` |
+| systemd-resolved `~.` domain | DNS servers on the tunnel adapter, and a filter that blocks port 53 outside the tunnel while connected |
 | systemd unit as root | Windows service running as LocalSystem |
 | Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
 | `/run`, `/var/lib/rustvpn`, `/etc` | `%ProgramData%\RustVPN`, writable only by SYSTEM and administrators |

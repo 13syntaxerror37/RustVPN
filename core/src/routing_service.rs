@@ -151,8 +151,8 @@ fn forwarder_ip() -> std::net::IpAddr { dns::ADDRESS.parse::<std::net::SocketAdd
 pub fn cleanup() -> Result<(),String> {
     let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
     let _ = fs::remove_file(crate::sys::path(STATUS));
-    // A rule naming the tunnel's own servers belongs to the tunnel and is
-    // removed when the tunnel stops; only the forwarder rule is ours here.
+    // The tunnel's own servers belong to the tunnel and are removed when it
+    // stops; only the forwarder is ours here.
     let forwarder = forwarder_ip().to_string();
     if crate::sys::dns::routed_servers()?.iter().any(|server| *server == forwarder) {
         crate::sys::dns::clear()?;
@@ -209,6 +209,8 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
+    #[cfg(windows)]
+    if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("RustVPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL);
     let tunnels = stop_tunnels();
     let dns = cleanup();

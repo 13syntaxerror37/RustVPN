@@ -204,8 +204,24 @@ impl Drop for Routes {
     }
 }
 
-/// Publishes resolvers on the tunnel adapter. The service also adds a
-/// catch-all name resolution policy so other adapters are not consulted.
+/// The resolvers published on an adapter by `set_dns`.
+pub(crate) fn dns_servers(alias: &str) -> Result<Vec<String>, String> {
+    let Some(adapter) = luid(alias) else { return Ok(Vec::new()); };
+    let mut guid = GUID::default();
+    check(unsafe { ConvertInterfaceLuidToGuid(&adapter, &mut guid) }, "Reading the tunnel adapter GUID")?;
+    let mut servers = Vec::new();
+    for flags in [0, DNS_SETTING_IPV6] {
+        let mut settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: flags as u64, ..Default::default() };
+        check(unsafe { GetInterfaceDnsSettings(guid, &mut settings) }, "Reading tunnel DNS servers")?;
+        if !settings.NameServer.is_null() {
+            servers.extend(super::from_wide(settings.NameServer).split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned));
+        }
+        unsafe { FreeInterfaceDnsSettings(&mut settings) };
+    }
+    Ok(servers)
+}
+
+/// Publishes resolvers on the tunnel adapter; an empty list removes them.
 pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
     let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
     let mut guid = GUID::default();
