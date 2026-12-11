@@ -425,6 +425,11 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "check_updates" => return check_updates(runner),
+        #[cfg(windows)]
+        "download_update" => return match sys::update::download(runner, arg1) {
+            Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
+            Err(error) => failure(&error),
+        },
         "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }

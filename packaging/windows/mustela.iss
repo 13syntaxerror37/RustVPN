@@ -42,6 +42,8 @@ Name: "{autoprograms}\Mustela VPN"; Filename: "{app}\mustela.exe"
 ;   "C:\Program Files\Mustela VPN\mustela-service.exe" --install-service <DOMAIN\user>
 ; The service is registered from [Code] (CurStepChanged) so a failure is shown.
 Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; A silent run is an update started by the app: start it again afterwards.
+Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall runasoriginaluser; Check: WizardSilent
 
 [InstallDelete]
 ; Left by builds released under the RustVPN name.

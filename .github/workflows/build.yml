@@ -387,8 +387,12 @@ jobs:
           $service = Join-Path $PWD 'stage\mustela-service.exe'
           if (Test-Path $service) { Start-Process $service -ArgumentList '--uninstall-service' -Wait -NoNewWindow }
   publish-release:
-    needs: [linux, arch-openssl]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
+    needs: [linux, arch-openssl, windows]
+    # The Windows installer is attached when its job succeeded; a failed
+    # Windows build does not hold back the AppImage.
+    if: >-
+      always() && needs.linux.result == 'success' && needs.arch-openssl.result == 'success' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -397,6 +401,11 @@ jobs:
         with:
           name: mustela-appimage
           path: dist
+      - uses: actions/download-artifact@v4
+        if: needs.windows.result == 'success'
+        with:
+          name: mustela-windows-x64
+          path: dist/windows
       - name: Publish a new Mustela VPN version
         shell: bash
         env:
@@ -411,6 +420,20 @@ jobs:
           tag=${tag%-x86_64.AppImage}
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum -c "$image.sha256"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" \
+          # The Windows app updates itself from this asset, matched by name.
+          installer="MustelaVPN-${tag#v}-windows-x64.exe"
+          windows=()
+          if [[ -f "windows/$installer" ]]; then
+            mv "windows/$installer" .
+            sha256sum "$installer" > "$installer.sha256"
+            windows=("$installer" "$installer.sha256")
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if (( ${#windows[@]} )) && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+                --jq '.assets[].name' | grep -Fxq "$installer"; then
+              gh release upload "$tag" "${windows[@]}" --repo "$GITHUB_REPOSITORY"
+            fi
+            exit 0
+          fi
+          gh release create "$tag" "$image" "$image.sha256" "${windows[@]}" --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "Mustela VPN $tag" --generate-notes

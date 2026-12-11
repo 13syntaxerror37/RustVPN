@@ -10,6 +10,7 @@ pub(crate) mod service;
 #[cfg(not(test))]
 pub(crate) mod transport;
 pub(crate) mod udp;
+pub(crate) mod update;
 pub(crate) mod wfp;
 
 use std::fs::{self, File, Metadata, OpenOptions};

@@ -58,6 +58,8 @@
 #include <cstring>
 #ifdef _WIN32
 #include <QSettings>
+#include <windows.h>
+#include <shellapi.h>
 #else
 #include <unistd.h>
 #endif
@@ -411,6 +413,14 @@ public:
             run(QStringLiteral("startup"),{},{});
             refreshRegions();
         }); }
+#ifdef _WIN32
+        // Check for a new release shortly after launch and then once a day.
+        if (!smoke) {
+            connect(&updateTimer,&QTimer::timeout,this,[this]{checkForUpdate(false);});
+            updateTimer.start(24*60*60*1000);
+            QTimer::singleShot(15000,this,[this]{checkForUpdate(false);});
+        }
+#endif
         render();
     }
     ~Window() override {
@@ -565,6 +575,61 @@ private:
     quint64 generation=0;
     Intent intent=Intent::None;
     QTimer timer;
+#ifdef _WIN32
+    QTimer updateTimer;
+    bool updating=false;
+    // Asks whether to install a newer release. Asked automatically once per
+    // release; "Check for updates" always asks.
+    void checkForUpdate(bool manual,QPushButton *button=nullptr) {
+        if (updating) return;
+        background([]{return invoke(QStringLiteral("check_updates"));},[this,manual,button](const QJsonObject &reply){
+            if (button) { button->setEnabled(true); button->setText(QStringLiteral("Check for updates")); }
+            const auto release=reply.value(QStringLiteral("mustela")).toString();
+            const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
+            if (!tag.match(release).hasMatch()) {
+                if (manual) error(QStringLiteral("The release check is unavailable."));
+                return;
+            }
+            if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
+                if (manual) QMessageBox::information(this,QStringLiteral("Updates"),QStringLiteral("Mustela VPN is up to date."));
+                return;
+            }
+            if (!manual && settings.value(QStringLiteral("declinedUpdate")).toString()==release) return;
+            if (updating) return;
+            const auto answer=QMessageBox::question(this,QStringLiteral("Update available"),
+                QStringLiteral("Mustela VPN %1 is available. You have %2.\n\nDownload and install it now? "
+                    "The VPN disconnects while it updates.").arg(release.mid(1),QCoreApplication::applicationVersion()));
+            if (answer!=QMessageBox::Yes) { settings.setValue(QStringLiteral("declinedUpdate"),release); return; }
+            installUpdate(release);
+        });
+    }
+    void installUpdate(const QString &release) {
+        updating=true;
+        auto *progress=new QProgressDialog(QStringLiteral("Downloading Mustela VPN %1…").arg(release.mid(1)),QString(),0,0,this);
+        progress->setCancelButton(nullptr);
+        progress->setWindowModality(Qt::WindowModal);
+        progress->setWindowFlag(Qt::WindowCloseButtonHint,false);
+        progress->show();
+        background([release]{return invoke(QStringLiteral("download_update"),release);},[this,progress](const QJsonObject &reply){
+            progress->deleteLater();
+            updating=false;
+            const auto path=QDir::toNativeSeparators(reply.value(QStringLiteral("path")).toString());
+            if (!reply.value(QStringLiteral("ok")).toBool() || path.isEmpty()) {
+                error(reply.value(QStringLiteral("message")).toString(QStringLiteral("The update could not be downloaded.")));
+                return;
+            }
+            // ShellExecute shows the administrator prompt the installer needs;
+            // CreateProcess would refuse an executable that requires elevation.
+            const auto result=reinterpret_cast<quintptr>(ShellExecuteW(nullptr,L"open",reinterpret_cast<LPCWSTR>(path.utf16()),
+                L"/SILENT",nullptr,SW_SHOWNORMAL));
+            if (result<=32) {
+                error(QStringLiteral("The update was downloaded but not started. Approve the administrator prompt to install it."));
+                return;
+            }
+            qApp->quit();
+        });
+    }
+#endif
     QThreadPool jobs;
     QTabBar *tabs=nullptr;
     QStackedWidget *pages=nullptr;
@@ -802,6 +867,10 @@ private:
         connect(updates,&QPushButton::clicked,this,[this,updates]{
             updates->setEnabled(false);
             updates->setText(QStringLiteral("Checking…"));
+#ifdef _WIN32
+            checkForUpdate(true,updates);
+            return;
+#endif
             background([]{return invoke(QStringLiteral("check_updates"));},[this,updates](const QJsonObject &reply){
                 updates->setEnabled(true);
                 updates->setText(QStringLiteral("Check for updates"));

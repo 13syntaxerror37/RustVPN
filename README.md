@@ -67,7 +67,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 ### Update or uninstall
 
-Choose **Check for updates** in **Settings** to install a new AppImage and upgrade its system service. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
+Choose **Check for updates** in **Settings** to install a new AppImage and upgrade its system service. On Windows, Mustela VPN checks for a new release shortly after it starts and once a day, and asks before it downloads the installer from the release, verifies its SHA-256 digest and runs it. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
 
 Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths.
 
