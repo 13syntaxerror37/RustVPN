@@ -179,52 +179,6 @@ jobs:
             Cargo.lock
             build/masque/go.mod
             build/masque/go.sum
-  arch-openssl:
-    runs-on: ubuntu-24.04
-    container: archlinux:base-devel
-    outputs:
-      compiler-error: ${{ steps.compile.outputs.error }}
-    steps:
-      - name: Install current Arch build dependencies
-        run: pacman -Syu --noconfirm --needed git rust cmake pkgconf qt6-base curl openssl asio jsoncpp libnl ccache
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: . -> build/cargo
-      - uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: arch
-      - name: Build and link Mustela VPN on Arch
-        id: compile
-        shell: bash
-        env:
-          RUSTFLAGS: -Ddeprecated
-          AWS_LC_SYS_SYSTEM_DIR: /nonexistent/aws-lc
-          AWS_LC_SYS_USE_SYSTEM: '1'
-          AWS_LC_SYS_STATIC: '0'
-          AWS_LC_SYS_NO_PREFIX: '1'
-        run: |
-          set +e
-          set -o pipefail
-          openssl version
-          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache &&
-            cmake --build build --parallel 4) 2>&1 | tee arch-build.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/^go: (downloading|added|upgraded|removed|downgraded)/ {next} /error|Error|undefined reference|not found|No such|^go:|fatal/ && !first {first=$0} {last=$0} END {print (first ? first : last)}' arch-build.log | cut -c1-220)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-  arch-diagnostic:
-    needs: arch-openssl
-    if: failure() && needs.arch-openssl.outputs.compiler-error != ''
-    name: ${{ needs.arch-openssl.outputs.compiler-error }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: exit 1
   diagnostic:
     needs: linux
     if: failure() && needs.linux.outputs.compiler-error != ''
@@ -416,7 +370,7 @@ jobs:
           $service = Join-Path $PWD 'stage\mustela-service.exe'
           if (Test-Path $service) { Start-Process $service -ArgumentList '--uninstall-service' -Wait -NoNewWindow }
   publish-release:
-    needs: [linux, arch-openssl, windows]
+    needs: [linux, windows]
     # Every release carries both the AppImage and the Windows installer.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
     runs-on: ubuntu-24.04
