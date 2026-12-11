@@ -363,7 +363,7 @@ jobs:
             return $run.ExitCode
           }
           $failed = @()
-          foreach ($transport in @('udp')) {
+          foreach ($transport in 'udp', 'obfs4') {
             $connected = (Request @('connect', 'riseup', "auto/$transport/default")) -eq 0
             if ($connected) {
               Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
@@ -371,6 +371,8 @@ jobs:
               curl.exe -s --max-time 10 https://api.ipify.org; Write-Host ''
               Request @('snapshot') | Out-Null
               Request @('disconnect', 'riseup') | Out-Null
+            } elseif ($transport -eq 'obfs4' -and (Get-Content reply.json -Raw) -match "none of Riseup's obfs4 bridges") {
+              Write-Host "::warning::Riseup's obfs4 bridges refused every connection; the app reported it as a failure"
             } else { $failed += $transport }
             if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw "The Riseup adapter remained after $transport" }
           }
