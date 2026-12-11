@@ -346,6 +346,29 @@ pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &
         crate::diagnostic("WARN", &format!("Could not save the working Riseup gateway: {error}"));
     }
 }
+// Some resolvers refuse lookups from some Riseup exits for a while (Quad9
+// answers REFUSED from certain gateways). Gateways that failed encrypted DNS
+// move to the end of the list for ten minutes.
+static AVOID: Mutex<Vec<(Ipv4Addr, Instant)>> = Mutex::new(Vec::new());
+const AVOID_FOR: Duration = Duration::from_secs(600);
+
+/// Marks the gateway of this connection as failing DNS. Returns true if it was newly marked.
+pub(crate) fn avoid(uuid: &str) -> bool {
+    let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
+    let Ok(mut list) = AVOID.lock() else { return false; };
+    list.retain(|(_, since)| since.elapsed() < AVOID_FOR);
+    if list.iter().any(|(avoided, _)| *avoided == ip) { return false; }
+    list.push((ip, Instant::now()));
+    true
+}
+
+fn demote_avoided(endpoints: &mut Vec<std::net::SocketAddr>) {
+    let Ok(list) = AVOID.lock() else { return; };
+    let avoided = |endpoint: &std::net::SocketAddr| matches!(endpoint, std::net::SocketAddr::V4(address)
+        if list.iter().any(|(ip, since)| ip == address.ip() && since.elapsed() < AVOID_FOR));
+    endpoints.sort_by_key(avoided);
+}
+
 pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     let _lock = user::lock()?;
@@ -369,6 +392,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
             .ok().and_then(|value| value.parse().ok());
         prefer_saved_gateway(&mut endpoints, saved);
     }
+    demote_avoided(&mut endpoints);
     crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
@@ -392,6 +416,16 @@ pub fn disconnect() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn avoided_gateways_move_last() {
+        let bad = Ipv4Addr::new(198, 51, 100, 7);
+        AVOID.lock().unwrap().push((bad, Instant::now()));
+        let mut endpoints: Vec<std::net::SocketAddr> = vec![
+            (bad, 1194).into(), (Ipv4Addr::new(198, 51, 100, 8), 1194).into(), (bad, 53).into()];
+        demote_avoided(&mut endpoints);
+        assert_eq!(endpoints[0], (Ipv4Addr::new(198, 51, 100, 8), 1194).into());
+        assert_eq!(endpoints[1..], [(bad, 1194).into(), (bad, 53).into()]);
+    }
     fn metadata(ip: &str, proto: &str) -> String {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
     }

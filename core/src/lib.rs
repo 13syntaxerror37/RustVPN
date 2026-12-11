@@ -372,7 +372,16 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 // Staying connected would send lookups to the network's own
                 // resolver, outside the tunnel. Disconnect and say why.
                 Err(error) => {
+                    static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    let other_gateway = provider == "riseup" && riseup::avoid(&uuid);
                     let _ = change(runner, false, provider, value);
+                    // Try one other Riseup gateway before giving up.
+                    if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        crate::diagnostic("WARN", &format!("{error} Retrying on another Riseup gateway."));
+                        let retry = change(runner, true, provider, value);
+                        RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if retry.is_ok() { return retry; }
+                    }
                     Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
                 }
             }
