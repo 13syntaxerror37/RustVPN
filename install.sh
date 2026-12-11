@@ -49,13 +49,8 @@ esac
 helper=$PWD/packaging/dns-routing-install.sh
 if "$gui_install"; then
     command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
-    installed_helper=/usr/local/mustela/install-service
-    if [ -x "$installed_helper" ]; then
-        pkexec --disable-internal-agent "$installed_helper" "$binary"
-    else
-        chmod u+x "$helper"
-        pkexec --disable-internal-agent "$helper" "$binary"
-    fi
+    chmod u+x "$helper"
+    pkexec --disable-internal-agent "$helper" "$binary"
 else
     sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)"
 fi

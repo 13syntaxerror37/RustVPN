@@ -17,11 +17,11 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the app, launcher, and system service. The first install may show the installer command. Later AppImage upgrades use Mustela’s named authorization action.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the app, launcher, and system service.
 
 ```sh
-chmod +x MustelaVPN-v0.9.9-x86_64.AppImage
-./MustelaVPN-v0.9.9-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.10-x86_64.AppImage
+./MustelaVPN-v0.9.10-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
@@ -67,7 +67,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 ### Update or uninstall
 
-Choose **Check for updates** in **Settings** to install a new AppImage and upgrade its system service. On Windows, Mustela VPN checks for a new release shortly after it starts and once a day, and asks before it downloads the installer from the release, verifies its SHA-256 digest and runs it. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
+AppImages check for updates automatically by default. Updates wait until the VPN is disconnected and the kill switch is off, then ask for administrator approval. On Windows, Mustela VPN asks before each update, then downloads the installer from the release, verifies its SHA-256 digest and runs it. Use **Check for updates** in **Settings** to check manually, or turn off **Auto update** to use manual checks only. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
 
 Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. The installed AppImage and its extracted files are removed automatically. To also delete the download you launched, run it with `--uninstall --remove-appimage`.
 
@@ -75,7 +75,7 @@ Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.lo
 
 ## DNS and traffic protection
 
-- **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
+- **Quad9** with DoH3 and encrypted fallbacks is the default for new installations. **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
 - **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and app update checks use embedded Arti by default. With **Use Tor for setup** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint or bridge.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
