@@ -1,11 +1,12 @@
 //! A runtime-only firewall controlled by the administrator-authorized desktop user.
-use crate::{checked, Runner, System};
-use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
-    os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}},
+#[cfg(unix)]
+use crate::checked;
+use crate::{Runner, System};
+use crate::sys::{self, ipc};
+use std::{fs, io, net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
-const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
-const SOCKET: &str = "/run/rustvpn-firewall.sock";
+pub(crate) const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
 const TOR_OFF: &str = "/var/lib/rustvpn/tor-setup-off";
 const LOCK: &str = "/var/lib/rustvpn/block-offline";
 const ARMED: &str = "/run/rustvpn-killswitch-armed";
@@ -14,17 +15,20 @@ const COMMENT: &str = "RustVPN kill switch";
 static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REQUEST: u64 = 32_768;
 
-fn owner() -> Option<u32> {
-    let uid = fs::read_to_string(OWNER_FILE).ok()?.trim().parse().ok()?;
-    (uid != 0).then_some(uid)
+/// The desktop user the installer authorized: a UID on Linux, a SID on Windows.
+fn owner() -> Option<String> {
+    let owner = fs::read_to_string(sys::path(OWNER_FILE)).ok()?.trim().to_owned();
+    let valid = if cfg!(windows) { owner.starts_with("S-1-") && owner != "S-1-5-18" }
+        else { owner.parse::<u32>().is_ok_and(|uid| uid != 0) };
+    valid.then_some(owner)
 }
 
 pub(crate) fn available() -> bool {
-    owner() == Some(crate::user::uid()) && std::path::Path::new(SOCKET).exists()
+    owner() == Some(sys::user_id()) && ipc::available()
 }
 
-pub(crate) fn armed() -> bool { std::path::Path::new(ARMED).exists() }
-pub(crate) fn offline_armed() -> bool { fs::read_to_string(ARMED).as_deref().ok() == Some("offline") }
+pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
+pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
 pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
@@ -45,14 +49,11 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
-    let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
+    let mut stream = ipc::Client::connect().map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
     let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
-    stream.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
-    stream.write_all(message.as_bytes()).map_err(|e| e.to_string())?;
-    stream.shutdown(std::net::Shutdown::Write).map_err(|e| e.to_string())?;
+    stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
     let mut buffer = [0; 1024];
     let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -95,9 +96,9 @@ pub(crate) fn release() -> Result<(), String> {
     if available() { request("release") } else { Ok(()) }
 }
 
-pub(crate) fn tor_setup_enabled() -> bool { !std::path::Path::new(TOR_OFF).is_file() }
+pub(crate) fn tor_setup_enabled() -> bool { !crate::sys::path(TOR_OFF).is_file() }
 
-pub(crate) fn locked() -> bool { std::path::Path::new(LOCK).is_file() }
+pub(crate) fn locked() -> bool { crate::sys::path(LOCK).is_file() }
 
 pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
     request(if enable { "lock" } else { "unlock" })
@@ -114,6 +115,7 @@ pub(crate) fn restore() -> Result<(), String> {
 #[derive(Clone, Copy)]
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn idle_rules(route: SetupRoute) -> String {
     let enrollment = match route {
         SetupRoute::Normal => String::new(),
@@ -133,12 +135,61 @@ fn idle_rules(route: SetupRoute) -> String {
 }}"#)
 }
 
+#[cfg(unix)]
 fn idle<R: Runner>(r: &R, route: SetupRoute) -> Result<(), String> {
     let mut script = idle_rules(route);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
-    fs::write(ARMED, "offline").map_err(|e| e.to_string())
+    fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
+
+#[cfg(windows)]
+fn idle<R: Runner>(_: &R, route: SetupRoute) -> Result<(), String> {
+    windows::idle(route)?;
+    fs::write(sys::path(ARMED), "offline").map_err(|e| e.to_string())
+}
+
+/// The Windows Filtering Platform form of the nftables rules above.
+#[cfg(windows)]
+mod windows {
+    use super::SetupRoute;
+    use crate::sys::wfp::{self, Endpoint, Setup};
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    /// The last armed rule set, re-applied once the tunnel adapter exists.
+    static ARMED_RULE: Mutex<Option<(String, String, Vec<SocketAddr>)>> = Mutex::new(None);
+
+    pub(super) fn installed() -> Result<bool, String> { wfp::installed() }
+    pub(super) fn clear() -> Result<(), String> {
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
+        wfp::clear()
+    }
+    pub(super) fn idle(route: SetupRoute) -> Result<(), String> {
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
+        wfp::block_offline(match route {
+            SetupRoute::Normal => Setup::None, SetupRoute::Tor => Setup::Tor, SetupRoute::Direct => Setup::Direct,
+        })
+    }
+    fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+        // WireGuard's transport belongs to the service, as the socket mark does on Linux.
+        let endpoints: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
+            tcp: protocol == "tcp", service_only: protocol == "wireguard" }).collect();
+        wfp::block_except_tunnel(device, &endpoints)
+    }
+    pub(super) fn arm(_: &str, device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
+        apply(device, protocol, endpoints)?;
+        if let Ok(mut rule) = ARMED_RULE.lock() { *rule = Some((device.into(), protocol.into(), endpoints.to_vec())); }
+        Ok(())
+    }
+    /// Adds the tunnel adapter to an armed kill switch after the adapter appears.
+    pub(crate) fn refresh_tunnel() -> Result<(), String> {
+        let rule = ARMED_RULE.lock().map_err(|_| "Firewall state unavailable")?.clone();
+        match rule { Some((device, protocol, endpoints)) => apply(&device, &protocol, &endpoints), None => Ok(()) }
+    }
+}
+#[cfg(windows)]
+pub(crate) use windows::refresh_tunnel;
 
 pub(crate) fn with_control_https<T>(enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !armed() || !offline_armed() { return enroll(SetupRoute::Normal); }
@@ -176,6 +227,7 @@ fn control_get(resource: &str) -> Result<String, String> {
     Ok(reply.body)
 }
 
+#[cfg(unix)]
 fn exists<R: Runner>(r: &R) -> Result<bool, String> {
     let reply = r.run("nft", &["list", "table", "inet", TABLE], 4)?;
     if !reply.success && reply.err.contains("No such file or directory") { return Ok(false); }
@@ -187,6 +239,7 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
     else { Err(format!("Could not inspect the RustVPN firewall: {}", reply.err.trim())) }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
@@ -269,14 +322,14 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         return enable(r, || arm(r, rule));
     }
     match message {
-        "tor-setup-on" => remove_marker(TOR_OFF),
-        "tor-setup-off" => fs::write(TOR_OFF, "off").map_err(|error| error.to_string()),
+        "tor-setup-on" => remove_marker(crate::sys::path(TOR_OFF)),
+        "tor-setup-off" => fs::write(crate::sys::path(TOR_OFF), "off").map_err(|error| error.to_string()),
         "lock" => enable(r, || idle(r, SetupRoute::Normal)),
         "idle" if locked() => idle(r, SetupRoute::Normal),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
-            remove_marker(LOCK)?;
+            remove_marker(crate::sys::path(LOCK))?;
             clear(r)
         }
         _ => arm(r, message),
@@ -285,10 +338,10 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
 
 fn enable<R: Runner>(r: &R, configure: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let previous = locked();
-    fs::write(LOCK, "1").map_err(|error| error.to_string())?;
+    fs::write(crate::sys::path(LOCK), "1").map_err(|error| error.to_string())?;
     if let Err(error) = configure() {
         if !previous {
-            remove_marker(LOCK)?;
+            remove_marker(crate::sys::path(LOCK))?;
             clear(r)?;
         }
         return Err(error);
@@ -296,7 +349,7 @@ fn enable<R: Runner>(r: &R, configure: impl FnOnce() -> Result<(), String>) -> R
     Ok(())
 }
 
-fn remove_marker(path: &str) -> Result<(), String> {
+fn remove_marker(path: impl AsRef<std::path::Path>) -> Result<(), String> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -305,14 +358,18 @@ fn remove_marker(path: &str) -> Result<(), String> {
 }
 
 fn clear<R: Runner>(r: &R) -> Result<(), String> {
+    #[cfg(unix)]
     if exists(r)? { checked(r, "nft", &["delete", "table", "inet", TABLE], 5)?; }
-    remove_marker(ARMED)
+    #[cfg(windows)]
+    { let _ = r; if windows::installed()? { windows::clear()?; } }
+    remove_marker(crate::sys::path(ARMED))
 }
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
+    if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
         .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
     if endpoints.is_empty() || endpoints.len() > 1024 || endpoints.iter().any(|peer| {
@@ -320,51 +377,38 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         peer.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
             || matches!(peer, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
     }) { return Err("Invalid VPN endpoints for the kill switch.".into()); }
-    let mut script = rules(device, protocol, &endpoints);
-    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+    #[cfg(unix)]
+    let script = {
+        let mut script = rules(device, protocol, &endpoints);
+        if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
+        script
+    };
     // Publish the marker before applying the rule so a lost reply can still be recovered.
     let was_armed = armed();
-    fs::write(ARMED, device).map_err(|e| e.to_string())?;
-    if let Err(error) = checked(r, "nft", &[&script], 6) {
-        if !was_armed { let _ = fs::remove_file(ARMED); }
+    fs::write(crate::sys::path(ARMED), device).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let applied = checked(r, "nft", &[&script], 6).map(drop);
+    #[cfg(windows)]
+    let applied = { let _ = r; windows::arm(message, device, protocol, &endpoints) };
+    if let Err(error) = applied {
+        if !was_armed { let _ = fs::remove_file(crate::sys::path(ARMED)); }
         return Err(error);
     }
     Ok(())
 }
 
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
-    // Linux SO_PEERCRED provides the UID assigned by the kernel.
-    #[repr(C)]
-    struct Credentials { pid: i32, uid: u32, gid: u32 }
-    extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
-        value: *mut Credentials, length: *mut u32) -> i32; }
-    let mut credentials = Credentials { pid: 0, uid: 0, gid: 0 };
-    let mut size = std::mem::size_of::<Credentials>() as u32;
-    let rc = unsafe { getsockopt(stream.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
-    (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then_some(credentials.uid)
-}
-
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
-    match fs::remove_file(SOCKET) {
-        Ok(()) => {},
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e.to_string()),
-    }
-    let listener = UnixListener::bind(SOCKET).map_err(|e| e.to_string())?;
-    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
+    let listener = ipc::Listener::bind()?;
     Ok(Some(thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((mut stream, _)) => {
+                Ok(mut stream) => {
                     if stop.load(Ordering::Relaxed) { break; }
-                    if peer_uid(&stream) != Some(uid) { continue; }
-                    if stream.set_read_timeout(Some(Duration::from_secs(2))).is_err() ||
-                        stream.set_write_timeout(Some(Duration::from_secs(2))).is_err() { continue; }
-                    let mut message = String::new();
-                    let response = if (&mut stream).take(MAX_REQUEST + 1).read_to_string(&mut message).is_ok()
-                        && message.len() as u64 <= MAX_REQUEST {
-                        let result = crate::attempt::scoped(stream.as_raw_fd(), || {
+                    let request = stream.read_request(MAX_REQUEST);
+                    if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
+                    let response = if let Some(message) = request {
+                        let result = crate::attempt::scoped(stream.source(), || {
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|profile| format!("profile\n{profile}"));
                             }
@@ -382,18 +426,23 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         result.unwrap_or_else(|error| error)
                     } else { "Invalid firewall request.".into() };
-                    let _ = stream.write_all(response.as_bytes());
+                    stream.reply(response.as_bytes());
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                // A Windows pipe client can disconnect before its connection completes.
+                Err(e) if cfg!(windows) && !stop.load(Ordering::Relaxed) => {
+                    eprintln!("RustVPN firewall listener: {e}");
+                    thread::sleep(Duration::from_millis(50));
+                }
                 Err(e) => { eprintln!("RustVPN firewall listener: {e}"); break; }
             }
         }
-        let _ = fs::remove_file(SOCKET);
+        drop(listener);
     })))
 }
 
 pub(crate) fn stop(handle: thread::JoinHandle<()>) {
-    let _ = UnixStream::connect(SOCKET);
+    ipc::wake();
     let _ = handle.join();
 }
 

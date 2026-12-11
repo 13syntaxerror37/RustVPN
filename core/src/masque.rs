@@ -1,11 +1,11 @@
 //! Cloudflare CONNECT-IP sessions run inside the existing routing service.
 use crate::{checked, dns, kill_switch, System};
-use std::{fs, net::SocketAddr, path::Path};
+use std::{fs, net::SocketAddr};
 
 pub const DEVICE: &str = crate::TUNNEL;
 const STATUS: &str = "/run/rustvpn-masque";
 
-#[cfg(not(test))]
+#[cfg(not(any(test, windows)))]
 mod native {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
@@ -38,30 +38,35 @@ mod native {
     }
     pub fn stop() { unsafe { rustvpn_masque_stop() } }
 }
-#[cfg(test)]
+#[cfg(any(test, windows))]
 mod native {
-    pub fn endpoint() -> Result<String,String> { Err("No live MASQUE transport in unit tests".into()) }
-    pub fn start() -> Result<(),String> { Err("No live MASQUE transport in unit tests".into()) }
+    // The Go MASQUE and obfs4 adapters use Linux netlink and are not built for Windows yet.
+    const UNAVAILABLE: &str = if cfg!(windows) { "MASQUE is not available on Windows yet. Use WARP over WireGuard." }
+        else { "No live MASQUE transport in unit tests" };
+    pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
+    pub fn start() -> Result<(),String> { Err(UNAVAILABLE.into()) }
     pub fn stop() {}
     pub fn bridge(_: &str,_: &str,_: &str)->Result<u16,String>{Err("Live bridge unavailable".into())}
     pub fn close_bridge(){}
 }
 pub fn active() -> Option<(String,String)> {
-    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
-    let data=fs::read_to_string(STATUS).ok()?;
+    if !crate::sys::interface_exists(DEVICE) { return None; }
+    let data=fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let (uuid,mode)=data.trim().split_once(' ')?;
     (crate::valid_uuid(uuid) && (mode=="default" || dns::valid_mode(mode))).then(||(uuid.into(),mode.into()))
 }
 
 pub fn stop() -> Result<(),String> {
     native::stop();
-    match fs::remove_file(STATUS) {
+    match fs::remove_file(crate::sys::path(STATUS)) {
         Err(e) if e.kind()!=std::io::ErrorKind::NotFound => Err(e.to_string()),
         _ => Ok(())
     }
 }
 
 pub fn endpoint()->Result<SocketAddr,String>{
+    // Do not register a MASQUE identity that this platform cannot use.
+    if cfg!(windows) { return native::endpoint().map(|_| unreachable!()); }
     crate::warp::prepare_masque()?;
     let peer = native::endpoint()?;
     if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
@@ -75,7 +80,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System,None)?;
-    if Path::new("/sys/class/net").join(DEVICE).exists(){return Err("MASQUE interface already exists.".into());}
+    if crate::sys::interface_exists(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
     crate::attempt::check()?;
@@ -94,8 +99,8 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         }
         let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
         if !trace.lines().any(|l|matches!(l,"warp=on"|"warp=plus")) { return Err("WARP egress verification failed.".into()); }
-        let uuid=fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e|e.to_string())?;
-        fs::write(STATUS,format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+        let uuid=crate::sys::random_uuid()?;
+        fs::write(crate::sys::path(STATUS),format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
     })();
     if result.is_err(){stop()?;}
     result
@@ -108,10 +113,10 @@ pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
         return Err("Invalid bridge parameters".into());
     }
     let port=native::bridge(endpoint,cert,iat)?;
-    if let Err(e)=fs::write("/run/rustvpn-bridge",port.to_string()){native::close_bridge();return Err(e.to_string());}
+    if let Err(e)=fs::write(crate::sys::path("/run/rustvpn-bridge"),port.to_string()){native::close_bridge();return Err(e.to_string());}
     Ok(())
 }
 pub fn close_bridge(){
     native::close_bridge();
-    let _=fs::remove_file("/run/rustvpn-bridge");
+    let _=fs::remove_file(crate::sys::path("/run/rustvpn-bridge"));
 }

@@ -51,9 +51,18 @@
 #include <utility>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include <QSettings>
+#else
 #include <unistd.h>
+#endif
 #include <memory>
 
+#ifdef _WIN32
+#define RUSTVPN_PROTON_HINT "Generate a WireGuard configuration in your Proton account."
+#else
+#define RUSTVPN_PROTON_HINT "Generate a Linux WireGuard profile in your Proton account."
+#endif
 extern "C" {
 char *rustvpn_request(const char *, const char *, const char *);
 void rustvpn_free(char *);
@@ -414,6 +423,21 @@ private:
         };
         return policies.value(provider);
     }
+#ifdef _WIN32
+    // Windows starts per-user login items from the Run key.
+    static QSettings &runKey() {
+        static QSettings key(QStringLiteral("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"),QSettings::NativeFormat);
+        return key;
+    }
+    QString loginEntry() const { return QStringLiteral("RustVPN"); }
+    bool setStartAtLogin(bool enabled) {
+        auto &key=runKey();
+        if (!enabled) key.remove(loginEntry());
+        else key.setValue(loginEntry(),QStringLiteral("\"%1\" --tray").arg(QDir::toNativeSeparators(QCoreApplication::applicationFilePath())));
+        key.sync();
+        return key.status()==QSettings::NoError;
+    }
+#else
     QString loginEntry() const {
         return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation))
             .filePath(QStringLiteral("autostart/rustvpn-login.desktop"));
@@ -437,6 +461,7 @@ private:
         QSaveFile file(path);
         return file.open(QIODevice::WriteOnly) && file.write(content)==content.size() && file.commit();
     }
+#endif
     QWidget *connectionPage() {
         auto *page=new QWidget; auto *box=new QVBoxLayout(page); box->setContentsMargins(0,12,0,0); box->setSpacing(14);
         auto *cardBox=new QVBoxLayout;
@@ -518,7 +543,7 @@ private:
         vpnOptions->addWidget(warpOptions);
         auto *protonOptions=new QWidget;
         auto *protonRows=settingsLayout(protonOptions);
-        protonInstructions=label(QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
+        protonInstructions=label(QStringLiteral(RUSTVPN_PROTON_HINT));
         protonInstructions->setWordWrap(true);
         protonRows->addWidget(protonInstructions);
         auto *protonActions=new QHBoxLayout;
@@ -610,10 +635,16 @@ private:
                     auto *item=results.addAction(name+QStringLiteral(" • ")+
                         (revision?latest.left(8):latest)+QStringLiteral(" • Copy update command"));
                     connect(item,&QAction::triggered,this,[this,id]{
+#ifdef _WIN32
+                        Q_UNUSED(id);
+                        QMessageBox::information(this,QStringLiteral("Engine update"),
+                            QStringLiteral("Install a newer RustVPN release to update this engine on Windows."));
+#else
                         const auto command=QStringLiteral("./install.sh --update-engine ")+id;
                         QApplication::clipboard()->setText(command);
                         QMessageBox::information(this,QStringLiteral("Engine update"),
                             QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit RustVPN, and run it from this release’s source directory."));
+#endif
                     });
                 };
                 add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(RUSTVPN_OPENVPN3_REV),true);
@@ -765,7 +796,7 @@ private:
         const auto protonState=latest.value(QStringLiteral("proton")).toObject().value(QStringLiteral("state")).toString();
         const bool protonReady=protonState==QStringLiteral("disconnected") || active(protonState);
         protonInstructions->setText(protonReady?QStringLiteral("Generate a new profile to change Proton servers."):
-            QStringLiteral("Generate a Linux WireGuard profile in your Proton account."));
+            QStringLiteral(RUSTVPN_PROTON_HINT));
         protonImport->setText(protonReady?QStringLiteral("Replace profile…"):QStringLiteral("Import profile…"));
         wireguardSetupAction->setEnabled(!operationBusy && !choosingProfile);
         warpProtocol->setEnabled(!operationBusy && !engaged);
@@ -1024,16 +1055,29 @@ static void importPreferences() {
     QSettings previous(QString::fromLatin1(legacy::Organization),QString::fromLatin1(legacy::Application));
     QSettings current;
     const QFileInfo old(previous.fileName());
-    if(old.isFile() && !old.isSymLink() && old.ownerId()==geteuid() && !QFileInfo::exists(current.fileName())) {
+#ifdef _WIN32
+    const bool owned=false; // Earlier releases were Linux-only; nothing to import.
+#else
+    const bool owned=old.ownerId()==geteuid();
+#endif
+    if(old.isFile() && !old.isSymLink() && owned && !QFileInfo::exists(current.fileName())) {
         QDir().mkpath(QFileInfo(current.fileName()).absolutePath());
         if(QFile::rename(previous.fileName(),current.fileName())) current.sync();
     }
 }
+#ifdef _WIN32
+// Riseup's OpenVPN 3 client is not built for Windows yet.
+static int rustvpnOpenVpn3Client() { return 1; }
+#else
 int rustvpnOpenVpn3Client();
+#endif
 int main(int argc,char **argv) {
     if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return rustvpnOpenVpn3Client();
-    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return rustvpn_headless();
+    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network")
+        || !std::strcmp(argv[1],"--install-service") || !std::strcmp(argv[1],"--uninstall-service"))) return rustvpn_headless();
+#ifndef _WIN32
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
+#endif
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
     QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.3"));
@@ -1057,7 +1101,7 @@ int main(int argc,char **argv) {
     QLockFile lock(location+QStringLiteral("/instance.lock"));
     if(!smoke && !lock.tryLock(0)) {std::fputs("RustVPN is already running in the tray.\n",stderr);return 0;}
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
-    qInfo().noquote()<<"RustVPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<getpid()<<"log:"<<QString::fromStdString(path);
+    qInfo().noquote()<<"RustVPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<QCoreApplication::applicationPid()<<"log:"<<QString::fromStdString(path);
     Window window(QString::fromStdString(path),smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});

@@ -1,9 +1,73 @@
 #include "../compatibility.h"
 #include "diagnostics.h"
+#ifdef _WIN32
+// Windows: the log lives in %LOCALAPPDATA%\RustVPN, which only the signed-in
+// user can open, so no extra permission handling is needed.
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <string>
+namespace diagnostics {
+namespace {
+constexpr std::uintmax_t limit = 1024*1024;
+struct Logger {
+    std::mutex mutex;
+    std::filesystem::path path;
+    std::FILE *file = nullptr;
+    ~Logger() { if (file) std::fclose(file); }
+    bool open() { file = _wfopen(path.c_str(), L"ab"); return file != nullptr; }
+};
+Logger &logger() { static Logger instance; return instance; }
+}
+std::string initialize() {
+    auto &log = logger();
+    std::lock_guard<std::mutex> lock(log.mutex);
+    if (log.file) return log.path.string();
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    if (!local || !*local) return {};
+    const auto dir = std::filesystem::path(local)/L"RustVPN";
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) return {};
+    log.path = dir/L"app.log";
+    return log.open() ? log.path.string() : std::string();
+}
+void append(const char *level, const std::string &message) {
+    auto &log = logger();
+    std::lock_guard<std::mutex> lock(log.mutex);
+    const auto now = std::time(nullptr);
+    std::tm date {};
+    localtime_s(&date, &now);
+    char stamp[48] = {};
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S%z", &date);
+    // Never persist a credential PEM accidentally included in an error string.
+    const auto safe = message.find("-----BEGIN ") == std::string::npos
+        ? message.substr(0, 8192) : std::string("[credential material omitted]");
+    const auto line = std::string(stamp)+" ["+level+"] "+safe+"\n";
+    std::fputs(line.c_str(), stderr);
+    if (!log.file) return;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(log.path, error);
+    if (!error && size+line.size() > limit) {
+        std::fclose(log.file); log.file = nullptr;
+        auto rotated = log.path; rotated += L".1";
+        std::filesystem::rename(log.path, rotated, error);
+        if (error || !log.open()) return;
+    }
+    std::fwrite(line.data(), 1, line.size(), log.file);
+    std::fflush(log.file);
+}
+}
+#else
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -86,3 +150,4 @@ void append(const char *level, const std::string &message) {
     writeAll(log.fd, line);
 }
 }
+#endif

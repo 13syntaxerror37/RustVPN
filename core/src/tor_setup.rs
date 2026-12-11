@@ -51,7 +51,7 @@ impl NetStreamProvider for RelaySockets {
 
     async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-        socket2::SockRef::from(&socket).set_mark(RELAY_MARK)?;
+        crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?;
         if let Some(size) = *options.common().send_buffer_size() {
             socket.set_send_buffer_size(size.min(u32::MAX as usize) as u32)?;
         }
@@ -74,7 +74,7 @@ pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + to
     let client = CLIENT.get_or_try_init(|| async {
         let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
         let config = TorClientConfigBuilder::from_directories(
-            "/var/lib/rustvpn/arti-state", "/var/lib/rustvpn/arti-cache",
+            crate::sys::path("/var/lib/rustvpn/arti-state"), crate::sys::path("/var/lib/rustvpn/arti-cache"),
         ).build().map_err(|error| error.to_string())?;
         TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
             .config(config).create_unbootstrapped().map_err(|error| error.to_string())

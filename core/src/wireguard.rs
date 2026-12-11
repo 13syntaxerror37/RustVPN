@@ -83,10 +83,11 @@ pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
 
 pub(crate) fn service_enroll_warp() -> Result<String, String> {
     crate::ensure_other_vpn_idle()?;
-    if std::path::Path::new("/sys/class/net").join(crate::TUNNEL).exists() {
+    if crate::sys::interface_exists(crate::TUNNEL) {
         return Err("Disconnect the current VPN before registering Cloudflare WARP.".into());
     }
-    let dir = std::path::Path::new("/var/lib/rustvpn/warp-wireguard");
+    let dir = crate::sys::path("/var/lib/rustvpn/warp-wireguard");
+    let dir = dir.as_path();
     let profile = dir.join("profile.conf");
     if profile.is_file() { return fs::read_to_string(profile).map_err(|error| error.to_string()); }
     let config = validate(&crate::warp::enroll(&crate::System, dir)?)?;
@@ -195,11 +196,10 @@ fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), S
     if !crate::tunnel_has_ipv4_route(r,device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
-    let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
-    if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",device)){
+    if !ipv6_routes_via(r, device)? {
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
-    let interface = format!("if!{}", device);
+    let interface = curl_interface(device)?;
     let trace = checked(r, "curl", &["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error",
         "--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
         "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"], 5)?;
@@ -207,6 +207,23 @@ fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), S
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
 }
 
+#[cfg(unix)]
+fn ipv6_routes_via<R: Runner>(r: &R, device: &str) -> Result<bool, String> {
+    let v6=checked(r,"ip",&["-6","route","get","2620:fe::fe"],5)?;
+    Ok(v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|pair|pair==("dev",device)))
+}
+#[cfg(windows)]
+fn ipv6_routes_via<R: Runner>(_: &R, device: &str) -> Result<bool, String> {
+    Ok(crate::sys::net::routes_via(device, "2620:fe::fe".parse().expect("fixed probe address")))
+}
+/// curl's --interface value that pins the probe to the tunnel.
+#[cfg(unix)]
+fn curl_interface(device: &str) -> Result<String, String> { Ok(format!("if!{device}")) }
+/// Windows curl binds to a source address rather than an interface name.
+#[cfg(windows)]
+fn curl_interface(device: &str) -> Result<String, String> {
+    crate::sys::net::interface_ipv4(device).map(|ip| ip.to_string()).ok_or_else(|| "The WireGuard tunnel has no IPv4 address.".into())
+}
 fn confirms_egress(provider: Provider, trace: &str) -> bool {
     match provider {
         Provider::Warp => trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")),

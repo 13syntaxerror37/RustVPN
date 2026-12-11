@@ -191,3 +191,52 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: exit 1
+  windows:
+    runs-on: windows-latest
+    env:
+      # Wintun 0.14.1 from https://www.wintun.net, signed by WireGuard LLC.
+      WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+      WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup override set 1.95.0
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Test Rust controller
+        run: cargo test --lib
+      - name: Build Qt application
+        run: |
+          cmake -S . -B build
+          cmake --build build --config Release --parallel 2
+      - name: Headless UI smoke test
+        env:
+          QT_QPA_PLATFORM: offscreen
+        shell: pwsh
+        run: |
+          $run = Start-Process build\Release\rustvpn.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
+          if ($run.ExitCode -ne 0) { throw "Smoke test failed with exit code $($run.ExitCode)" }
+      - name: Stage the installation
+        shell: pwsh
+        run: |
+          Invoke-WebRequest $env:WINTUN_URL -OutFile wintun.zip
+          if ((Get-FileHash wintun.zip -Algorithm SHA256).Hash -ne $env:WINTUN_SHA256) { throw 'Unexpected wintun.zip checksum' }
+          Expand-Archive wintun.zip -DestinationPath wintun
+          cmake --install build --config Release --prefix stage
+          Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
+          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\rustvpn.exe
+          if (-not (Test-Path stage\rustvpn-service.exe)) { throw 'Missing service executable' }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" packaging\windows\rustvpn.iss
+      - name: Upload the unsigned installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustvpn-windows-x64
+          path: packaging/windows/Output/*.exe

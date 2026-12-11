@@ -33,3 +33,11 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
 webpki-roots = "1"
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "pem"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Networking_WinSock", "Win32_Security",
+    "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Rpc", "Win32_System_Services", "Win32_System_Threading",
+] }

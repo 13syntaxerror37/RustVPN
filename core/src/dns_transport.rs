@@ -106,7 +106,7 @@ impl Upstream {
         if matches!(protocol, ProtocolKind::H2) {
             let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
                 .map_err(|e| e.to_string())?;
-            SockRef::from(&socket).bind_device(Some(self.device.as_bytes())).map_err(|e| e.to_string())?;
+            crate::sys::bind_device(SockRef::from(&socket), self.device, ip.is_ipv6()).map_err(|e| e.to_string())?;
             let stream = socket.connect(peer).await.map_err(|e| e.to_string())?;
             tls.alpn_protocols = vec![b"h2".to_vec()];
             let host = rustls::pki_types::ServerName::try_from(self.host).map_err(|e| e.to_string())?;
@@ -120,7 +120,7 @@ impl Upstream {
         let domain = if ip.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
         let address = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
         let udp = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)).map_err(|e| e.to_string())?;
-        udp.bind_device(Some(self.device.as_bytes())).map_err(|e| e.to_string())?;
+        crate::sys::bind_device(SockRef::from(&udp), self.device, ip.is_ipv6()).map_err(|e| e.to_string())?;
         udp.bind(&address.parse::<SocketAddr>().expect("fixed bind address").into()).map_err(|e| e.to_string())?;
         udp.set_nonblocking(true).map_err(|e| e.to_string())?;
         let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, UdpSocket::from(udp),

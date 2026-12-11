@@ -1,6 +1,6 @@
 # RustVPN
 
-A Linux desktop VPN for **Riseup**, **Cloudflare WARP**, and **Proton VPN**. RustVPN provides a Qt window and tray controls, with encrypted DNS, a system-wide kill switch, and one system service to manage tunnels.
+A Linux and Windows desktop VPN for **Riseup**, **Cloudflare WARP**, and **Proton VPN**. RustVPN provides a Qt window and tray controls, with encrypted DNS, a system-wide kill switch, and one system service to manage tunnels.
 
 ## Pick a provider
 
@@ -22,6 +22,29 @@ sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl a
 Run the installer as your desktop user. It builds RustVPN, asks for administrator access to install `rustvpn.service`, and adds a launcher to your application menu. The desktop launcher and service share one executable in the root-owned `/usr/local/rustvpn` directory. The service authorizes privileged requests from the installing account.
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
+
+## Install on Windows
+
+Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Cloudflare WARP** over WireGuard and **Proton VPN**, with encrypted DNS and the kill switch. Riseup and WARP MASQUE are Linux-only for now, because they depend on the Linux OpenVPN 3 offload patch and the Go netlink adapters.
+
+Run the installer from the `windows` build job as the account that will use RustVPN. It installs RustVPN in `C:\Program Files\RustVPN`, registers the `RustVPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\RustVPN\rustvpn-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `rustvpn.exe` and `rustvpn-service.exe` with your certificate before building the installer for others.
+
+How the Windows build maps the Linux design:
+
+| Linux | Windows |
+| --- | --- |
+| TUN device `rustvpn0` | Wintun adapter `RustVPN` (signed `wintun.dll` next to the executable) |
+| fwmark policy routing | Half-default routes on the adapter, plus a host route that keeps the VPN endpoint on the physical network |
+| nftables kill switch | Windows Filtering Platform filters in a RustVPN sublayer, replaced in one transaction |
+| systemd-resolved `~.` domain | A catch-all Name Resolution Policy rule for `.`, tagged `RustVPN` |
+| systemd unit as root | Windows service running as LocalSystem |
+| Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
+| `/run`, `/var/lib/rustvpn`, `/etc` | `%ProgramData%\RustVPN`, writable only by SYSTEM and administrators |
+| `~/.local/share/rustvpn` | `%LOCALAPPDATA%\RustVPN` |
+
+Service logs go to `%ProgramData%\RustVPN\service.log`. The desktop log is `%LOCALAPPDATA%\RustVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
+
+To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.20+ and Qt 6.4+ for MSVC, then run `cmake -S . -B build` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll`, `windeployqt` and the Inno Setup installer in `packaging/windows`.
 
 ### Update or uninstall
 

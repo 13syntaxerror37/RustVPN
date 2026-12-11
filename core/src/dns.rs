@@ -1,11 +1,15 @@
-//! Loopback-only DNS forwarder for systemd-resolved.
+//! Loopback-only DNS forwarder for systemd-resolved or the Windows DNS client.
 use crate::dns_transport::{ProtocolKind, Upstream};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 pub const ADDRESS: &str = "127.0.0.2:5053";
+// The Windows DNS client only queries port 53.
+#[cfg(windows)]
+pub const ADDRESS: &str = "127.0.0.2:53";
 #[derive(Clone, Copy)]
 struct Transport { provider: i32, protocol: i32, fallback: bool }
 fn transport(mode: &str) -> Option<Transport> {

@@ -21,7 +21,11 @@ if(NOT RUSTVPN_GOTATUN_TAG STREQUAL "v0.11.0")
 endif()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gotatun.revision" CONTENT "${RUSTVPN_GOTATUN_TAG}\n" @ONLY)
 set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
-set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
+if(WIN32)
+    set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/rustvpn_core.lib")
+else()
+    set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
+endif()
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"

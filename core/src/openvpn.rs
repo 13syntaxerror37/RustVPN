@@ -4,8 +4,6 @@ use std::{
     fs,
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::fs::DirBuilderExt,
-    path::Path,
     process::{Child, Command, Stdio},
     sync::Mutex,
     thread,
@@ -17,10 +15,12 @@ const DIRECTORY: &str = "/run/rustvpn-openvpn";
 const STATUS: &str = "/run/rustvpn-openvpn-status";
 const READY: &str = "/run/rustvpn-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+/// Riseup needs the OpenVPN 3 client, which is not built for Windows yet.
+pub(crate) const UNSUPPORTED: &str = "Riseup is not available on Windows yet. Use Cloudflare WARP or Proton VPN.";
 
 pub fn active() -> Option<(String, String)> {
-    if !Path::new("/sys/class/net").join(DEVICE).exists() { return None; }
-    let state = fs::read_to_string(STATUS).ok()?;
+    if !crate::sys::interface_exists(DEVICE) { return None; }
+    let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = state.split_whitespace();
     let id = fields.next()?;
     let mode = fields.next()?;
@@ -29,7 +29,7 @@ pub fn active() -> Option<(String, String)> {
 }
 
 pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
-    let state = fs::read_to_string(STATUS).ok()?;
+    let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = state.split_whitespace();
     if fields.next()? != uuid { return None; }
     fields.nth(1)?.parse().ok()
@@ -92,13 +92,14 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if crate::gota::active().is_some() || process.is_some() || Path::new("/sys/class/net").join(DEVICE).exists() ||
+    if cfg!(windows) { return Err(UNSUPPORTED.into()); }
+    if crate::gota::active().is_some() || process.is_some() || crate::sys::interface_exists(DEVICE) ||
         crate::masque::active().is_some() {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
     crate::ensure_nm_clear(&System, None)?;
-    let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| e.to_string())?;
-    let id = id.trim();
+    let id = crate::sys::random_uuid()?;
+    let id = id.as_str();
     let ca = pem_blocks(&credentials(ca)?, &["CERTIFICATE"])?;
     let cert = credentials(client)?;
     let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
@@ -109,7 +110,7 @@ pub fn start(request: &str) -> Result<(), String> {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
     }
-    fs::DirBuilder::new().mode(0o700).create(DIRECTORY).map_err(|e| e.to_string())?;
+    crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
         eprintln!("RustVPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
@@ -125,7 +126,7 @@ pub fn start(request: &str) -> Result<(), String> {
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
                 return Err(format!("OpenVPN exited with {exit}. See the RustVPN service journal."));
             }
-            if let Ok(servers) = fs::read_to_string(READY) {
+            if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
                     checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN OpenVPN 3"], 4)?;
                     if mode == "default" { provider_dns(&servers)?; }
@@ -135,7 +136,7 @@ pub fn start(request: &str) -> Result<(), String> {
                         .filter(|address| endpoints.iter().any(|endpoint| endpoint.ip() == address));
                     let mut status = format!("{id} {mode}");
                     if let Some(endpoint) = remote { status.push_str(&format!(" {endpoint}")); }
-                    fs::write(STATUS, status).map_err(|e| e.to_string())?;
+                    fs::write(crate::sys::path(STATUS), status).map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }
@@ -167,9 +168,11 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             // The child is still unreaped, so its PID is ours even if it exits
             // immediately after try_wait. SIGTERM also works before management starts.
-            extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
-            if unsafe { kill(child.id() as i32, 15) } != 0 {
-                eprintln!("RustVPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
+            #[cfg(unix)] {
+                extern "C" { fn kill(pid: i32, signal: i32) -> i32; }
+                if unsafe { kill(child.id() as i32, 15) } != 0 {
+                    eprintln!("RustVPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
+                }
             }
             for _ in 0..30 {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
@@ -181,10 +184,10 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
             }
         }
     }
-    let _ = fs::remove_file(STATUS);
-    let links = if Path::new(DIRECTORY).exists() {
+    let _ = fs::remove_file(crate::sys::path(STATUS));
+    let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
-        let runtime = fs::remove_dir_all(DIRECTORY).map_err(|error| error.to_string());
+        let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
         removed.and(runtime)
     } else { Ok(()) };
     crate::masque::close_bridge();
@@ -209,4 +212,4 @@ pub fn reap() -> Result<(), String> {
 }
 
 // Include an in-progress session so the IPv6 block stays up during negotiation.
-pub fn ipv6_lease() -> bool { Path::new(DIRECTORY).exists() }
+pub fn ipv6_lease() -> bool { crate::sys::path(DIRECTORY).exists() }

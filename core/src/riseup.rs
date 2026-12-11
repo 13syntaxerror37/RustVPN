@@ -1,6 +1,6 @@
 //! User-owned Riseup credentials and a fresh private NetworkManager profile.
 use crate::{checked, json::{self, Json}, user, legacy, Runner, State};
-#[cfg(test)] use crate::System;
+#[cfg(all(test, unix))] use crate::System;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
@@ -393,7 +393,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         }
         selected.ok_or(last_error)?;
         lease.0=true;
-        let port=fs::read_to_string("/run/rustvpn-bridge").map_err(|e| e.to_string())?
+        let port=fs::read_to_string(crate::sys::path("/run/rustvpn-bridge")).map_err(|e| e.to_string())?
             .parse::<u16>().map_err(|_| "Invalid bridge port")?;
         vec![std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port))]
     } else {
@@ -437,7 +437,7 @@ pub fn disconnect<R: Runner>(r: &R) -> Result<String, String> {
     let uuid = own_uuid().ok_or("No app-managed NetworkManager connection exists yet")?;
     if !matches_identity(r, &uuid) { return Err("The cached profile is missing or is not this app's VPN. No connection was changed.".into()); }
     checked(r, "nmcli", &["--wait","15","connection","down","uuid",&uuid],20)?;
-    if std::path::Path::new("/run/rustvpn-bridge").exists(){crate::kill_switch::request("bridge-stop")?;}
+    if crate::sys::path("/run/rustvpn-bridge").exists(){crate::kill_switch::request("bridge-stop")?;}
     let deadline=Instant::now()+Duration::from_secs(6);
     while crate::ipv6::confirmed(&uuid) {
         if Instant::now()>=deadline{return Err("Riseup disconnected but the service has not released its IPv6 block.".into());}
@@ -503,6 +503,8 @@ mod tests {
         assert_eq!(ping_ms("rtt min/avg/max/mdev = 21.1/23.4/25.7/2.3 ms"), Some(23.4));
         assert_eq!(ping_ms("100% packet loss"), None);
     }
+    // Uses the openssl command, which the Windows build does not need.
+    #[cfg(unix)]
     #[test] fn client_credentials_can_use_a_different_ca_than_the_server() {
         // Real OpenSSL regression: two distinct roots and a client-only leaf.
         // No root permissions, provider calls or real credentials are involved.

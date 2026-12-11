@@ -1,16 +1,20 @@
 //! GotaTun devices and their Linux policy routes live in the system service.
-use crate::{checked, dns, wireguard::Provider, System};
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, wireguard::Provider, System};
 use base64::Engine as _;
 use gotatun::{device::{DefaultDeviceTransports, Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
-use std::{fs, net::{IpAddr, SocketAddr}, path::Path, sync::Mutex, time::Duration};
+use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 
 const STATUS: &str = "/run/rustvpn-wireguard-status";
-const TABLE: &str = "42427";
-const MARK: &str = "42427";
-const PRIORITY: &str = "11027";
-const PROTOCOL: &str = "187";
+#[cfg(unix)] const TABLE: &str = "42427";
+#[cfg(unix)] const MARK: &str = "42427";
+#[cfg(unix)] const PRIORITY: &str = "11027";
+#[cfg(unix)] const PROTOCOL: &str = "187";
+// Windows has no policy routing; the tunnel gets half-default routes instead.
+#[cfg(windows)] use crate::sys::net::Routes;
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
 struct Session {
@@ -20,7 +24,7 @@ struct Session {
 }
 
 pub fn active() -> Option<(Provider, String, String)> {
-    let status = fs::read_to_string(STATUS).ok()?;
+    let status = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = status.split_ascii_whitespace();
     let provider = Provider::from_id(fields.next()?)?;
     let uuid = fields.next()?;
@@ -31,9 +35,11 @@ pub fn active() -> Option<(Provider, String, String)> {
     Some((provider, uuid.into(), mode.into()))
 }
 
+#[cfg(unix)]
 #[derive(Default)]
 struct Routes { families: Vec<&'static str> }
 
+#[cfg(unix)]
 impl Routes {
     fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
         let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
@@ -55,12 +61,14 @@ impl Routes {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Routes {
     fn drop(&mut self) {
         for family in self.families.drain(..) { remove_rule(family); }
     }
 }
 
+#[cfg(unix)]
 fn remove_rule(family: &str) {
     if let Err(error) = checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY,
         "not", "fwmark", MARK, "lookup", TABLE, "protocol", PROTOCOL], 4) {
@@ -71,8 +79,9 @@ fn remove_rule(family: &str) {
 }
 
 pub fn recover() {
+    #[cfg(unix)]
     for family in ["-4", "-6"] { remove_rule(family); }
-    let _ = fs::remove_file(STATUS);
+    let _ = fs::remove_file(crate::sys::path(STATUS));
 }
 
 fn key(encoded: &str) -> Result<[u8; 32], String> {
@@ -116,7 +125,7 @@ pub fn start(request: &str) -> Result<(), String> {
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
     let iface = provider.interface();
     let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
-    if active.is_some() || Path::new("/sys/class/net").join(iface).exists()
+    if active.is_some() || crate::sys::interface_exists(iface)
         || crate::openvpn::active().is_some() || crate::masque::active().is_some() {
         return Err("Disconnect the existing tunnel first.".into());
     }
@@ -124,17 +133,42 @@ pub fn start(request: &str) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
         .build().map_err(|error| error.to_string())?;
     let device = runtime.block_on(async {
-        let tun = TunDevice::from_name(iface).map_err(|error| format!("Could not open {iface}: {error}"))?;
+        #[cfg(unix)]
+        let tun = TunDevice::from_name(iface);
+        // Load the signed wintun.dll installed next to the executable, never one from PATH.
+        #[cfg(windows)]
+        let tun = TunDevice::from_name_with_wintun_path(iface, &std::env::current_exe().map_err(|e| e.to_string())?
+            .with_file_name("wintun.dll"));
+        let tun = tun.map_err(|error| format!("Could not open {iface}: {error}"))?;
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        gotatun::device::build()
+        let builder = gotatun::device::build()
             .with_default_udp().with_ip(tun).with_private_key(private_key)
-            .with_peer(peer.clone()).with_fwmark(MARK.parse().unwrap())
-            .build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
+            .with_peer(peer.clone());
+        #[cfg(unix)]
+        let builder = builder.with_fwmark(MARK.parse().unwrap());
+        builder.build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
     })?;
     let mut routes = Routes::default();
     let setup = (|| {
+        #[cfg(windows)]
+        {
+            crate::sys::net::configure(iface, mtu, &addresses)?;
+            // An armed kill switch can now admit the adapter.
+            crate::kill_switch::refresh_tunnel()?;
+            routes.tunnel_all(iface, &[endpoint.ip()])?;
+            if mode == "default" {
+                if let Some(servers) = get("DNS") {
+                    let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
+                        .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
+                    crate::sys::net::set_dns(iface, &ips)?;
+                    crate::sys::dns::route_all(&ips)?;
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
         checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &mtu.to_string(), "up"], 4)?;
         for addr in addresses {
             let ipv6 = addr.is_ipv6();
@@ -156,6 +190,7 @@ pub fn start(request: &str) -> Result<(), String> {
                 checked(&System, "resolvectl", &args, 4)?;
                 checked(&System, "resolvectl", &["domain", iface, "~."], 4)?;
             }
+        }
         }
         let endpoints = crate::wireguard::endpoints(provider, endpoint);
         let timeout = Duration::from_millis(if endpoints.len() == 1 { 9000 } else { 2500 });
@@ -198,10 +233,12 @@ pub fn start(request: &str) -> Result<(), String> {
             crate::wireguard::verify(&System, provider)
         })?;
         crate::attempt::check()?;
-        let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|error| error.to_string())?;
-        fs::write(STATUS, format!("{} {} {mode}", provider.id(), uuid.trim())).map_err(|error| error.to_string())
+        let uuid = crate::sys::random_uuid()?;
+        fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {
+        #[cfg(windows)]
+        let _ = crate::sys::dns::clear();
         drop(routes);
         runtime.block_on(device.stop());
         return Err(error);
@@ -212,9 +249,11 @@ pub fn start(request: &str) -> Result<(), String> {
 }
 
 pub fn stop() -> Result<(), String> {
-    let _ = fs::remove_file(STATUS);
+    let _ = fs::remove_file(crate::sys::path(STATUS));
     if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
         drop(session.routes);
+        #[cfg(windows)]
+        if let Err(error) = crate::sys::dns::clear() { eprintln!("RustVPN DNS policy cleanup: {error}"); }
         session.runtime.block_on(async {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.device.stop()).await;
         });

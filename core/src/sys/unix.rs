@@ -1,0 +1,136 @@
+//! Linux implementation. Paths, sockets and credentials are used as before.
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+extern "C" { fn geteuid() -> u32; fn flock(fd: i32, operation: i32) -> i32; }
+
+/// Maps a system path to this platform. On Linux every path is used as is.
+pub(crate) fn path(path: &str) -> PathBuf { PathBuf::from(path) }
+
+/// The identity the service compares with the authorized desktop user.
+pub(crate) fn user_id() -> String { unsafe { geteuid() }.to_string() }
+pub(crate) fn is_admin() -> bool { (unsafe { geteuid() }) == 0 }
+
+pub(crate) fn random_uuid() -> Result<String, String> {
+    fs::read_to_string("/proc/sys/kernel/random/uuid").map(|uuid| uuid.trim().to_owned())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(buffer))
+}
+
+pub(crate) fn interface_exists(name: &str) -> bool { Path::new("/sys/class/net").join(name).exists() }
+
+pub(crate) fn owned_by_user(metadata: &Metadata) -> bool { metadata.uid() == unsafe { geteuid() } }
+pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0o022 != 0 }
+pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+}
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::DirBuilder::new().mode(0o700).create(path) }
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+}
+pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).custom_flags(0x20000)
+        .open(path).map_err(|e| e.to_string())?;
+    if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 { return Err("Another app operation is in progress.".into()); }
+    Ok(file)
+}
+
+pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, mark: u32) -> io::Result<()> { socket.set_mark(mark) }
+pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: bool) -> io::Result<()> {
+    socket.bind_device(Some(device.as_bytes()))
+}
+
+/// Ends the service loop on SIGTERM.
+pub(crate) fn install_stop_handler(handler: extern "C" fn(i32)) -> Result<(), String> {
+    extern "C" { fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }
+    if unsafe { signal(15, handler) } == usize::MAX {
+        return Err("Could not install the DNS service shutdown handler.".into());
+    }
+    Ok(())
+}
+
+/// Desktop-to-service requests over a local socket with kernel-checked peers.
+pub(crate) mod ipc {
+    use super::*;
+    const SOCKET: &str = "/run/rustvpn-firewall.sock";
+
+    pub(crate) fn available() -> bool { Path::new(SOCKET).exists() }
+
+    pub(crate) struct Client(UnixStream);
+    impl Client {
+        pub(crate) fn connect() -> io::Result<Self> { UnixStream::connect(SOCKET).map(Self) }
+        /// Sends one request and half-closes, so the service sees its end.
+        pub(crate) fn send(&mut self, message: &[u8]) -> io::Result<()> {
+            self.0.set_read_timeout(Some(Duration::from_millis(100)))?;
+            self.0.set_write_timeout(Some(Duration::from_secs(2)))?;
+            self.0.write_all(message)?;
+            self.0.shutdown(std::net::Shutdown::Write)
+        }
+        /// Returns WouldBlock or TimedOut after about 100 ms without data.
+        pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> { self.0.read(buffer) }
+    }
+
+    pub(crate) struct Listener(UnixListener);
+    pub(crate) struct Connection(UnixStream);
+
+    impl Listener {
+        pub(crate) fn bind() -> Result<Self, String> {
+            match fs::remove_file(SOCKET) {
+                Ok(()) => {},
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.to_string()),
+            }
+            let listener = UnixListener::bind(SOCKET).map_err(|e| e.to_string())?;
+            fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666)).map_err(|e| e.to_string())?;
+            Ok(Self(listener))
+        }
+        pub(crate) fn accept(&self) -> io::Result<Connection> { self.0.accept().map(|(stream, _)| Connection(stream)) }
+    }
+    impl Drop for Listener { fn drop(&mut self) { let _ = fs::remove_file(SOCKET); } }
+
+    /// Unblocks a pending accept so the listener thread can observe shutdown.
+    pub(crate) fn wake() { let _ = UnixStream::connect(SOCKET); }
+
+    impl Connection {
+        /// Linux SO_PEERCRED provides the UID assigned by the kernel.
+        pub(crate) fn peer(&self) -> Option<String> {
+            #[repr(C)]
+            struct Credentials { pid: i32, uid: u32, gid: u32 }
+            extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
+                value: *mut Credentials, length: *mut u32) -> i32; }
+            let mut credentials = Credentials { pid: 0, uid: 0, gid: 0 };
+            let mut size = std::mem::size_of::<Credentials>() as u32;
+            let rc = unsafe { getsockopt(self.0.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
+            (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then(|| credentials.uid.to_string())
+        }
+        pub(crate) fn read_request(&mut self, limit: u64) -> Option<String> {
+            self.0.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            self.0.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+            let mut message = String::new();
+            ((&mut self.0).take(limit + 1).read_to_string(&mut message).is_ok() && message.len() as u64 <= limit)
+                .then_some(message)
+        }
+        /// The cancellation source for requests handled on this connection.
+        pub(crate) fn source(&self) -> std::ffi::c_int { self.0.as_raw_fd() }
+        pub(crate) fn reply(mut self, response: &[u8]) { let _ = self.0.write_all(response); }
+    }
+
+    /// True when the desktop closed both sides of a request and abandoned it.
+    pub(crate) fn abandoned(fd: std::ffi::c_int) -> bool {
+        #[repr(C)]
+        struct PollFd { fd: std::ffi::c_int, events: i16, revents: i16 }
+        extern "C" { fn poll(fds: *mut PollFd, count: usize, timeout: std::ffi::c_int) -> std::ffi::c_int; }
+        // A request normally half-closes its write side. POLLHUP indicates
+        // the desktop closed both sides and has abandoned the attempt.
+        let mut poll_fd = PollFd { fd, events: 0, revents: 0 };
+        (unsafe { poll(&mut poll_fd, 1, 0) }) > 0 && poll_fd.revents & (8 | 16 | 32) != 0
+    }
+}

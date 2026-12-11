@@ -1,0 +1,194 @@
+//! Tunnel addresses, routes and resolvers through the IP Helper API.
+//!
+//! Linux steers unmarked traffic into the tunnel with a policy rule. Windows
+//! has no socket marks, so the tunnel receives the two half-default routes in
+//! each family and the VPN endpoint keeps a host route through the physical
+//! network that carried it before the tunnel came up.
+use ipnetwork::IpNetwork;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::*;
+use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows_sys::Win32::Networking::WinSock::*;
+
+pub(crate) fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain(Some(0)).collect() }
+
+pub(crate) fn luid(alias: &str) -> Option<NET_LUID_LH> {
+    let mut luid = NET_LUID_LH::default();
+    (unsafe { ConvertInterfaceAliasToLuid(wide(alias).as_ptr(), &mut luid) } == NO_ERROR).then_some(luid)
+}
+
+pub(crate) fn interface_exists(alias: &str) -> bool { luid(alias).is_some() }
+
+pub(crate) fn interface_index(alias: &str) -> Option<u32> {
+    let luid = luid(alias)?;
+    let mut index = 0;
+    (unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) } == NO_ERROR).then_some(index)
+}
+
+fn sockaddr(ip: IpAddr) -> SOCKADDR_INET {
+    let mut address = SOCKADDR_INET::default();
+    match ip {
+        IpAddr::V4(ip) => {
+            address.Ipv4.sin_family = AF_INET;
+            address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            address.Ipv6.sin6_family = AF_INET6;
+            address.Ipv6.sin6_addr.u.Byte = ip.octets();
+        }
+    }
+    address
+}
+
+fn ip_of(address: &SOCKADDR_INET) -> Option<IpAddr> {
+    unsafe {
+        match address.si_family {
+            AF_INET => Some(Ipv4Addr::from(address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()).into()),
+            AF_INET6 => Some(Ipv6Addr::from(address.Ipv6.sin6_addr.u.Byte).into()),
+            _ => None,
+        }
+    }
+}
+
+fn check(code: u32, action: &str) -> Result<(), String> {
+    if code == NO_ERROR { Ok(()) } else { Err(format!("{action} failed (Windows error {code}).")) }
+}
+
+/// The interface and next hop Windows would use for a destination now.
+fn best_route(destination: IpAddr) -> Option<MIB_IPFORWARD_ROW2> {
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    let target = sockaddr(destination);
+    let code = unsafe { GetBestRoute2(std::ptr::null(), 0, std::ptr::null(), &target, 0, &mut route, &mut source) };
+    (code == NO_ERROR).then_some(route)
+}
+
+/// True when the system route to `destination` leaves through `alias`.
+pub(crate) fn routes_via(alias: &str, destination: IpAddr) -> bool {
+    let (Some(tunnel), Some(route)) = (luid(alias), best_route(destination)) else { return false; };
+    unsafe { route.InterfaceLuid.Value == tunnel.Value }
+}
+
+pub(crate) fn interface_ipv4(alias: &str) -> Option<Ipv4Addr> {
+    let tunnel = luid(alias)?;
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    if unsafe { GetUnicastIpAddressTable(AF_INET, &mut table) } != NO_ERROR { return None; }
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let found = rows.iter().find(|row| unsafe { row.InterfaceLuid.Value == tunnel.Value })
+        .and_then(|row| match ip_of(&row.Address) { Some(IpAddr::V4(ip)) => Some(ip), _ => None });
+    unsafe { FreeMibTable(table.cast()) };
+    found
+}
+
+/// Sets the MTU and a preferred metric, then adds the tunnel addresses.
+pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Result<(), String> {
+    let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+    for family in [AF_INET, AF_INET6] {
+        let mut row = MIB_IPINTERFACE_ROW::default();
+        unsafe { InitializeIpInterfaceEntry(&mut row) };
+        row.Family = family;
+        row.InterfaceLuid = tunnel;
+        check(unsafe { GetIpInterfaceEntry(&mut row) }, "Reading the tunnel interface")?;
+        row.NlMtu = mtu.into();
+        row.UseAutomaticMetric = false;
+        row.Metric = 0;
+        // Windows rejects SetIpInterfaceEntry for IPv4 with a site prefix.
+        if family == AF_INET { row.SitePrefixLength = 0; }
+        check(unsafe { SetIpInterfaceEntry(&mut row) }, "Configuring the tunnel interface")?;
+    }
+    for network in addresses {
+        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+        row.InterfaceLuid = tunnel;
+        row.Address = sockaddr(network.ip());
+        row.OnLinkPrefixLength = network.prefix();
+        row.DadState = IpDadStatePreferred;
+        let code = unsafe { CreateUnicastIpAddressEntry(&row) };
+        if code != NO_ERROR && code != ERROR_OBJECT_ALREADY_EXISTS {
+            check(code, &format!("Adding tunnel address {network}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn route_row(interface: NET_LUID_LH, destination: IpAddr, prefix: u8, next_hop: Option<SOCKADDR_INET>) -> MIB_IPFORWARD_ROW2 {
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = interface;
+    row.DestinationPrefix.Prefix = sockaddr(destination);
+    row.DestinationPrefix.PrefixLength = prefix;
+    row.NextHop = next_hop.unwrap_or_else(|| {
+        let mut on_link = SOCKADDR_INET::default();
+        on_link.si_family = if destination.is_ipv4() { AF_INET } else { AF_INET6 };
+        on_link
+    });
+    row.Metric = 0;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    row
+}
+
+/// Routes added for one tunnel. Dropping the value removes them.
+#[derive(Default)]
+pub(crate) struct Routes { rows: Vec<MIB_IPFORWARD_ROW2> }
+
+impl Routes {
+    fn add(&mut self, row: MIB_IPFORWARD_ROW2) -> Result<(), String> {
+        let code = unsafe { CreateIpForwardEntry2(&row) };
+        if code == ERROR_OBJECT_ALREADY_EXISTS { return Ok(()); }
+        check(code, "Adding a tunnel route")?;
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// Keeps each endpoint on its current physical route, then sends every
+    /// other destination through the tunnel. Half-default routes win over the
+    /// physical default route without replacing it.
+    pub(crate) fn tunnel_all(&mut self, alias: &str, endpoints: &[IpAddr]) -> Result<(), String> {
+        let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+        for endpoint in endpoints {
+            let route = best_route(*endpoint).ok_or("No physical route reaches the VPN endpoint.")?;
+            if unsafe { route.InterfaceLuid.Value == tunnel.Value } {
+                return Err("The VPN endpoint already routes through the tunnel.".into());
+            }
+            let host = if endpoint.is_ipv4() { 32 } else { 128 };
+            self.add(route_row(route.InterfaceLuid, *endpoint, host, Some(route.NextHop)))?;
+        }
+        for (network, prefix) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1)] {
+            self.add(route_row(tunnel, network.parse().unwrap(), prefix, None))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Routes {
+    fn drop(&mut self) {
+        for row in self.rows.drain(..).rev() {
+            let code = unsafe { DeleteIpForwardEntry2(&row) };
+            if code != NO_ERROR && code != ERROR_NOT_FOUND {
+                eprintln!("RustVPN route cleanup failed (Windows error {code}).");
+            }
+        }
+    }
+}
+
+/// Publishes resolvers on the tunnel adapter. The service also adds a
+/// catch-all name resolution policy so other adapters are not consulted.
+pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
+    let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+    let mut guid = GUID::default();
+    check(unsafe { ConvertInterfaceLuidToGuid(&tunnel, &mut guid) }, "Reading the tunnel adapter GUID")?;
+    for ipv6 in [false, true] {
+        let list: Vec<String> = servers.iter().filter(|ip| ip.is_ipv6() == ipv6).map(ToString::to_string).collect();
+        let mut names = wide(&list.join(","));
+        let settings = DNS_INTERFACE_SETTINGS {
+            Version: DNS_INTERFACE_SETTINGS_VERSION1,
+            Flags: (DNS_SETTING_NAMESERVER | if ipv6 { DNS_SETTING_IPV6 } else { 0 }) as u64,
+            NameServer: names.as_mut_ptr(),
+            ..Default::default()
+        };
+        check(unsafe { SetInterfaceDnsSettings(guid, &settings) }, "Setting tunnel DNS servers")?;
+    }
+    Ok(())
+}

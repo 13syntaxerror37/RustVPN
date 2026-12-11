@@ -37,7 +37,7 @@ pub(crate) fn nft_available<R: Runner>(r: &R) -> Result<(), String> {
     checked(r, "nft", &["--version"], 5).map(|_| ())
 }
 pub(crate) fn clear_confirmation() -> Result<(), String> {
-    match fs::remove_file(STATUS) {
+    match fs::remove_file(crate::sys::path(STATUS)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
@@ -56,10 +56,10 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     }
     if blocked {
         let value = uuids.join("\n");
-        if fs::read_to_string(STATUS).as_deref().ok() != Some(value.as_str()) {
+        if fs::read_to_string(crate::sys::path(STATUS)).as_deref().ok() != Some(value.as_str()) {
             let temporary = format!("{STATUS}.tmp");
             fs::write(&temporary, value).map_err(|e| e.to_string())?;
-            fs::rename(temporary, STATUS).map_err(|e| e.to_string())?;
+            fs::rename(temporary, crate::sys::path(STATUS)).map_err(|e| e.to_string())?;
         }
     } else {
         if present {
@@ -71,7 +71,7 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn confirmed(uuid: &str) -> bool {
-    fs::read_to_string(STATUS).is_ok_and(|data| data.lines().any(|line| line == uuid))
+    fs::read_to_string(crate::sys::path(STATUS)).is_ok_and(|data| data.lines().any(|line| line == uuid))
 }
 #[cfg(test)]
 mod tests {

@@ -18,6 +18,7 @@ mod wireguard;
 mod warp;
 mod gota;
 mod riseup_pem;
+mod sys;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
 use std::io::Read;
@@ -25,7 +26,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 pub const TUNNEL: &str = "rustvpn0";
+/// The Wintun adapter's name, shown in Windows network settings.
+#[cfg(windows)]
+pub const TUNNEL: &str = "RustVPN";
 const SHORT: u64 = 5;
 const OUTPUT_LIMIT: usize = 65536;
 
@@ -54,21 +59,21 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date"].contains(&program) {
+        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");
         if cancellable { attempt::check()?; }
-        // Ignore writable PATH entries for network-control commands.
-        let path = ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter()
-            .map(|base| format!("{base}/{program}"))
-            .find(|p| std::path::Path::new(p).is_file())
-            .ok_or_else(|| format!("{program} is not installed"))?;
+        let path = program_path(program).ok_or_else(|| format!("{program} is not installed"))?;
         let started=Instant::now();
         let journal=
             (program=="nmcli" && args.iter().any(|v| matches!(*v,"up"|"down"|"modify"|"add"|"delete"))) ||
             (program=="systemctl" && args.iter().any(|v| matches!(*v,"restart"|"stop"|"daemon-reload")));
-        let mut child = Command::new(path).args(args)
+        let mut command = Command::new(path);
+        // Keep console windows from flashing up from the desktop app.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        let mut child = command.args(args)
             .env("LC_ALL", "C").env("NO_COLOR", "1")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("Could not start {program}: {e}"))?;
@@ -104,6 +109,27 @@ impl Runner for System {
             None => Err(format!("{program} timed out. Its service may still be completing the request; refresh status.")),
         }
     }
+}
+
+/// Ignore writable PATH entries for network-control commands.
+#[cfg(unix)]
+fn program_path(program: &str) -> Option<String> {
+    ["/usr/bin", "/usr/sbin", "/bin", "/sbin"].iter()
+        .map(|base| format!("{base}/{program}"))
+        .find(|p| std::path::Path::new(p).is_file())
+}
+/// Windows ships curl and PowerShell in System32. Linux-only tools are
+/// reported as not installed, which the callers already handle.
+#[cfg(windows)]
+fn program_path(program: &str) -> Option<String> {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("System32");
+    let path = match program {
+        "curl" => system.join("curl.exe"),
+        "powershell" => system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        _ => return None,
+    };
+    path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
 pub(crate) fn diagnostic(level: &str, message: &str) {
@@ -213,6 +239,11 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     };
     Ok(object(&[("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))]))
 }
+#[cfg(windows)]
+fn tunnel_has_ipv4_route<R: Runner>(_: &R, interface: &str) -> bool {
+    sys::net::routes_via(interface, std::net::Ipv4Addr::new(1, 1, 1, 1).into())
+}
+#[cfg(unix)]
 fn tunnel_has_ipv4_route<R: Runner>(runner: &R, interface: &str) -> bool {
     checked(runner,"ip",&["-4","route","get","1.1.1.1"],5)
         .map(|route| route.split_whitespace().zip(route.split_whitespace().skip(1))
@@ -229,7 +260,7 @@ fn ensure_nm_clear<R: Runner>(runner: &R, selected: Option<&str>) -> Result<(), 
     Ok(())
 }
 fn ensure_other_vpn_idle()->Result<(),String> {
-    if std::path::Path::new("/sys/class/net/CloudflareWARP").exists() {
+    if sys::interface_exists("CloudflareWARP") {
         return Err("Disconnect the existing Cloudflare WARP tunnel first.".into());
     }
     Ok(())
@@ -265,6 +296,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
         if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
+        if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
@@ -338,6 +370,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
     if !matches!(provider, "warp" | "proton" | "riseup") { return Err("Unknown VPN provider".into()); }
+    if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
         if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}
@@ -388,6 +421,7 @@ fn engine_updates<R: Runner + Sync>(r: &R) -> String {
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
+        "startup" if cfg!(windows) => Ok(success("RustVPN ready")),
         "startup" => riseup::rename_profile(runner).and_then(|_|session::retire_old_workers(runner))
             .map(|_|success("RustVPN ready")),
         "lock_on" => enable_lock(runner,arg1,arg2),
@@ -427,10 +461,20 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
 pub extern "C" fn rustvpn_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
+        let admin = sys::is_admin();
         let result = (|| match args.first().map(String::as_str) {
-            Some("--recover-network") if args.len()==1 && crate::user::uid()==0 => routing_service::recover_network().map(|_|String::new()),
-            Some("--restore-firewall") if args.len()==1 && crate::user::uid()==0 => kill_switch::restore().map(|_|String::new()),
-            Some("--dns-router") if args.len()==1 && crate::user::uid()==0 => routing_service::serve().map(|_|String::new()),
+            Some("--recover-network") if args.len()==1 && admin => routing_service::recover_network().map(|_|String::new()),
+            Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
+            #[cfg(unix)]
+            Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
+            #[cfg(windows)]
+            Some("--dns-router") if args.len()==1 && sys::is_local_system() =>
+                sys::service::dispatch(routing_service::serve, routing_service::request_stop).map(|_|String::new()),
+            #[cfg(windows)]
+            Some("--install-service") if args.len()==2 && admin =>
+                sys::service::install(&args[1], &sys::path(kill_switch::OWNER_FILE)).map(|_|"RustVPN service installed.".into()),
+            #[cfg(windows)]
+            Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         })();
         match result { Ok(message) => { if !message.is_empty() { println!("{message}"); } 0 },
