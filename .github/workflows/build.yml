@@ -165,7 +165,7 @@ jobs:
             cmake --build build --parallel 2) 2>&1 | tee arch-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/go: downloading/ {next} /error[:[]|Error|undefined reference|^go:|fatal/ && !first {first=$0} {last=$0} END {print (first ? first : last)}' arch-build.log | cut -c1-220)" >> "$GITHUB_OUTPUT"
+            printf 'error=%s\n' "$(awk '/^go: (downloading|added|upgraded|removed|downgraded)/ {next} /error|Error|undefined reference|not found|No such|^go:|fatal/ && !first {first=$0} {last=$0} END {print (first ? first : last)}' arch-build.log | cut -c1-220)" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
   arch-diagnostic:
