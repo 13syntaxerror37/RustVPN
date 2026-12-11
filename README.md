@@ -17,14 +17,14 @@
 
 ### AppImage
 
-Download the x86-64 AppImage from [GitHub Releases](../../releases), make it executable, and install the service once.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the app, launcher, and system service.
 
 ```sh
-chmod +x MustelaVPN-v*-x86_64.AppImage
-./MustelaVPN-v0.9.6-x86_64.AppImage --install
+chmod +x MustelaVPN-v0.9.7-x86_64.AppImage
+./MustelaVPN-v0.9.7-x86_64.AppImage
 ```
 
-Launch Mustela VPN from the application menu after setup. The installer copies the image to the root-owned service path and registers it with systemd. The same download supports `--uninstall` and `--uninstall --audit`. The host still needs systemd-resolved and the networking tools listed above.
+The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
 
 ### Build from source
 
@@ -41,14 +41,14 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ### Update or uninstall
 
-Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled engine versions, including Arti and Lyrebird. **Check for updates** checks Mustela VPN, the embedded VPN engines, Arti, Lyrebird, and the encrypted DNS transport libraries. Compatible component updates offer a source rebuild command. AppImage users can update the bundled components by installing a new AppImage. Source builds can update individual direct dependencies with `./install.sh --update-crate CRATE` or `./install.sh --update-go-module MODULE`.
+Choose **Check for updates** in **Settings** to install a new AppImage and upgrade its system service. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
 
-Quit Mustela VPN before uninstalling. Run `bash uninstall.sh --audit` to list current installation paths, or `bash uninstall.sh` to remove the app, its service, and its saved settings and credentials.
+Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths.
 
 ## DNS and traffic protection
 
 - **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
-- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and engine-update checks use embedded Arti by default. With **Use Tor for setup** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint or bridge.
+- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and app update checks use embedded Arti by default. With **Use Tor for setup** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint or bridge.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
 ## Troubleshooting

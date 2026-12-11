@@ -52,3 +52,5 @@ QMenu#comboPopup::item {
 QMenu#comboPopup::item:checked { background:palette(alternate-base); }
 QMenu#comboPopup::item:selected { background:@accent@; color:@accentInk@; }
 QMenu#comboPopup::indicator { width:0; }
+
+QLabel#settingsSection { font-weight:600; padding-top:5px; }

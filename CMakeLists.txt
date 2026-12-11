@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MustelaVPN VERSION 0.9.6 LANGUAGES CXX)
+project(MustelaVPN VERSION 0.9.7 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -16,22 +16,9 @@ find_package(OpenSSL 3 REQUIRED)
 include(packaging/cmake/OpenVPN.cmake)
 include(packaging/cmake/RustCore.cmake)
 include(packaging/cmake/GoTransport.cmake)
-set(COMPONENT_VERSIONS "${CMAKE_CURRENT_BINARY_DIR}/component_versions.h")
-add_custom_command(
-    OUTPUT "${COMPONENT_VERSIONS}"
-    COMMAND "${CMAKE_COMMAND}" "-Dcargo_lock=${RUST_MANIFEST_ROOT}/Cargo.lock"
-            "-Dgo_mod=${MASQUE_DIR}/go.mod" "-Doutput=${COMPONENT_VERSIONS}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/packaging/cmake/ComponentVersions.cmake"
-    DEPENDS "${RUST_LIBRARY}" "${MASQUE_DIR}/module-ready" packaging/cmake/ComponentVersions.cmake
-    VERBATIM
-)
-add_executable(mustela ui/main.cpp ui/diagnostics.cpp ui/resources.qrc "${COMPONENT_VERSIONS}")
-target_include_directories(mustela PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_executable(mustela ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
 set_target_properties(mustela PROPERTIES AUTORCC ON)
-file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usque release ")
-string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
-set(MUSTELA_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
-target_compile_definitions(mustela PRIVATE MUSTELA_VERSION="${PROJECT_VERSION}" MUSTELA_RELEASE_REPOSITORY="${MUSTELA_RELEASE_REPOSITORY}" MUSTELA_OPENVPN3_VERSION="${OPENVPN3_VERSION}" MUSTELA_OPENVPN3_REV="${MUSTELA_OPENVPN3_REV}" MUSTELA_GOTATUN_VERSION="${GOTATUN_VERSION}" MUSTELA_USQUE_VERSION="${MUSTELA_USQUE_TAG}")
+target_compile_definitions(mustela PRIVATE MUSTELA_VERSION="${PROJECT_VERSION}" MUSTELA_RELEASE_REPOSITORY="${MUSTELA_RELEASE_REPOSITORY}")
 target_compile_options(mustela PRIVATE -Wall -Wextra -Wpedantic)
 add_dependencies(mustela masque_archive)
 target_link_libraries(mustela PRIVATE mustela_core "${MASQUE_DIR}/libmasque.a" mustela_openvpn3 Qt6::Widgets

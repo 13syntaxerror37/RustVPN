@@ -6,8 +6,6 @@
 #include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
-#include <QClipboard>
-#include <QFormLayout>
 #include <QButtonGroup>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -15,6 +13,10 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEventLoop>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QProgressDialog>
 #include <QFrame>
 #include <QFile>
 #include <QFileInfo>
@@ -25,7 +27,6 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QStyleOption>
-#include "component_versions.h"
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -85,6 +86,55 @@ static QLabel *label(const QString &text, const char *name = "") {
     widget->setTextFormat(Qt::PlainText); return widget;
 }
 static QFrame *panel(const char *name) { auto *w=new QFrame; w->setObjectName(QLatin1String(name)); return w; }
+static const QString installedImage=QStringLiteral("/usr/local/mustela/mustela-service");
+
+static QProcessEnvironment hostEnvironment() {
+    auto environment=QProcessEnvironment::systemEnvironment();
+    for (const auto *name : {"LD_LIBRARY_PATH","LD_PRELOAD","QT_PLUGIN_PATH","APPIMAGE","APPDIR","TARGET_APPIMAGE"}) {
+        environment.remove(QLatin1String(name));
+    }
+    return environment;
+}
+
+static bool startInstalledImage() {
+    QProcess launch;
+    launch.setProgram(installedImage);
+    auto environment=hostEnvironment();
+    environment.insert(QStringLiteral("APPIMAGE_EXTRACT_AND_RUN"),QStringLiteral("1"));
+    launch.setProcessEnvironment(environment);
+    return launch.startDetached();
+}
+
+static bool installAppImage(QWidget *parent,const QString &image,const QStringList &arguments) {
+    QProcess process;
+    auto environment=hostEnvironment();
+    environment.insert(QStringLiteral("APPIMAGE_EXTRACT_AND_RUN"),QStringLiteral("1"));
+    process.setProcessEnvironment(environment);
+    process.setProcessChannelMode(QProcess::MergedChannels);
+    process.start(image,arguments);
+    if (!process.waitForStarted()) {
+        QMessageBox::warning(parent,QStringLiteral("Mustela VPN"),process.errorString());
+        return false;
+    }
+    QProgressDialog progress(QStringLiteral("Preparing Mustela VPN. Approve the system service change when prompted."),
+        QString(),0,0,parent);
+    progress.setCancelButton(nullptr);
+    progress.setWindowModality(Qt::ApplicationModal);
+    progress.setWindowFlag(Qt::WindowCloseButtonHint,false);
+    progress.show();
+    if (process.state()!=QProcess::NotRunning) {
+        QEventLoop finished;
+        QObject::connect(&process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),&finished,&QEventLoop::quit);
+        finished.exec();
+    }
+    progress.hide();
+    if (process.exitStatus()==QProcess::NormalExit && process.exitCode()==0) return true;
+    const auto message=QString::fromUtf8(process.readAll()).trimmed();
+    QMessageBox::warning(parent,QStringLiteral("Mustela VPN"),
+        message.isEmpty()?QStringLiteral("Installation was cancelled or administrator authorization was unavailable."):message.right(1200));
+    return false;
+}
+
 class Switch final : public QAbstractButton {
 public:
     explicit Switch(const QString &name) {
@@ -94,11 +144,14 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
-        if (!isEnabled()) p.setOpacity(.5);
-        p.setPen(Qt::NoPen);
-        p.setBrush(isChecked() ? QColor("#9ecfb0") : palette().color(QPalette::Mid));
+        if (!isEnabled()) p.setOpacity(.65);
+        const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
+        const auto mint=QColor("#9ecfb0");
+        p.setPen(QPen(isChecked()?mint:foreground,1));
+        p.setBrush(isChecked()?mint:palette().color(QPalette::Window));
         p.drawRoundedRect(QRectF(1,1,46,26),13,13);
-        p.setPen(Qt::NoPen); p.setBrush(isChecked() ? QColor("#142822") : palette().color(QPalette::Base));
+        p.setPen(Qt::NoPen);
+        p.setBrush(isChecked()?QColor("#142822"):foreground);
         p.drawEllipse(QPointF(isChecked()?34:14,14),9,9);
     }
 };
@@ -359,6 +412,17 @@ public:
         auto *settingsPage=pages->widget(3);
         if (tabs->tabText(3)!=QStringLiteral("Settings") ||
                 !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup)) return false;
+        if (!settingsPage->findChild<QLabel *>(QStringLiteral("settingsSection"))) return false;
+        for (auto *button : settingsPage->findChildren<QAbstractButton *>()) {
+            if (!button->isCheckable() || button->isChecked()) continue;
+            const auto picture=button->grab().toImage();
+            const auto scale=picture.devicePixelRatio();
+            if (picture.isNull() || picture.pixelColor(qRound(14*scale),qRound(14*scale))==
+                    picture.pixelColor(qRound(34*scale),qRound(14*scale))) {
+                qCritical()<<"An unchecked Settings switch was not visible";
+                return false;
+            }
+        }
         // Include the Proton setup panel and the missing-profile state in the layout check.
         latest.insert(QStringLiteral("proton"), QJsonObject{{"state","needs_setup"}});
         initialized=true;
@@ -646,12 +710,6 @@ private:
         return page;
     }
 
-    void copySourceUpdate(const QString &option, const QString &name) {
-        QApplication::clipboard()->setText(QStringLiteral("./install.sh ")+option+QLatin1Char(' ')+name);
-        QMessageBox::information(this,QStringLiteral("Source update"),
-            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit Mustela VPN, and run it from this release’s source directory."));
-    }
-
     QWidget *settingsPage() {
         auto *page=new QWidget;
         auto *layout=providerLayout(page);
@@ -696,25 +754,8 @@ private:
             error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
         });
         layout->addWidget(options);
-        auto *components=new QHBoxLayout;
-        auto *transport=new QFormLayout;
-        auto *setup=new QFormLayout;
-        components->addLayout(transport,1);
-        components->addLayout(setup,1);
-        transport->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " MUSTELA_GOTATUN_VERSION),"settingsLabel"));
-        transport->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " MUSTELA_OPENVPN3_VERSION),"settingsLabel"));
-        transport->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " MUSTELA_USQUE_VERSION),"settingsLabel"));
-        setup->addRow(QStringLiteral("Mustela VPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
-        setup->addRow(QStringLiteral("Arti"),label(QStringLiteral(MUSTELA_ARTI_VERSION),"settingsLabel"));
-        auto *dnsVersions=label(QStringLiteral("Built-in · Quinn " MUSTELA_QUINN_VERSION),"settingsLabel");
-        dnsVersions->setToolTip(QStringLiteral("DoQ: Quinn " MUSTELA_QUINN_VERSION
-            "\nDoH3: h3 " MUSTELA_H3_VERSION " + h3-quinn " MUSTELA_H3_QUINN_VERSION
-            "\nDoH2: Hyper " MUSTELA_HYPER_VERSION));
-        transport->addRow(QStringLiteral("Encrypted DNS"),dnsVersions);
-        auto *lyrebird=label(QStringLiteral(MUSTELA_LYREBIRD_REVISION),"settingsLabel");
-        lyrebird->setToolTip(QStringLiteral(MUSTELA_LYREBIRD_VERSION));
-        setup->addRow(QStringLiteral("Lyrebird"),lyrebird);
-        layout->addLayout(components);
+        layout->addWidget(label(QStringLiteral("Versions"),"settingsSection"));
+        layout->addWidget(label(QStringLiteral("Mustela VPN %1").arg(QCoreApplication::applicationVersion()),"settingsLabel"));
         auto *updates=new QPushButton(QStringLiteral("Check for updates"));
         layout->addWidget(updates,0,Qt::AlignLeft);
         connect(updates,&QPushButton::clicked,this,[this,updates]{
@@ -723,65 +764,32 @@ private:
             background([]{return invoke(QStringLiteral("check_updates"));},[this,updates](const QJsonObject &reply){
                 updates->setEnabled(true);
                 updates->setText(QStringLiteral("Check for updates"));
-                QMenu results(this);
                 const auto release=reply.value(QStringLiteral("mustela")).toString();
-                const QRegularExpression releaseTag(QStringLiteral(R"(^v?[0-9]+\.[0-9]+\.[0-9]+$)"));
-                if (releaseTag.match(release).hasMatch()) {
-                    const auto version=release.startsWith(QLatin1Char('v'))?release.mid(1):release;
-                    if (QVersionNumber::fromString(version)>QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
-                        auto *item=results.addAction(QStringLiteral("Mustela VPN ") + release + QStringLiteral(" • Open release"));
-                        connect(item,&QAction::triggered,this,[release]{
-                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY "/releases/tag/")+release));
-                        });
-                    } else {
-                        results.addAction(QStringLiteral("Mustela VPN • Current"))->setEnabled(false);
-                    }
-                } else {
-                    results.addAction(QStringLiteral("Mustela VPN • Release check unavailable"))->setEnabled(false);
+                const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
+                if (!tag.match(release).hasMatch()) {
+                    error(QStringLiteral("The release check is unavailable."));
+                    return;
                 }
-                const auto add = [this,&results,&reply](const QString &id,const QString &name,
-                    const QString &installed,const QString &option,const QString &package = {},
-                    bool revision = false) {
-                    const auto latest=reply.value(id).toString();
-                    const bool crate=option==QStringLiteral("--update-crate");
-                    const auto installedVersion=QVersionNumber::fromString(installed);
-                    const auto latestVersion=QVersionNumber::fromString(latest);
-                    if (latest.isEmpty() || latest==installed || (crate && latestVersion<=installedVersion)) {
-                        results.addAction(name+(latest.isEmpty()?QStringLiteral(" • Check unavailable"):
-                            QStringLiteral(" • Current")))->setEnabled(false);
-                        return;
-                    }
-                    const auto version=revision?latest.left(8):latest;
-                    // Cargo only updates within the manifest's declared version requirements.
-                    const bool newSeries=crate && (latestVersion.majorVersion()!=installedVersion.majorVersion() ||
-                        (installedVersion.majorVersion()==0 &&
-                         (latestVersion.minorVersion()!=installedVersion.minorVersion() || installedVersion.minorVersion()==0)));
-                    if (newSeries) {
-                        auto *item=results.addAction(name+QStringLiteral(" • ")+version+QStringLiteral(" • Open upstream release"));
-                        connect(item,&QAction::triggered,this,[package,latest]{
-                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://crates.io/crates/%1/%2").arg(package,latest)));
-                        });
-                        item->setToolTip(QStringLiteral("This version requires changing the source manifest."));
-                        return;
-                    }
-                    auto *item=results.addAction(name+QStringLiteral(" • ")+version+QStringLiteral(" • Copy update command"));
-                    connect(item,&QAction::triggered,this,[this,option,package,id]{
-                        copySourceUpdate(option,package.isEmpty()?id:package);
-                    });
-                };
-                const auto engine=QStringLiteral("--update-engine");
-                const auto cargo=QStringLiteral("--update-crate");
-                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(MUSTELA_OPENVPN3_REV),engine,{},true);
-                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" MUSTELA_GOTATUN_VERSION),engine);
-                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(MUSTELA_USQUE_VERSION),engine);
-                add(QStringLiteral("arti"),QStringLiteral("Arti"),QStringLiteral(MUSTELA_ARTI_VERSION),cargo,QStringLiteral("arti-client"));
-                add(QStringLiteral("lyrebird"),QStringLiteral("Lyrebird"),QStringLiteral(MUSTELA_LYREBIRD_VERSION),
-                    QStringLiteral("--update-go-module"),QStringLiteral("gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird"));
-                add(QStringLiteral("quinn"),QStringLiteral("DNS · Quinn"),QStringLiteral(MUSTELA_QUINN_VERSION),cargo,QStringLiteral("quinn"));
-                add(QStringLiteral("h3"),QStringLiteral("DNS · h3"),QStringLiteral(MUSTELA_H3_VERSION),cargo,QStringLiteral("h3"));
-                add(QStringLiteral("h3-quinn"),QStringLiteral("DNS · h3-quinn"),QStringLiteral(MUSTELA_H3_QUINN_VERSION),cargo,QStringLiteral("h3-quinn"));
-                add(QStringLiteral("hyper"),QStringLiteral("DNS · Hyper"),QStringLiteral(MUSTELA_HYPER_VERSION),cargo,QStringLiteral("hyper"));
-                results.exec(updates->mapToGlobal(QPoint(0,updates->height())));
+                if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
+                    QMessageBox::information(this,QStringLiteral("Updates"),QStringLiteral("Mustela VPN is up to date."));
+                    return;
+                }
+                const auto image=qEnvironmentVariable("APPIMAGE");
+                if (image.isEmpty()) {
+                    QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY
+                        "/releases/tag/")+release));
+                    return;
+                }
+                if (operationBusy || active(vpnState) || firewallArmed || offlineLock->isChecked()) {
+                    error(QStringLiteral("Disconnect and turn off the kill switch before updating the service."));
+                    return;
+                }
+                if (QMessageBox::question(this,QStringLiteral("Update Mustela VPN"),
+                    QStringLiteral("Install %1 and restart Mustela VPN?").arg(release))!=QMessageBox::Yes) return;
+                if (installAppImage(this,image,{QStringLiteral("--update-gui"),release})) {
+                    qApp->setProperty("restartInstalled",true);
+                    qApp->quit();
+                }
             });
         });
         layout->addStretch();
@@ -1188,6 +1196,7 @@ int main(int argc,char **argv) {
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv);
     QApplication::setWindowIcon(brand("mustela"));
+    QGuiApplication::setDesktopFileName(QStringLiteral("mustela"));
     QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("Mustela VPN"));
     QCoreApplication::setApplicationName(QStringLiteral("Mustela VPN")); QCoreApplication::setApplicationVersion(QStringLiteral(MUSTELA_VERSION));
@@ -1202,10 +1211,24 @@ int main(int argc,char **argv) {
     const auto location=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation); if(!smoke) QDir().mkpath(location);
     QLockFile lock(location+QStringLiteral("/instance.lock"));
     if(!smoke && !lock.tryLock(0)) {std::fputs("Mustela VPN is already running in the tray.\n",stderr);return 0;}
+    const auto image=qEnvironmentVariable("APPIMAGE");
+    if (!smoke && !image.isEmpty() && QFileInfo(image).canonicalFilePath()!=QFileInfo(installedImage).canonicalFilePath()) {
+        const bool upgrade=QFileInfo::exists(installedImage);
+        const auto action=upgrade?QStringLiteral("Install this copy of Mustela VPN and replace the system service?"):
+            QStringLiteral("Install Mustela VPN and set up its system service?");
+        if (QMessageBox::question(nullptr,QStringLiteral("Mustela VPN"),action)!=QMessageBox::Yes) return 0;
+        if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui")})) return 1;
+        lock.unlock();
+        return startInstalledImage()?0:1;
+    }
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
     qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<getpid()<<"log:"<<QString::fromStdString(path);
     Window window(QString::fromStdString(path),smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});
-    const int result=app.exec(); qInfo()<<"Application exiting:"<<result; return result;
+    const int result=app.exec();
+    qInfo()<<"Application exiting:"<<result;
+    lock.unlock();
+    if (app.property("restartInstalled").toBool() && !startInstalledImage()) return 1;
+    return result;
 }

@@ -29,7 +29,14 @@ if [[ $# == 1 && $1 == --audit ]]; then
 fi
 [[ $# == 0 ]] || die 'Usage: ./uninstall.sh [--audit]'
 if pgrep -u "$EUID" -x mustela >/dev/null; then
-    die 'Quit Mustela VPN from its tray menu before uninstalling.'
+    pkill -TERM -u "$EUID" -x mustela || :
+    for ((attempt=0; attempt<50; ++attempt)); do
+        if ! pgrep -u "$EUID" -x mustela >/dev/null; then break; fi
+        sleep 0.1
+    done
+    if pgrep -u "$EUID" -x mustela >/dev/null; then
+        die 'Mustela VPN did not exit. Uninstallation was stopped.'
+    fi
 fi
 
 if [[ -e $unit || -L $unit || -e $binary || -L $binary ]]; then

@@ -359,60 +359,20 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     }
     Ok(success("Kill switch enabled."))
 }
-fn upstream_version<'a>(result: &'a json::Json, id: &str) -> Option<&'a str> {
-    let value = match id {
-        "openvpn3" => result.get("object")?.get("sha")?,
-        "lyrebird" => result.get("Version")?,
-        "arti" | "quinn" | "h3" | "h3-quinn" | "hyper" => {
-            let name = if id == "arti" { "arti-client" } else { id };
-            result.get("crates")?.array()?.iter()
-                .find(|entry| entry.get("name").and_then(json::Json::text) == Some(name))?
-                .get("max_stable_version")?
-        }
-        _ => result.get("tag_name")?,
-    }.text()?;
-    (!value.is_empty() && value.len() <= 64 && value.bytes().all(|byte|
-        byte.is_ascii_alphanumeric() || b".-+_".contains(&byte))).then_some(value)
-}
-
-fn check_updates<R: Runner + Sync>(r: &R) -> String {
-    let resources = [
-        ("mustela", "release-mustela"), ("openvpn3", "engine-openvpn3"),
-        ("gotatun", "engine-gotatun"), ("usque", "engine-usque"),
-        ("arti", "engine-arti"), ("lyrebird", "engine-lyrebird"),
-        ("quinn", "engine-quinn"), ("h3", "engine-h3"),
-        ("h3-quinn", "engine-h3-quinn"), ("hyper", "engine-hyper"),
-    ];
-    let guarded = kill_switch::offline_armed();
-    thread::scope(|scope| {
-        let checks = resources.map(|(id, resource)| (id, scope.spawn(move || {
-            let url = kill_switch::control_url(resource).expect("known update resource");
-            let response = if guarded {
-                kill_switch::fetch_https(resource)
-            } else {
-                checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
-                    "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
-            };
-            response.ok().and_then(|text| {
-                let reply = json::parse(&text).ok()?;
-                upstream_version(&reply, id).map(quote)
-            }).unwrap_or_else(|| quote(""))
-        })));
-        let mut fields = vec![("ok", "true".into())];
-        fields.extend(checks.map(|(id, handle)| (id, handle.join().unwrap_or_else(|_| quote("")))));
-        object(&fields)
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn update_versions_match_the_requested_crate_and_ignore_prereleases() {
-    let reply = json::parse(r#"{"crates":[{"name":"quinn-proto","max_stable_version":"0.11.99"},
-        {"name":"quinn","max_version":"0.12.0-beta","max_stable_version":"0.11.9"}]}"#).unwrap();
-    assert_eq!(upstream_version(&reply, "quinn"), Some("0.11.9"));
-    assert_eq!(upstream_version(&reply, "arti"), None);
-    let reply = json::parse(r#"{"Version":"v0.0.0-20260115133752-0b10edbb61e0"}"#).unwrap();
-    assert_eq!(upstream_version(&reply, "lyrebird"), Some("v0.0.0-20260115133752-0b10edbb61e0"));
+fn check_updates<R: Runner>(r: &R) -> String {
+    let resource = "release-mustela";
+    let url = kill_switch::control_url(resource).expect("known update resource");
+    let response = if kill_switch::offline_armed() {
+        kill_switch::fetch_https(resource)
+    } else {
+        checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+            "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
+    };
+    let release = response.ok().and_then(|text| {
+        let result = json::parse(&text).ok()?;
+        result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
+    }).unwrap_or_else(|| quote(""));
+    object(&[("ok", "true".into()), ("mustela", release)])
 }
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {

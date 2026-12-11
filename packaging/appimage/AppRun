@@ -2,16 +2,41 @@
 set -eu
 APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 case ${1-} in
-    --install)
-        [ -n "${APPIMAGE:-}" ] || { echo 'Run --install from the AppImage file.' >&2; exit 1; }
-        # Root may be unable to read files on the desktop user's FUSE mount.
+    --install|--install-gui|--update-gui)
+        [ -n "${APPIMAGE:-}" ] || { echo 'Run installation from the AppImage file.' >&2; exit 1; }
+        source=$APPIMAGE
         scratch=$(mktemp -d)
         trap 'rm -rf -- "$scratch"' EXIT
+        if [ "$1" = --update-gui ]; then
+            tag=${2-}
+            printf '%s\n' "$tag" | grep -Eq '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$' ||
+                { echo 'Invalid Mustela VPN release tag.' >&2; exit 1; }
+            repo=$(cat "$APPDIR/usr/share/mustela/release-repository.txt")
+            image=MustelaVPN-$tag-x86_64.AppImage
+            url=https://github.com/$repo/releases/download/$tag/$image
+            http_get() {
+                curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+                    --connect-timeout 10 --max-time 180 --max-filesize "$3" --output "$2" "$1"
+            }
+            http_get "$url.sha256" "$scratch/$image.sha256" 1024
+            http_get "$url" "$scratch/$image" 150000000
+            # Accept only the digest for this release asset. Never trust a path from the checksum file.
+            digest=$(awk -v image="$image" 'NR==1 && NF==2 && $2==image && length($1)==64 && $1 ~ /^[0-9a-f]+$/ {print $1}' "$scratch/$image.sha256")
+            [ -n "$digest" ] || { echo 'Invalid release checksum.' >&2; exit 1; }
+            printf '%s  %s\n' "$digest" "$scratch/$image" | sha256sum -c - ||
+                { echo 'The Mustela VPN download did not match its checksum.' >&2; exit 1; }
+            # Use the verified release's own installer, so a changed system unit is upgraded too.
+            chmod u+x "$scratch/$image"
+            env -u APPIMAGE -u APPDIR APPIMAGE_EXTRACT_AND_RUN=1 "$scratch/$image" --install-gui
+            exit
+        fi
+        # Root may be unable to read files on the desktop user's FUSE mount.
         mkdir "$scratch/packaging"
         cp "$APPDIR/usr/share/mustela/install.sh" "$scratch/install.sh"
         cp "$APPDIR/usr/share/mustela/packaging/"* "$scratch/packaging/"
         cp "$APPDIR/usr/share/mustela/mustela.desktop" "$scratch/packaging/"
-        /bin/sh "$scratch/install.sh" --appimage "$APPIMAGE"
+        /bin/sh "$scratch/install.sh" --appimage "$source" "$1"
+        exit
         ;;
     --uninstall)
         shift
