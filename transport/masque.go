@@ -77,9 +77,9 @@ func start(fd C.int) error {
     state.Lock();defer state.Unlock()
     if state.current!=nil{return errors.New("MASQUE is already active")}
     id,err:=loadIdentity();if err!=nil{return err}
-    key,err:=x509.ParseECPrivateKey(id.Secret);if err!=nil{return err}
+    key,err:=x509.ParseECPrivateKey(id.Secret);if err!=nil{return fmt.Errorf("MASQUE client private key: %w", err)}
     block,_:=pem.Decode([]byte(id.Pin));if block==nil{return errors.New("invalid Cloudflare key pin")}
-    parsed,err:=x509.ParsePKIXPublicKey(block.Bytes);if err!=nil{return err}
+    parsed,err:=x509.ParsePKIXPublicKey(block.Bytes);if err!=nil{return fmt.Errorf("MASQUE Cloudflare peer key: %w", err)}
     pin,ok:=parsed.(*ecdsa.PublicKey);if !ok{return errors.New("invalid Cloudflare peer key type")}
     now:=time.Now()
     template:=&x509.Certificate{SerialNumber:big.NewInt(now.UnixNano()),NotBefore:now.Add(-time.Minute),NotAfter:now.Add(24*time.Hour)}

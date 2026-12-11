@@ -1,4 +1,4 @@
-//! WARP WireGuard enrollment. The API shape is documented by the wgcf project.
+//! Cloudflare WARP enrollment for WireGuard and MASQUE.
 use crate::{checked, json::{self, Json}, quote, user, Runner};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::x25519::{PublicKey, StaticSecret};
@@ -117,13 +117,56 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
     }
 }
 
+// Go's SEC1 parser needs the named curve in the key document.
+fn masque_key_der(key: &p256::SecretKey) -> Result<Vec<u8>, String> {
+    use p256::pkcs8::{der::{Decode, Encode}, AssociatedOid};
+    use sec1::{EcParameters, EcPrivateKey};
+    let der = key.to_sec1_der().map_err(|error| error.to_string())?;
+    let mut sec1 = EcPrivateKey::from_der(der.as_slice()).map_err(|error| error.to_string())?;
+    sec1.parameters = Some(EcParameters::NamedCurve(p256::NistP256::OID));
+    sec1.to_der().map_err(|error| error.to_string())
+}
+
+fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &str) -> String {
+    format!(r#"{{"Secret":{},"Pin":{},"Endpoint":{},"IPv4":{},"IPv6":{}}}"#,
+        quote(secret), quote(pin), quote(endpoint), quote(ipv4), quote(ipv6))
+}
+
+fn repair_masque_identity(stored: &str) -> Result<Option<String>, String> {
+    use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
+    use sec1::{EcParameters, EcPrivateKey};
+    let identity = json::parse(stored)?;
+    let secret = STANDARD.decode(text(&identity, "Secret")?)
+        .map_err(|_| "Invalid saved MASQUE private key encoding.")?;
+    let sec1 = EcPrivateKey::from_der(&secret).map_err(|_| "Invalid saved MASQUE private key.")?;
+    match sec1.parameters {
+        Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID => return Ok(None),
+        Some(_) => return Err("The saved MASQUE private key uses an unsupported curve.".into()),
+        None => {}
+    }
+    let key = SecretKey::from_sec1_der(&secret).map_err(|_| "Invalid saved MASQUE P-256 private key.")?;
+    Ok(Some(masque_identity(&STANDARD.encode(masque_key_der(&key)?),
+        text(&identity, "Pin")?, text(&identity, "Endpoint")?,
+        text(&identity, "IPv4")?, text(&identity, "IPv6")?)))
+}
+
 // The transport reads the same on-disk identity used by previous versions.
 pub(crate) fn prepare_masque() -> Result<(), String> {
     use p256::{pkcs8::EncodePublicKey, SecretKey};
     const PATH: &str = "/var/lib/rustvpn/masque.json";
     const REGISTER: &str = "/v0a4471/reg";
     let path = Path::new(PATH);
-    if path.is_file() { return Ok(()); }
+    match std::fs::read_to_string(path) {
+        Ok(stored) => {
+            if let Some(repaired) = repair_masque_identity(&stored)? {
+                user::write_private_file(path, repaired.as_bytes())?;
+                crate::diagnostic("INFO", "Repaired the saved MASQUE private key encoding.");
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not read the saved MASQUE identity: {error}")),
+    }
     let (_, public) = key_pair()?;
     let mut serial = [0u8; 8];
     std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut serial))
@@ -139,7 +182,7 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         .map_err(|error| format!("Could not generate a MASQUE key: {error}"))?;
     let key = SecretKey::from_slice(&key_bytes).map_err(|error| error.to_string())?;
     let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
-    let secret = key.to_sec1_der().map_err(|error| error.to_string())?;
+    let secret = masque_key_der(&key)?;
     let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"RustVPN"}}"#,
         quote(&STANDARD.encode(public.as_bytes())));
     let record = request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)?;
@@ -152,14 +195,36 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     let host = text(peer.get("endpoint").ok_or(ERR)?, "v4")?;
     let endpoint = host.parse::<Ipv4Addr>().or_else(|_| host.parse::<std::net::SocketAddrV4>()
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
-    let identity = format!(r#"{{"Secret":{},"Pin":{},"Endpoint":"{endpoint}","IPv4":"{ipv4}","IPv6":"{ipv6}"}}"#,
-        quote(&STANDARD.encode(secret.as_slice())), quote(pin));
+    let identity = masque_identity(&STANDARD.encode(secret), pin,
+        &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string());
     user::write_private_file(path, identity.as_bytes())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repairs_parameterless_masque_key_without_changing_identity() {
+        use p256::{pkcs8::{der::Decode, AssociatedOid}, SecretKey};
+        use sec1::{EcParameters, EcPrivateKey};
+        let key = SecretKey::from_slice(&[7; 32]).unwrap();
+        let legacy = key.to_sec1_der().unwrap();
+        assert!(EcPrivateKey::from_der(legacy.as_slice()).unwrap().parameters.is_none());
+        let identity = masque_identity(&STANDARD.encode(legacy.as_slice()), "test pin",
+            "192.0.2.1", "172.16.0.2", "2001:db8::2");
+        let repaired = repair_masque_identity(&identity).unwrap().unwrap();
+        let before = json::parse(&identity).unwrap();
+        let after = json::parse(&repaired).unwrap();
+        for field in ["Pin", "Endpoint", "IPv4", "IPv6"] {
+            assert_eq!(before.get(field), after.get(field));
+        }
+        let der = STANDARD.decode(text(&after, "Secret").unwrap()).unwrap();
+        let parsed = EcPrivateKey::from_der(&der).unwrap();
+        assert!(matches!(parsed.parameters, Some(EcParameters::NamedCurve(oid)) if oid == p256::NistP256::OID));
+        assert_eq!(SecretKey::from_sec1_der(&der).unwrap().public_key(), key.public_key());
+        assert!(repair_masque_identity(&repaired).unwrap().is_none());
+    }
+
     #[test]
     fn produces_a_dual_stack_profile_from_registration() {
         let (secret, public)=key_pair().unwrap();
