@@ -157,6 +157,10 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: -Ddeprecated
+          AWS_LC_SYS_SYSTEM_DIR: /nonexistent/aws-lc
+          AWS_LC_SYS_USE_SYSTEM: '1'
+          AWS_LC_SYS_STATIC: '0'
+          AWS_LC_SYS_NO_PREFIX: '1'
         run: |
           set +e
           set -o pipefail

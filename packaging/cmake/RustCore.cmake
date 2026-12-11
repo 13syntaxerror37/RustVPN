@@ -25,10 +25,16 @@ set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"
-    COMMAND "${CARGO_EXECUTABLE}" build --lib --release
+    # OpenVPN links system OpenSSL. Embed AWS-LC with separate symbol names.
+    COMMAND "${CMAKE_COMMAND}" -E env
+            --unset=AWS_LC_SYS_SYSTEM_DIR
+            AWS_LC_SYS_USE_SYSTEM=0
+            AWS_LC_SYS_STATIC=1
+            AWS_LC_SYS_NO_PREFIX=0
+            "${CARGO_EXECUTABLE}" build --lib --release
             --manifest-path "${RUST_MANIFEST_ROOT}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"
-    DEPENDS ${RUST_SOURCES} "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_BINARY_DIR}/gotatun.revision"
+    DEPENDS ${RUST_SOURCES} "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_BINARY_DIR}/gotatun.revision"
             "${RUST_MANIFEST_ROOT}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM
