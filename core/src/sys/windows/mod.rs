@@ -83,10 +83,13 @@ pub(crate) fn path(linux: &str) -> PathBuf {
     PathBuf::from(linux)
 }
 
-// SYSTEM and administrators own the service state; users may only read the
-// status markers. Directories holding credentials are SYSTEM-only.
-const STATE_SDDL: &str = "O:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
-const PRIVATE_SDDL: &str = "O:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+// Administrators own the service state (an elevated administrator may not
+// assign SYSTEM as owner: error 1307), and the owner is reset so a folder
+// created earlier by a standard user cannot keep control of it. SYSTEM and
+// administrators have full access; users may only read the status markers.
+// Directories holding credentials are SYSTEM and administrators only.
+const STATE_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+const PRIVATE_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// Creates the service directories and replaces any inherited permissions.
 pub(crate) fn secure_state_dirs() -> Result<(), String> {
