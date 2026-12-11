@@ -377,6 +377,8 @@ jobs:
             if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw "The Riseup adapter remained after $transport" }
           }
           if ($failed) { throw "Riseup failed over: $($failed -join ', ')" }
+          # A native command above (curl) may leave a nonzero exit code behind.
+          exit 0
       - name: Show the service log and remove the service
         if: always()
         shell: pwsh
