@@ -14,7 +14,7 @@ base64 = "0.22.1"
 gotatun = { version = "=0.11.0", default-features = false, features = ["ring", "device", "tun"] }
 ipnetwork = "0.21.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
-arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression"] }
+arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "compression", "static-sqlite"] }
 async-trait = "0.1"
 bytes = "1"
 futures = "0.3"
