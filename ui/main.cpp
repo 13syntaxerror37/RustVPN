@@ -587,11 +587,12 @@ private:
         region=addOption(QStringLiteral("VPN region"));
         region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let Mustela VPN rank the available gateways."));
         protocol=addOption(QStringLiteral("VPN protocol"));
-        protocol->setToolTip(QStringLiteral("Choose obfs4 to connect through a Riseup censorship bridge."));
+        protocol->setToolTip(QStringLiteral("Riseup connects with OpenVPN over UDP."));
         vpnOptions->addWidget(riseupOptions);
         region->addItem(QStringLiteral("Automatic"),QStringLiteral("auto"));
         protocol->addItem(QStringLiteral("OpenVPN UDP"),QStringLiteral("udp"));
-        protocol->addItem(QStringLiteral("Censorship bridge (obfs4)"),QStringLiteral("obfs4"));
+        // The obfs4 censorship bridge is hidden while Riseup's bridges refuse
+        // connections on their advertised port; the engine still supports it.
         region->setCurrentIndex(qMax(0,region->findData(settings.value(QStringLiteral("region")))));
         protocol->setCurrentIndex(qMax(0,protocol->findData(settings.value(QStringLiteral("riseupProtocol")))));
         connect(region,&QComboBox::currentIndexChanged,this,[this]{
