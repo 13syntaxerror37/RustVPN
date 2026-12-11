@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+bundle=/usr/local/mustela
+unset APPIMAGE APPDIR
+export MUSTELA_APPIMAGE="$bundle/MustelaVPN.AppImage"
+export LD_LIBRARY_PATH="$bundle/app/usr/lib"
+export QT_PLUGIN_PATH="$bundle/app/usr/plugins"
+case ${1-} in
+    --uninstall)
+        shift
+        unset LD_LIBRARY_PATH QT_PLUGIN_PATH
+        exec /bin/bash "$bundle/app/usr/share/mustela/uninstall.sh" "$@"
+        ;;
+esac
+exec "$bundle/app/usr/bin/mustela" "$@"

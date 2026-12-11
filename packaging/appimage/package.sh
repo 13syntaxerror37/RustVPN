@@ -22,7 +22,8 @@ share=$appdir/usr/share/mustela
 plugins=$appdir/usr/plugins
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
 install -m 0755 install.sh uninstall.sh "$share/"
-install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service "$share/packaging/"
+install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service packaging/mustela-install.policy "$share/packaging/"
+install -m 0755 packaging/appimage/launch-installed "$share/packaging/"
 install -m 0644 packaging/mustela.desktop build/release-repository.txt "$share/"
 install -m 0644 ui/assets/mustela.png "$share/packaging/"
 install -m 0644 ui/assets/mustela.png "$appdir/"
@@ -67,3 +68,13 @@ sudo unshare --mount --net --propagation private sh -eu -c '
     mount -t tmpfs tmpfs /tmp
     TMPDIR=/tmp APPIMAGE_EXTRACT_AND_RUN=1 "$1" --restore-firewall
 ' sh "$(realpath "dist/$image")"
+
+# Validate the installed launcher without mounting the AppImage for each run.
+fixture=$tools/installed
+mkdir "$fixture"
+image_path=$(realpath "dist/$image")
+(cd "$fixture" && "$image_path" --appimage-extract >/dev/null)
+mv "$fixture/squashfs-root" "$fixture/app"
+sed "s|^bundle=/usr/local/mustela$|bundle=$fixture|" packaging/appimage/launch-installed > "$fixture/launch"
+chmod +x "$fixture/launch"
+QT_QPA_PLATFORM=offscreen "$fixture/launch" --smoke-test

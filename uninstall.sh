@@ -22,12 +22,21 @@ user_paths=(
 
 if [[ $# == 1 && $1 == --audit ]]; then
     for path in "$launcher" "${user_paths[@]}" "$binary" "$unit" \
-        /etc/mustela-firewall-owner /var/lib/mustela /run/systemd/resolved.conf.d/zzzz-mustela-service.conf; do
+        /usr/local/mustela/MustelaVPN.AppImage         /usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy         /etc/mustela-firewall-owner /var/lib/mustela /run/systemd/resolved.conf.d/zzzz-mustela-service.conf; do
         if [[ -e $path || -L $path ]]; then printf '%s\n' "$path"; fi
     done
     exit 0
 fi
-[[ $# == 0 ]] || die 'Usage: ./uninstall.sh [--audit]'
+download=
+if [[ $# == 1 && $1 == --remove-appimage ]]; then
+    download=${MUSTELA_UNINSTALL_IMAGE:-}
+    [[ $download = /* && $download != /usr/local/mustela/* && -f $download && ! -L $download && -O $download ]] ||
+        die 'Run --uninstall --remove-appimage from your downloaded Mustela VPN AppImage.'
+    [[ $(od -An -tx1 -j8 -N3 -- "$download" | tr -d '[:space:]') == 414902 ]] ||
+        die 'The selected file is not an AppImage.'
+elif [[ $# != 0 ]]; then
+    die 'Usage: ./uninstall.sh [--audit | --remove-appimage]'
+fi
 if pgrep -u "$EUID" -x mustela >/dev/null; then
     pkill -TERM -u "$EUID" -x mustela || :
     for ((attempt=0; attempt<50; ++attempt)); do
@@ -76,7 +85,9 @@ rm -f -- /etc/mustela-firewall-owner /run/mustela-firewall.sock \
     /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,bridge} \
     /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed
 rm -rf -- /var/lib/mustela /run/mustela-openvpn
-rm -f -- "$unit" "$binary"
+rm -f -- "$unit" "$binary" "$directory/MustelaVPN.AppImage" "$directory/install-service" \
+    /usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
+rm -rf -- "$directory/app"
 rmdir -- "$directory" 2>/dev/null || :
 systemctl daemon-reload
 SYSTEM_CLEANUP
@@ -85,4 +96,5 @@ fi
 if [[ -L $launcher && $(readlink -- "$launcher") == "$binary" ]]; then rm -- "$launcher"; fi
 rm -rf -- "${user_paths[@]}"
 rmdir -- "$config/Mustela VPN" "$data/Mustela VPN" 2>/dev/null || :
+if [[ -n $download ]]; then rm -- "$download"; fi
 printf '%s\n' 'Mustela VPN removed.'
