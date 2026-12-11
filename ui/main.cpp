@@ -140,13 +140,13 @@ static void setupDialog(QDialog &dialog,const QString &title,const QString &body
 }
 
 static bool prompt(QWidget *parent,const QString &title,const QString &body,
-                   const QString &action={},bool rich=false) {
+                   const QString &action={},bool rich=false,const QString &decline=QStringLiteral("Cancel")) {
     QDialog dialog(parent);
     setupDialog(dialog,title,body,rich);
     auto *buttons=new QHBoxLayout;
     buttons->addStretch();
     if (!action.isEmpty()) {
-        auto *cancel=new QPushButton(QStringLiteral("Cancel"));
+        auto *cancel=new QPushButton(decline);
         QObject::connect(cancel,&QPushButton::clicked,&dialog,&QDialog::reject);
         buttons->addWidget(cancel);
     }
@@ -671,12 +671,12 @@ public:
         }
         dnsState.insert(QStringLiteral("global_route"),true);
         render();
-        if (endpoint->text()!=QStringLiteral("Proton VPN • Quad9") ||
+        if (endpoint->text()!=QStringLiteral("Proton WireGuard - Quad9 DoH3") ||
                 endpoint->toolTip()!=QStringLiteral("Active resolver: System DNS")) return false;
         dnsState=QJsonObject{{"running",true},{"selected",true},{"mode",QStringLiteral("adguard-doq")}};
         dnsProvider=QStringLiteral("adguard");
         render();
-        if (endpoint->text()!=QStringLiteral("Proton VPN • AdGuard DNS") ||
+        if (endpoint->text()!=QStringLiteral("Proton WireGuard - AdGuard DoH3") ||
                 endpoint->toolTip()!=QStringLiteral("Active resolver: AdGuard DNS")) return false;
         for (auto *widget : pages->findChildren<QWidget *>()) {
             if (widget->focusPolicy()!=Qt::NoFocus) return false;
@@ -702,8 +702,9 @@ public:
         for (int index=1;index<pages->count();++index) {
             if (pages->widget(index)->graphicsEffect()->isEnabled()) return false;
         }
-        // Exercise each fixed-size page, including encrypted DNS options and the error banner.
-        for(bool warning : {false,true}) {
+        // Exercise each fixed-size page with every provider's options, encrypted DNS options and the error banner.
+        for(const auto *provider : {"riseup","warp","proton"}) for(bool warning : {false,true}) {
+            selectProvider(QLatin1String(provider));
             noticeText->setText(QStringLiteral("A connection error appears here. Full details are available in the log."));
             notice->setVisible(warning);
             for(int index=0;index<tabs->count();++index) {
@@ -721,6 +722,7 @@ public:
                 }
             }
         }
+        selectProvider(QStringLiteral("proton"));
         tabs->setCurrentIndex(2);
         dnsMode->showPopup();
         QApplication::processEvents();
@@ -771,74 +773,40 @@ public:
         qInfo()<<"Fixed-window page layout smoke passed"; return true;
     }
 protected:
+    // Only empty space moves the window, so presses on controls always reach them.
+    bool emptySpace(QWidget *widget) const {
+        for (; widget && widget!=this; widget=widget->parentWidget()) {
+            const auto *text=qobject_cast<QLabel *>(widget);
+            if (qobject_cast<QAbstractButton *>(widget) || qobject_cast<QComboBox *>(widget) ||
+                qobject_cast<QTabBar *>(widget) || qobject_cast<QAbstractScrollArea *>(widget) ||
+                (text && text->textInteractionFlags()&Qt::LinksAccessibleByMouse)) return false;
+        }
+        return true;
+    }
     bool eventFilter(QObject *object,QEvent *event) override {
         auto *widget=qobject_cast<QWidget *>(object);
         if (!widget || widget->window()!=this) return QWidget::eventFilter(object,event);
         switch (event->type()) {
         case QEvent::MouseButtonPress: {
             const auto *mouse=static_cast<QMouseEvent *>(event);
-            if (mouse->button()!=Qt::LeftButton) break;
-            dragWidget=widget;
-            dragStart=mouse->globalPosition().toPoint();
-            dragOffset=dragStart-frameGeometry().topLeft();
-            dragging=false;
-            // Defer opening dropdowns until release so they can start a drag too.
-            deferredCombo=qobject_cast<QComboBox *>(widget);
-            if (deferredCombo) return true;
-            break;
+            if (mouse->button()!=Qt::LeftButton || !emptySpace(widget)) break;
+            dragging=true;
+            dragOffset=mouse->globalPosition().toPoint()-frameGeometry().topLeft();
+            // Wayland and Windows move natively; X11 without a compositor move falls back to move().
+            if (windowHandle() && windowHandle()->startSystemMove()) { dragging=false; return true; }
+            return true;
         }
         case QEvent::MouseMove: {
             const auto *mouse=static_cast<QMouseEvent *>(event);
-            if (!dragWidget || !(mouse->buttons() & Qt::LeftButton)) break;
-            const QPoint position=mouse->globalPosition().toPoint();
-            if (!dragging && (position-dragStart).manhattanLength()>=QApplication::startDragDistance()) {
-                const bool nativeMove=windowHandle() && windowHandle()->startSystemMove();
-                if (!nativeMove && QGuiApplication::platformName()!=QStringLiteral("xcb")) break;
-                dragging=true;
-                manualDrag=!nativeMove;
-                if (auto *button=qobject_cast<QAbstractButton *>(dragWidget.data())) button->setDown(false);
-                if (nativeMove) {
-                    // Wayland can consume the release during a compositor move.
-                    // Clear our drag state and reset Qt's pressed control now.
-                    auto pressed=dragWidget;
-                    dragWidget.clear();
-                    deferredCombo.clear();
-                    dragging=false;
-                    if (pressed) {
-                        QMouseEvent release(QEvent::MouseButtonRelease,QPointF(-1,-1),
-                            mouse->globalPosition(),Qt::LeftButton,Qt::NoButton,mouse->modifiers());
-                        QApplication::sendEvent(pressed,&release);
-                    }
-                    return true;
-                }
-            }
-            if (!dragging) break;
-            if (manualDrag) move(position-dragOffset);
+            if (!dragging || !(mouse->buttons() & Qt::LeftButton)) break;
+            move(mouse->globalPosition().toPoint()-dragOffset);
             return true;
         }
+        case QEvent::MouseButtonRelease:
         case QEvent::UngrabMouse:
         case QEvent::WindowDeactivate:
-            dragWidget.clear();
-            deferredCombo.clear();
             dragging=false;
             break;
-        case QEvent::MouseButtonRelease: {
-            const auto *mouse=static_cast<QMouseEvent *>(event);
-            if (mouse->button()!=Qt::LeftButton) break;
-            dragWidget.clear();
-            if (dragging) {
-                dragging=false;
-                deferredCombo.clear();
-                return true;
-            }
-            if (deferredCombo) {
-                auto combo=deferredCombo;
-                deferredCombo.clear();
-                if (widget==combo.data() && combo->rect().contains(mouse->position().toPoint())) combo->showPopup();
-                return true;
-            }
-            break;
-        }
         default: break;
         }
         return QWidget::eventFilter(object,event);
@@ -870,10 +838,8 @@ private:
     QPointer<QDialog> logDialog;
     QElapsedTimer updateChecked;
     QPushButton *updates=nullptr;
-    QPointer<QWidget> dragWidget;
-    QPointer<QComboBox> deferredCombo;
-    QPoint dragStart, dragOffset;
-    bool dragging=false, manualDrag=false;
+    QPoint dragOffset;
+    bool dragging=false;
 
 #ifdef _WIN32
     bool updating=false;
@@ -1152,10 +1118,26 @@ private:
             rows->addLayout(row);
             return combo;
         };
+        const auto addFallback=[&](const QString &name,const QString &key,const QString &tip,bool &active) {
+            auto *row=new QHBoxLayout;
+            row->addWidget(label(name,"settingsLabel"));
+            row->addStretch();
+            auto *toggle=new Switch(name);
+            toggle->setToolTip(tip);
+            toggle->setChecked(settings.value(key,true).toBool());
+            row->addWidget(toggle);
+            rows->addLayout(row);
+            connect(toggle,&QAbstractButton::toggled,this,[this,key,&active](bool enabled){
+                settings.setValue(key,enabled);
+                if (!enabled && std::exchange(active,false)) { render(); queueRefresh(); }
+            });
+        };
         region=addOption(QStringLiteral("VPN region"));
         region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let Mustela VPN rank the available gateways."));
         protocol=addOption(QStringLiteral("VPN protocol"));
         protocol->setToolTip(QStringLiteral("Choose TCP for networks that block UDP."));
+        addFallback(QStringLiteral("Fallback to TCP"),QStringLiteral("riseupTcpFallback"),
+            QStringLiteral("Retry over OpenVPN TCP when this network blocks UDP."),tcpFallback);
         vpnOptions->addWidget(riseupOptions);
         region->addItem(QStringLiteral("Automatic"),QStringLiteral("auto"));
         protocol->addItem(QStringLiteral("OpenVPN UDP"),QStringLiteral("udp"));
@@ -1167,6 +1149,7 @@ private:
         });
         connect(protocol,&QComboBox::currentIndexChanged,this,[this]{
             settings.setValue(QStringLiteral("riseupProtocol"),protocol->currentData());
+            tcpFallback=false;
             refreshRegions(); render(); queueRefresh();
         });
         auto *warpOptions=new QWidget;
@@ -1175,8 +1158,10 @@ private:
         warpProtocol->addItems({QStringLiteral("WireGuard"),QStringLiteral("MASQUE")});
         warpProtocol->setCurrentIndex(settings.value(QStringLiteral("warpMasque"),false).toBool()?1:0);
         connect(warpProtocol,&QComboBox::currentIndexChanged,this,[this](int index){
-            settings.setValue(QStringLiteral("warpMasque"),index==1); render(); queueRefresh();
+            settings.setValue(QStringLiteral("warpMasque"),index==1); masqueFallback=false; render(); queueRefresh();
         });
+        addFallback(QStringLiteral("Fallback to Masque"),QStringLiteral("warpMasqueFallback"),
+            QStringLiteral("Retry over MASQUE when this network blocks WireGuard."),masqueFallback);
         vpnOptions->addWidget(warpOptions);
         auto *protonOptions=new QWidget;
         auto *protonRows=settingsLayout(protonOptions);
@@ -1222,7 +1207,6 @@ private:
             QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
         connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
             offlineLock->setChecked(!enabled);
-            if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
             run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
         });
         torSetup=addToggle(QStringLiteral("Use Tor in app"),
@@ -1442,10 +1426,6 @@ private:
     void refreshConnection() {
         if (operationBusy || choosingProfile || vpnState!=QStringLiteral("connected") || activeProvider.isEmpty()) return;
         if (selectedProvider==activeProvider && connectionOptions()==activeOptions) return;
-        if (selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) {
-            selectProvider(activeProvider);
-            return;
-        }
         if (selectedProvider==QStringLiteral("proton") &&
             latest.value(selectedProvider).toObject().value(QStringLiteral("state")).toString()==QStringLiteral("needs_setup")) {
             error(QStringLiteral("Import a Proton WireGuard profile to switch providers."));
@@ -1458,7 +1438,44 @@ private:
         return dnsState.value(QStringLiteral("selected")).toBool() &&
             dnsState.value(QStringLiteral("mode")).toString()==dnsSelection();
     }
-    bool usingMasque() const {return selectedProvider==QStringLiteral("warp") && warpProtocol->currentIndex()==1;}
+    bool usingMasque() const {
+        return selectedProvider==QStringLiteral("warp") && (warpProtocol->currentIndex()==1 || masqueFallback);
+    }
+    // Set for this app session after UDP or WireGuard failed and the fallback connected instead.
+    bool tcpFallback=false, masqueFallback=false;
+    // Retries a failed connect over the fallback transport. Returns true when a new attempt started.
+    bool fallBack(const QString &provider,const QString &options,const QString &message) {
+        const auto transport=options.section(QLatin1Char('/'),1,1);
+        if (provider==QStringLiteral("riseup") && transport==QStringLiteral("udp") &&
+                message.startsWith(QStringLiteral("OpenVPN"))) {
+            if (!settings.value(QStringLiteral("riseupUdpAsked"),false).toBool()) {
+                settings.setValue(QStringLiteral("riseupUdpAsked"),true);
+                choosingProfile=true;
+                const bool masque=prompt(this,QStringLiteral("UDP is blocked"),
+                    QStringLiteral("This network blocks the UDP connection to Riseup VPN. "
+                                   "Use Cloudflare WARP with MASQUE instead? It's faster and more secure."),
+                    QStringLiteral("Use Cloudflare MASQUE"),false,QStringLiteral("Keep Riseup"));
+                choosingProfile=false;
+                if (masque) {
+                    warpProtocol->setCurrentIndex(1);
+                    selectProvider(QStringLiteral("warp"));
+                    requestVpn(false);
+                    return true;
+                }
+            }
+            if (!settings.value(QStringLiteral("riseupTcpFallback"),true).toBool()) return false;
+            qInfo()<<"Riseup UDP failed; retrying over TCP";
+            tcpFallback=true;
+        } else if (provider==QStringLiteral("warp") && transport==QStringLiteral("wireguard") &&
+                (message.contains(QStringLiteral("handshake")) || message.contains(QStringLiteral("egress")))) {
+            if (!settings.value(QStringLiteral("warpMasqueFallback"),true).toBool()) return false;
+            qInfo()<<"WARP WireGuard failed; retrying over MASQUE";
+            masqueFallback=true;
+        } else return false;
+        if (selectedProvider!=provider) return false;
+        requestVpn(false);
+        return true;
+    }
     QComboBox *warpProtocol=nullptr;
     bool usingWireGuard() const { return selectedProvider!=QStringLiteral("riseup"); }
     static QString defaultProvider() {
@@ -1560,9 +1577,8 @@ private:
         const auto activeDns=dnsOn?(mode.startsWith(QStringLiteral("adguard-"))?QStringLiteral("AdGuard DNS"):
             mode.startsWith(QStringLiteral("quad9-"))?QStringLiteral("Quad9"):QStringLiteral("Encrypted DNS")):
             defaultDns() && online && !systemRoute?QStringLiteral("VPN Default"):QStringLiteral("System DNS");
-        const auto preferredDns=dnsChoices.value(dnsProvider)->choice->accessibleName();
-        const auto shownProvider=online && !activeProvider.isEmpty() ? vpnCards.value(activeProvider)->choice->accessibleName() : providerTitle();
-        fadeText(endpoint,QStringLiteral("%1 • %2").arg(shownProvider,preferredDns));
+        fadeText(endpoint,online && !activeProvider.isEmpty()?routeSummary(activeProvider,activeOptions):
+            routeSummary(selectedProvider,connectionOptions()));
         const auto place=online?connectedLocation():QString();
         if (!place.isEmpty()) fadeText(location,place);
         revealRow(location,!place.isEmpty());
@@ -1573,6 +1589,18 @@ private:
         tray->setToolTip(QStringLiteral("Mustela VPN · ")+text); trayAction->setText(canCancel?QStringLiteral("Cancel connection"):engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
         const int interval=intent!=Intent::None || (online && dnsSetup==DnsSetup::Pending) || activeTransition()?250:isVisible()?5000:30000;
         if(timer.interval()!=interval) timer.setInterval(interval);
+    }
+    // "Warp Masque - Quad9 DoH3": provider and transport, then resolver and DNS protocol.
+    static QString routeSummary(const QString &provider,const QString &options) {
+        static const QHash<QString,QString> names{
+            {"riseup","Riseup"},{"warp","Warp"},{"proton","Proton"},
+            {"udp","UDP"},{"tcp","TCP"},{"masque","Masque"},{"wireguard","WireGuard"},
+            {"quad9","Quad9"},{"adguard","AdGuard"},{"h3","DoH3"},{"doq","DoQ"}};
+        const auto field=[](const QString &text,int index){ return text.section(QLatin1Char('/'),index,index); };
+        const auto dns=field(options,2);
+        const auto resolver=dns.isEmpty() || dns==QStringLiteral("default")?QStringLiteral("VPN Default"):
+            names.value(dns.section(QLatin1Char('-'),0,0))+QLatin1Char(' ')+names.value(dns.section(QLatin1Char('-'),1,1));
+        return QStringLiteral("%1 %2 - %3").arg(names.value(provider,provider),names.value(field(options,1)),resolver);
     }
     // Riseup reports its gateway's city; WireGuard and MASQUE report the exit
     // country and the Cloudflare data center seen by the egress check.
@@ -1598,7 +1626,7 @@ private:
         const auto riseupRegion=regionsProtocol==protocol->currentData().toString()?region->currentData().toString():
             settings.value(QStringLiteral("region"),QStringLiteral("auto")).toString();
         const auto transport=usingMasque()?QStringLiteral("endpoint/masque"):usingWireGuard()?QStringLiteral("endpoint/wireguard"):
-            riseupRegion+QStringLiteral("/")+protocol->currentData().toString();
+            riseupRegion+QStringLiteral("/")+(tcpFallback?QStringLiteral("tcp"):protocol->currentData().toString());
         return transport+QStringLiteral("/")+(defaultDns()?QStringLiteral("default"):dnsSelection())+
             ((offlineLock->isChecked())?QStringLiteral("/guard"):QString());
     }
@@ -1771,6 +1799,7 @@ private:
                 qWarning().noquote()<<action<<"failed after"<<elapsed.elapsed()<<"ms";
                 intent=Intent::None;
                 restartAfterDisconnect=false;
+                if (action==QStringLiteral("connect") && fallBack(a,b,message)) return;
                 error(action+QStringLiteral(": ")+message);
             }
             else {
@@ -1826,18 +1855,6 @@ private:
         choosingProfile=false;
         if(!path.isEmpty()) run(QStringLiteral("wireguard_import"),provider,path);
     }
-    bool acceptWarpTerms() {
-        if(settings.value(QStringLiteral("warpConsent"),settings.value(QStringLiteral("warpMasqueConsent"),false)).toBool()) return true;
-        choosingProfile=true;
-        const bool accepted=prompt(this,QStringLiteral("Enable Cloudflare WARP"),
-            QStringLiteral("Mustela VPN uses Cloudflare’s undocumented registration API to enroll this device for WireGuard or MASQUE. "
-                           "Cloudflare may change the API without notice. Continue under the "
-                           "<a href='https://www.cloudflare.com/application/terms/'>Cloudflare WARP Terms of Service</a>?"),
-            QStringLiteral("Enable WARP"),true);
-        choosingProfile=false;
-        if(accepted) settings.setValue(QStringLiteral("warpConsent"),true);
-        return accepted;
-    }
     void requestVpn(bool down) {
         intent=down?Intent::Disconnect:Intent::Connect;
         dnsSetup=DnsSetup::Pending;
@@ -1855,7 +1872,6 @@ private:
         if(operationBusy || choosingProfile || (!profileSaved && !power->isEnabled())) return;
         autoConnectPending=false;
         const bool down=active(vpnState) || intent==Intent::Connect;
-        if(!down && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
         if(!down && usingMasque()) { requestVpn(false); return; }
         if (!down && usingWireGuard() && vpnState==QStringLiteral("needs_setup") && !profileSaved) {
             if(selectedProvider==QStringLiteral("warp")) {

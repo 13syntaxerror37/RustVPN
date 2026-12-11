@@ -13,6 +13,13 @@ jobs:
       compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error || steps.package.outputs.error }}
     steps:
       - uses: actions/checkout@v4
+      - name: Find what changed
+        # Tests below run only when files they cover changed; builds always run.
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: .github/scripts/changes.sh
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.3'
@@ -36,6 +43,7 @@ jobs:
         with:
           key: linux
       - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
         id: rust-tests
         run: |
           set +e
@@ -46,6 +54,7 @@ jobs:
           fi
           exit "$status"
       - name: Verify pinned installer engine selection
+        if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
         run: |
           mkdir -p build
           rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
@@ -64,6 +73,7 @@ jobs:
           fi
           exit "$status"
       - name: Verify reconfigure preserves the MASQUE build
+        if: steps.changes.outputs.transport == 'true'
         run: |
           archive=build/masque/libmasque.a
           before=$(stat -c '%y' "$archive")
@@ -96,14 +106,17 @@ jobs:
       - name: Release service executable size ${{ steps.installed.outputs.size }}
         run: stat -c '%s bytes' build/mustela-service
       - name: Headless UI smoke test
+        if: steps.changes.outputs.ui == 'true'
         env:
           QT_QPA_PLATFORM: offscreen
         run: ./build/mustela --smoke-test
       - name: Diagnostics smoke test
+        if: steps.changes.outputs.diagnostics == 'true'
         run: |
           cmake --build build --target diagnostics-smoke
           ctest --test-dir build --output-on-failure
       - name: Recover a stale tunnel in an isolated Linux network
+        if: steps.changes.outputs.tunnel == 'true'
         run: |
           sudo unshare --mount --net --propagation private bash -euo pipefail <<'RECOVERY'
           mount -t tmpfs tmpfs /run
@@ -133,6 +146,7 @@ jobs:
           RECOVERY
       - name: Exercise the embedded OpenVPN 3 engine
         id: openvpn-smoke
+        if: steps.changes.outputs.tunnel == 'true'
         run: |
           set +e
           sudo modprobe ovpn 2>/dev/null
@@ -194,6 +208,13 @@ jobs:
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
       - uses: actions/checkout@v4
+      - name: Find what changed
+        # Tests below run only when files they cover changed; builds always run.
+        id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: .github/scripts/changes.sh
       - name: Install Rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -243,6 +264,7 @@ jobs:
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
       - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
         run: cargo test --lib
       - name: Build Qt application
         shell: pwsh
@@ -252,6 +274,7 @@ jobs:
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Headless UI smoke test
+        if: steps.changes.outputs.ui == 'true'
         env:
           QT_QPA_PLATFORM: offscreen
         shell: pwsh
@@ -282,6 +305,7 @@ jobs:
           name: mustela-windows-x64
           path: packaging/windows/Output/*.exe
       - name: Install and start the Windows service
+        if: steps.changes.outputs.tunnel == 'true'
         # Runs after the upload: the service owns DNS and firewall state on this runner.
         shell: pwsh
         run: |
@@ -295,6 +319,7 @@ jobs:
           if ((Get-Service MustelaVPN).Status -ne 'Running') { throw 'The Mustela VPN service is not running' }
           if (-not (Test-Path '\\.\pipe\MustelaVPN.service')) { throw 'The Mustela VPN service pipe was not created' }
       - name: Connect to Cloudflare WARP through the service
+        if: steps.changes.outputs.tunnel == 'true'
         # Live network test; it depends on Cloudflare, so it reports without failing the build.
         continue-on-error: true
         shell: pwsh
@@ -315,6 +340,7 @@ jobs:
           }
           if (-not $connected) { throw 'WARP connection failed' }
       - name: Connect to Cloudflare WARP over MASQUE through the service
+        if: steps.changes.outputs.tunnel == 'true'
         # Live network test; it depends on Cloudflare, so it reports without failing the build.
         continue-on-error: true
         shell: pwsh
@@ -337,6 +363,7 @@ jobs:
           if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw 'The MASQUE adapter remained after disconnecting' }
           if (-not $connected) { throw 'WARP MASQUE connection failed' }
       - name: Connect to Riseup over OpenVPN 3 through the service
+        if: steps.changes.outputs.tunnel == 'true'
         # Live network test; it depends on Riseup, so it reports without failing the build.
         continue-on-error: true
         shell: pwsh

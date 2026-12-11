@@ -45,4 +45,5 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
 - The service trusts nothing from the desktop: every request is parsed and validated in `routing_service.rs`, `kill_switch.rs` or `openvpn.rs`.
+- CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
 - Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
