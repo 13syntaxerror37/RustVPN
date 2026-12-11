@@ -231,6 +231,15 @@ pub fn start(request: &str) -> Result<(), String> {
             if !crate::is_timeout(&error) { return Err(error); }
             eprintln!("RustVPN WireGuard {iface}: first egress probe timed out, retrying");
             crate::wireguard::verify(&System, provider)
+        }).inspect_err(|error| {
+            eprintln!("RustVPN WireGuard {iface}: egress probe failed: {error}");
+            #[cfg(windows)]
+            {
+                eprintln!("RustVPN WireGuard {}", crate::sys::net::diagnose(iface, "104.16.123.96".parse().unwrap()));
+                for peer in runtime.block_on(device.peers()) {
+                    eprintln!("RustVPN WireGuard peer: sent {} B, received {} B", peer.stats.tx_bytes, peer.stats.rx_bytes);
+                }
+            }
         })?;
         crate::attempt::check()?;
         let uuid = crate::sys::random_uuid()?;

@@ -71,6 +71,37 @@ pub(crate) fn routes_via(alias: &str, destination: IpAddr) -> bool {
     unsafe { route.InterfaceLuid.Value == tunnel.Value }
 }
 
+/// One log line on the tunnel adapter's state, counters and the route a
+/// probe to `destination` takes, for when traffic does not flow.
+pub(crate) fn diagnose(alias: &str, destination: IpAddr) -> String {
+    let Some(tunnel) = luid(alias) else { return format!("{alias}: adapter missing"); };
+    let mut entry = MIB_IF_ROW2::default();
+    entry.InterfaceLuid = tunnel;
+    let interface = if unsafe { GetIfEntry2(&mut entry) } == NO_ERROR {
+        format!("oper {} media {} in {} B/{} pkts (discards {}, errors {}), out {} B/{} pkts (discards {}, errors {})",
+            entry.OperStatus, entry.MediaConnectState, entry.InOctets, entry.InUcastPkts, entry.InDiscards, entry.InErrors,
+            entry.OutOctets, entry.OutUcastPkts, entry.OutDiscards, entry.OutErrors)
+    } else { "no interface counters".into() };
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut source = SOCKADDR_INET::default();
+    let target = sockaddr(destination);
+    let route = if unsafe { GetBestRoute2(std::ptr::null(), 0, std::ptr::null(), &target, 0, &mut route, &mut source) } == NO_ERROR {
+        format!("route to {destination}: {} interface, source {:?}, prefix {:?}/{}, metric {}",
+            if unsafe { route.InterfaceLuid.Value == tunnel.Value } { "tunnel" } else { "other" },
+            ip_of(&source), ip_of(&route.DestinationPrefix.Prefix), route.DestinationPrefix.PrefixLength, route.Metric)
+    } else { format!("no route to {destination}") };
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    let mut addresses = Vec::new();
+    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } == NO_ERROR {
+        let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+        for row in rows.iter().filter(|row| unsafe { row.InterfaceLuid.Value == tunnel.Value }) {
+            addresses.push(format!("{:?}/{} dad {}", ip_of(&row.Address), row.OnLinkPrefixLength, row.DadState));
+        }
+        unsafe { FreeMibTable(table.cast()) };
+    }
+    format!("{alias}: {interface}; {route}; addresses [{}]", addresses.join(", "))
+}
+
 pub(crate) fn interface_ipv4(alias: &str) -> Option<Ipv4Addr> {
     let tunnel = luid(alias)?;
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
