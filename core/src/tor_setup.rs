@@ -74,7 +74,7 @@ pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + to
     let client = CLIENT.get_or_try_init(|| async {
         let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
         let config = TorClientConfigBuilder::from_directories(
-            "/var/lib/rustvpn/arti-state", "/var/lib/rustvpn/arti-cache",
+            "/var/lib/mustela/arti-state", "/var/lib/mustela/arti-cache",
         ).build().map_err(|error| error.to_string())?;
         TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
             .config(config).create_unbootstrapped().map_err(|error| error.to_string())

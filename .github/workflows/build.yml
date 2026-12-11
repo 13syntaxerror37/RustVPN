@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         id: rust-tests
@@ -70,22 +70,22 @@ jobs:
           touch "$stage/opt/packaging-test/libexec/unrelated"
           DESTDIR="$stage" cmake --install build --prefix /opt/packaging-test
           prefix="$stage/opt/packaging-test"
-          test -L "$prefix/bin/rustvpn"
-          test "$prefix/bin/rustvpn" -ef "$prefix/rustvpn/rustvpn-service"
+          test -L "$prefix/bin/mustela"
+          test "$prefix/bin/mustela" -ef "$prefix/mustela/mustela-service"
           chmod o+x "$stage"
-          sudo -u nobody test -x "$prefix/bin/rustvpn"
+          sudo -u nobody test -x "$prefix/bin/mustela"
           test "$(stat -c '%a' "$prefix/libexec")" = 700
           test -f "$prefix/libexec/unrelated"
-          grep -Fxq 'ExecStart=/opt/packaging-test/rustvpn/rustvpn-service --dns-router' "$prefix/lib/systemd/system/rustvpn.service"
-          test -f "$prefix/share/applications/rustvpn.desktop"
-          bytes=$(stat -c '%s' "$prefix/rustvpn/rustvpn-service")
+          grep -Fxq 'ExecStart=/opt/packaging-test/mustela/mustela-service --dns-router' "$prefix/lib/systemd/system/mustela.service"
+          test -f "$prefix/share/applications/mustela.desktop"
+          bytes=$(stat -c '%s' "$prefix/mustela/mustela-service")
           printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
       - name: Release executable size ${{ steps.installed.outputs.size }}
-        run: stat -c '%s bytes' build/rustvpn
+        run: stat -c '%s bytes' build/mustela
       - name: Headless UI smoke test
         env:
           QT_QPA_PLATFORM: offscreen
-        run: ./build/rustvpn --smoke-test
+        run: ./build/mustela --smoke-test
       - name: Diagnostics smoke test
         run: |
           cmake --build build --target diagnostics-smoke
@@ -95,35 +95,35 @@ jobs:
           sudo unshare --mount --net --propagation private bash -euo pipefail <<'RECOVERY'
           mount -t tmpfs tmpfs /run
           mount -t sysfs sysfs /sys
-          ip link add rustvpn-uplink type dummy
-          ip link set rustvpn-uplink up
-          ip address add 192.0.2.2/24 dev rustvpn-uplink
-          ip route add default dev rustvpn-uplink
-          ip tuntap add dev rustvpn0 mode tun
-          ip tuntap add dev tunriseup mode tun
-          ip link set rustvpn0 up
-          ip route add 0.0.0.0/1 dev rustvpn0
-          ip route add default dev rustvpn0 table 42427
+          ip link add mustela-uplink type dummy
+          ip link set mustela-uplink up
+          ip address add 192.0.2.2/24 dev mustela-uplink
+          ip route add default dev mustela-uplink
+          ip tuntap add dev mustela0 mode tun
+          ip tuntap add dev thirdparty0 mode tun
+          ip link set mustela0 up
+          ip route add 0.0.0.0/1 dev mustela0
+          ip route add default dev mustela0 table 42427
           ip rule add priority 11027 not fwmark 42427 lookup 42427 protocol 187
-          nft 'add table inet rustvpn_killswitch { comment "RustVPN kill switch"; }'
-          nft 'add table ip6 rustvpn_ipv6 { comment "RustVPN Riseup IPv6 guard"; }'
-          mkdir /run/rustvpn-openvpn
-          touch /run/rustvpn-killswitch-armed
-          ./build/rustvpn --recover-network
-          ./build/rustvpn --recover-network
-          test ! -e /sys/class/net/rustvpn0
-          test -e /sys/class/net/tunriseup
-          test ! -e /run/rustvpn-openvpn
-          test ! -e /run/rustvpn-killswitch-armed
+          nft 'add table inet mustela_killswitch { comment "Mustela VPN kill switch"; }'
+          nft 'add table ip6 mustela_ipv6 { comment "Mustela VPN Riseup IPv6 guard"; }'
+          mkdir /run/mustela-openvpn
+          touch /run/mustela-killswitch-armed
+          ./build/mustela --recover-network
+          ./build/mustela --recover-network
+          test ! -e /sys/class/net/mustela0
+          test -e /sys/class/net/thirdparty0
+          test ! -e /run/mustela-openvpn
+          test ! -e /run/mustela-killswitch-armed
           test -z "$(nft list tables)"
-          ip route get 1.1.1.1 | grep -F 'dev rustvpn-uplink'
+          ip route get 1.1.1.1 | grep -F 'dev mustela-uplink'
           RECOVERY
       - name: Exercise the embedded OpenVPN 3 engine
         id: openvpn-smoke
         run: |
           set +e
           sudo modprobe ovpn 2>/dev/null
-          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/rustvpn" 2>&1 | tee openvpn-smoke.log
+          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela" 2>&1 | tee openvpn-smoke.log
           status=${PIPESTATUS[0]}
           if grep -q '^Kernel ovpn available\.' openvpn-smoke.log; then
             printf '%s\n' 'offload=true' >> "$GITHUB_OUTPUT"
@@ -152,8 +152,8 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: rustvpn-appimage
-          path: dist/RustVPN-*.AppImage*
+          name: mustela-appimage
+          path: dist/MustelaVPN-*.AppImage*
           if-no-files-found: error
       - name: Save resolved dependency files
         if: always()
@@ -177,7 +177,7 @@ jobs:
         with:
           go-version: '1.26.3'
           cache-dependency-path: transport/go.sum
-      - name: Build and link RustVPN on Arch
+      - name: Build and link Mustela VPN on Arch
         id: compile
         shell: bash
         env:
@@ -213,29 +213,29 @@ jobs:
       - run: exit 1
   publish-release:
     needs: [linux, arch-openssl]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'UnLovedCookie/RustVPN'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rustvpn-appimage
+          name: mustela-appimage
           path: dist
-      - name: Publish a new RustVPN version
+      - name: Publish a new Mustela VPN version
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd dist
-          images=(RustVPN-v*-x86_64.AppImage)
+          images=(MustelaVPN-v*-x86_64.AppImage)
           [[ ${#images[@]} == 1 && -f ${images[0]} ]]
           image=${images[0]}
-          tag=${image#RustVPN-}
+          tag=${image#MustelaVPN-}
           tag=${tag%-x86_64.AppImage}
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum -c "$image.sha256"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
           gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" --title "RustVPN $tag" --generate-notes
+              --target "$GITHUB_SHA" --title "Mustela VPN $tag" --generate-notes

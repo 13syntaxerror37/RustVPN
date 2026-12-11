@@ -1,5 +1,5 @@
 [package]
-name = "rustvpn-core"
+name = "mustela-core"
 version = "0.9.4"
 edition = "2021"
 autobins = false

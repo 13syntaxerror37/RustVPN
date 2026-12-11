@@ -1,11 +1,11 @@
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
-set(RUSTVPN_GOTATUN_TAG "v0.11.0" CACHE STRING "GotaTun release tag")
-if(NOT RUSTVPN_GOTATUN_TAG MATCHES "^v[0-9]+\\.[0-9]+\\.[0-9]+$")
+set(MUSTELA_GOTATUN_TAG "v0.11.0" CACHE STRING "GotaTun release tag")
+if(NOT MUSTELA_GOTATUN_TAG MATCHES "^v[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "Invalid GotaTun release tag")
 endif()
-string(SUBSTRING "${RUSTVPN_GOTATUN_TAG}" 1 -1 GOTATUN_VERSION)
+string(SUBSTRING "${MUSTELA_GOTATUN_TAG}" 1 -1 GOTATUN_VERSION)
 set(RUST_MANIFEST_ROOT "${CMAKE_SOURCE_DIR}")
-if(NOT RUSTVPN_GOTATUN_TAG STREQUAL "v0.11.0")
+if(NOT MUSTELA_GOTATUN_TAG STREQUAL "v0.11.0")
     set(RUST_MANIFEST_ROOT "${CMAKE_BINARY_DIR}/rust-workspace")
     file(MAKE_DIRECTORY "${RUST_MANIFEST_ROOT}/core")
     configure_file(Cargo.toml "${RUST_MANIFEST_ROOT}/Cargo.toml" COPYONLY)
@@ -19,27 +19,28 @@ if(NOT RUSTVPN_GOTATUN_TAG STREQUAL "v0.11.0")
         file(CREATE_LINK "${CMAKE_SOURCE_DIR}/core/src" "${RUST_MANIFEST_ROOT}/core/src" SYMBOLIC)
     endif()
 endif()
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gotatun.revision" CONTENT "${RUSTVPN_GOTATUN_TAG}\n" @ONLY)
+file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gotatun.revision" CONTENT "${MUSTELA_GOTATUN_TAG}\n" @ONLY)
 set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
-set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/librustvpn_core.a")
+set(RUST_LIBRARY "${RUST_TARGET_DIR}/release/libmustela_core.a")
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*.rs")
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"
     # OpenVPN links system OpenSSL. Embed AWS-LC with separate symbol names.
     COMMAND "${CMAKE_COMMAND}" -E env
             --unset=AWS_LC_SYS_SYSTEM_DIR
+            MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
             AWS_LC_SYS_USE_SYSTEM=0
             AWS_LC_SYS_STATIC=1
             AWS_LC_SYS_NO_PREFIX=0
             "${CARGO_EXECUTABLE}" build --lib --release
             --manifest-path "${RUST_MANIFEST_ROOT}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"
-    DEPENDS ${RUST_SOURCES} "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_BINARY_DIR}/gotatun.revision"
+    DEPENDS ${RUST_SOURCES} "${CMAKE_BINARY_DIR}/release-repository.txt" "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_BINARY_DIR}/gotatun.revision"
             "${RUST_MANIFEST_ROOT}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM
 )
 add_custom_target(rust_core DEPENDS "${RUST_LIBRARY}")
-add_library(rustvpn_core STATIC IMPORTED GLOBAL)
-set_target_properties(rustvpn_core PROPERTIES IMPORTED_LOCATION "${RUST_LIBRARY}")
-add_dependencies(rustvpn_core rust_core)
+add_library(mustela_core STATIC IMPORTED GLOBAL)
+set_target_properties(mustela_core PROPERTIES IMPORTED_LOCATION "${RUST_LIBRARY}")
+add_dependencies(mustela_core rust_core)

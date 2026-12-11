@@ -6,7 +6,7 @@ use gotatun::{device::{DefaultDeviceTransports, Device, Peer}, tun::tun_async_de
 use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, path::Path, sync::Mutex, time::Duration};
 
-const STATUS: &str = "/run/rustvpn-wireguard-status";
+const STATUS: &str = "/run/mustela-wireguard-status";
 const TABLE: &str = "42427";
 const MARK: &str = "42427";
 const PRIORITY: &str = "11027";
@@ -65,7 +65,7 @@ fn remove_rule(family: &str) {
     if let Err(error) = checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY,
         "not", "fwmark", MARK, "lookup", TABLE, "protocol", PROTOCOL], 4) {
         if !error.contains("No such file") {
-            eprintln!("RustVPN WireGuard route cleanup ({family}): {error}");
+            eprintln!("Mustela VPN WireGuard route cleanup ({family}): {error}");
         }
     }
 }
@@ -120,7 +120,7 @@ pub fn start(request: &str) -> Result<(), String> {
         || crate::openvpn::active().is_some() || crate::masque::active().is_some() {
         return Err("Disconnect the existing tunnel first.".into());
     }
-    crate::ensure_nm_clear(&System, None)?;
+    crate::ensure_nm_clear(&System)?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
         .build().map_err(|error| error.to_string())?;
     let device = runtime.block_on(async {
@@ -143,7 +143,7 @@ pub fn start(request: &str) -> Result<(), String> {
             if ipv6 { args.push("nodad"); }
             checked(&System, "ip", &args, 4)?;
         }
-        checked(&System, "ip", &["link", "set", "dev", iface, "alias", "RustVPN WireGuard (GotaTun)"], 4)?;
+        checked(&System, "ip", &["link", "set", "dev", iface, "alias", "Mustela VPN WireGuard (GotaTun)"], 4)?;
         routes.add("-4", iface)?;
         routes.add("-6", iface)?;
         if mode == "default" {
@@ -183,18 +183,18 @@ pub fn start(request: &str) -> Result<(), String> {
             });
             match result {
                 Ok(()) => {
-                    eprintln!("RustVPN WireGuard: handshake complete with {candidate}");
+                    eprintln!("Mustela VPN WireGuard: handshake complete with {candidate}");
                     connected = true;
                     break;
                 }
                 Err(error) if crate::attempt::cancelled() || count == 1 => return Err(error),
-                Err(error) => eprintln!("RustVPN WireGuard: {error} (endpoint {}/{count})", index + 1),
+                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (endpoint {}/{count})", index + 1),
             }
         }
-        if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the RustVPN service journal.", endpoint.ip())); }
+        if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
         crate::wireguard::verify(&System, provider).or_else(|error| {
             if !crate::is_timeout(&error) { return Err(error); }
-            eprintln!("RustVPN WireGuard {iface}: first egress probe timed out, retrying");
+            eprintln!("Mustela VPN WireGuard {iface}: first egress probe timed out, retrying");
             crate::wireguard::verify(&System, provider)
         })?;
         crate::attempt::check()?;
@@ -207,7 +207,7 @@ pub fn start(request: &str) -> Result<(), String> {
         return Err(error);
     }
     *active = Some(Session {runtime, device, routes});
-    eprintln!("RustVPN WireGuard tunnel {iface} verified via GotaTun");
+    eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun");
     Ok(())
 }
 

@@ -4,7 +4,7 @@ set -euo pipefail
 binary=$1
 mount -t tmpfs tmpfs /run
 mount -t sysfs sysfs /sys
-mkdir -m 0700 /run/rustvpn-openvpn
+mkdir -m 0700 /run/mustela-openvpn
 work=$(mktemp -d)
 client=
 server=
@@ -13,47 +13,47 @@ cleanup() {
     [[ -z $server ]] || kill "$server" 2>/dev/null || :
     if [[ -n $client ]]; then wait "$client" 2>/dev/null || :; fi
     if [[ -n $server ]]; then wait "$server" 2>/dev/null || :; fi
-    ip netns delete rustvpn-smoke 2>/dev/null || :
+    ip netns delete mustela-smoke 2>/dev/null || :
     rm -rf -- "$work"
 }
 trap cleanup EXIT
 failure() {
     printf 'OpenVPN 3 smoke failed at %s\n' "$stage"
-    if [[ -f /run/rustvpn-openvpn/core-ready ]]; then
-        printf 'Ready DNS: '; tr '\n' ' ' </run/rustvpn-openvpn/core-ready; printf '\n'
+    if [[ -f /run/mustela-openvpn/core-ready ]]; then
+        printf 'Ready DNS: '; tr '\n' ' ' </run/mustela-openvpn/core-ready; printf '\n'
     fi
     ip route get 198.51.100.1 2>/dev/null || :
     cat "$work/client.log" "$work/server.log" 2>/dev/null || :
 }
 stage=setup
 trap failure ERR
-if ip link add rustvpn-dco-test type ovpn 2>/dev/null; then
-    ip link del rustvpn-dco-test
-    RUSTVPN_REQUIRE_OVPN=1
+if ip link add mustela-dco-test type ovpn 2>/dev/null; then
+    ip link del mustela-dco-test
+    MUSTELA_REQUIRE_OVPN=1
     printf '%s\n' 'Kernel ovpn available. Requiring offload and tunnel traffic.'
 else
     printf '%s\n' 'Kernel ovpn unavailable. Testing userspace fallback.'
 fi
 
-ip netns add rustvpn-smoke
+ip netns add mustela-smoke
 ip link add smoke-in type veth peer name smoke-out
-ip link set smoke-out netns rustvpn-smoke
+ip link set smoke-out netns mustela-smoke
 ip addr add 192.0.2.2/30 dev smoke-in
 ip link set smoke-in up
 ip link set lo up
 ip route add default via 192.0.2.1
-ip -n rustvpn-smoke addr add 192.0.2.1/30 dev smoke-out
-ip -n rustvpn-smoke link set smoke-out up
-ip -n rustvpn-smoke link set lo up
+ip -n mustela-smoke addr add 192.0.2.1/30 dev smoke-out
+ip -n mustela-smoke link set smoke-out up
+ip -n mustela-smoke link set lo up
 
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1     -subj /CN=RustVPN-Smoke-CA -addext 'basicConstraints=critical,CA:true'     -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1     -subj "/CN=Mustela VPN Smoke CA" -addext 'basicConstraints=critical,CA:true'     -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
 for peer in server client; do
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes         -subj "/CN=$peer" -keyout "$work/$peer.key" -out "$work/$peer.csr" 2>/dev/null
     printf 'basicConstraints=CA:false\nkeyUsage=digitalSignature\nextendedKeyUsage=%sAuth\n' "$peer" > "$work/$peer.ext"
     openssl x509 -req -in "$work/$peer.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key"         -CAcreateserial -days 1 -extfile "$work/$peer.ext" -out "$work/$peer.crt" 2>/dev/null
 done
 
-ip netns exec rustvpn-smoke openvpn --local 192.0.2.1 --proto udp4 --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
+ip netns exec mustela-smoke openvpn --local 192.0.2.1 --proto udp4 --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
 server=$!
 for _ in $(seq 1 30); do
     if grep -q 'Initialization Sequence Completed' "$work/server.log"; then break; fi
@@ -62,7 +62,7 @@ for _ in $(seq 1 30); do
 done
 
 {
-    printf '%s\n' client 'dev rustvpn0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
+    printf '%s\n' client 'dev mustela0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
     for item in ca:ca.crt cert:client.crt key:client.key; do
         printf '<%s>\n' "${item%%:*}"
         cat "$work/${item#*:}"
@@ -72,7 +72,7 @@ done
 "$binary" --openvpn3-client < "$work/client.ovpn" > "$work/client.log" 2>&1 &
 client=$!
 for _ in $(seq 1 100); do
-    if [[ -e /run/rustvpn-openvpn/core-ready ]]; then break; fi
+    if [[ -e /run/mustela-openvpn/core-ready ]]; then break; fi
     if ! kill -0 "$client" 2>/dev/null; then
         wait "$client" || :
         failure
@@ -81,15 +81,15 @@ for _ in $(seq 1 100); do
     sleep .1
 done
 stage=provider-DNS
-grep -Fx '10.67.0.1' /run/rustvpn-openvpn/core-ready
+grep -Fx '10.67.0.1' /run/mustela-openvpn/core-ready
 stage=connected-gateway
-grep -Fx 'remote 192.0.2.1' /run/rustvpn-openvpn/core-ready
+grep -Fx 'remote 192.0.2.1' /run/mustela-openvpn/core-ready
 stage=full-tunnel-route
-ip route get 198.51.100.1 | grep -F 'dev rustvpn0'
+ip route get 198.51.100.1 | grep -F 'dev mustela0'
 stage=data-channel-offload
-if [[ ${RUSTVPN_REQUIRE_OVPN:-0} == 1 ]]; then
-    ip -d -j link show dev rustvpn0 | grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"ovpn"'
-    ip netns exec rustvpn-smoke ping -w 4 -c 1 10.67.0.2
+if [[ ${MUSTELA_REQUIRE_OVPN:-0} == 1 ]]; then
+    ip -d -j link show dev mustela0 | grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"ovpn"'
+    ip netns exec mustela-smoke ping -w 4 -c 1 10.67.0.2
 fi
 stage=graceful-stop
 kill -TERM "$client"
@@ -112,5 +112,5 @@ else
     exit 1
 fi
 stage=normal-route-restored
-test ! -e /sys/class/net/rustvpn0
+test ! -e /sys/class/net/mustela0
 ip route get 198.51.100.1 | grep -F 'dev smoke-in'

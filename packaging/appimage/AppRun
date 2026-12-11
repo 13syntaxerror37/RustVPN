@@ -8,14 +8,16 @@ case ${1-} in
         scratch=$(mktemp -d)
         trap 'rm -rf -- "$scratch"' EXIT
         mkdir "$scratch/packaging"
-        cp "$APPDIR/usr/share/rustvpn/install.sh" "$scratch/install.sh"
-        cp "$APPDIR/usr/share/rustvpn/packaging/"* "$scratch/packaging/"
+        cp "$APPDIR/usr/share/mustela/install.sh" "$scratch/install.sh"
+        cp "$APPDIR/usr/share/mustela/packaging/"* "$scratch/packaging/"
+        cp "$APPDIR/usr/share/mustela/mustela.desktop" "$scratch/packaging/"
         /bin/sh "$scratch/install.sh" --appimage "$APPIMAGE"
         ;;
     --uninstall)
         shift
-        exec /bin/bash "$APPDIR/usr/share/rustvpn/uninstall.sh" "$@"
+        exec /bin/bash "$APPDIR/usr/share/mustela/uninstall.sh" "$@"
         ;;
 esac
+export LD_LIBRARY_PATH="$APPDIR/usr/lib"
 export QT_PLUGIN_PATH="$APPDIR/usr/plugins"
-exec "$APPDIR/usr/bin/rustvpn" "$@"
+exec "$APPDIR/usr/bin/mustela" "$@"

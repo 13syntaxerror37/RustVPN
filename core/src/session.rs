@@ -1,5 +1,5 @@
-//! Read-only verification of resolver state and migration from old user services.
-use crate::{checked, dns, legacy, object, quote, routing_service, user, Runner};
+//! Read-only verification of resolver state.
+use crate::{checked, dns, object, quote, routing_service, Runner};
 use std::{fs, thread, time::{Duration, Instant}};
 
 fn global_value(text: &str) -> &str {
@@ -31,28 +31,13 @@ pub(crate) fn wait_for_service<R: Runner>(r: &R, uuid: &str, mode: &str) -> Resu
         if Instant::now() >= deadline { break; }
         thread::sleep(Duration::from_millis(50));
     }
-    if let Ok(detail)=fs::read_to_string("/run/rustvpn-dns-error"){
+    if let Ok(detail)=fs::read_to_string("/run/mustela-dns-error"){
         let mut lines=detail.lines();
         if lines.next()==Some(uuid) && lines.next()==Some(mode){
             if let Some(message)=lines.next(){return Err(format!("Encrypted DNS setup failed: {message}"));}
         }
     }
-    Err("RustVPN DNS service did not confirm this profile. See journalctl -u rustvpn.service.".into())
-}
-pub(crate) fn retire_old_workers<R: Runner>(r: &R) -> Result<(),String> {
-    for unit in ["rustvpn-dns-user.service",legacy::DNS_UNIT] {
-        if checked(r,"systemctl",&["--user","is-active",unit],5).is_ok() {
-            checked(r,"systemctl",&["--user","stop",unit],10)?;
-        }
-    }
-    if let Ok(dir)=user::data_dir() {
-        match fs::remove_file(dir.join("dns-link")) {
-            Ok(()) => {},
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(format!("Could not remove the old DNS binding: {e}")),
-        }
-    }
-    Ok(())
+    Err("Mustela VPN DNS service did not confirm this profile. See journalctl -u mustela.service.".into())
 }
 pub fn status<R: Runner>(r: &R) -> String {
     let state=service_mode();

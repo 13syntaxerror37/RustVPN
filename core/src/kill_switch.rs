@@ -4,13 +4,13 @@ use std::{fs, io::{self, Read, Write}, net::{IpAddr, SocketAddr},
     os::{fd::AsRawFd, unix::{fs::PermissionsExt, net::{UnixListener, UnixStream}}},
     sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
-const OWNER_FILE: &str = "/etc/rustvpn-firewall-owner";
-const SOCKET: &str = "/run/rustvpn-firewall.sock";
-const TOR_OFF: &str = "/var/lib/rustvpn/tor-setup-off";
-const LOCK: &str = "/var/lib/rustvpn/block-offline";
-const ARMED: &str = "/run/rustvpn-killswitch-armed";
-const TABLE: &str = "rustvpn_killswitch";
-const COMMENT: &str = "RustVPN kill switch";
+const OWNER_FILE: &str = "/etc/mustela-firewall-owner";
+const SOCKET: &str = "/run/mustela-firewall.sock";
+const TOR_OFF: &str = "/var/lib/mustela/tor-setup-off";
+const LOCK: &str = "/var/lib/mustela/block-offline";
+const ARMED: &str = "/run/mustela-killswitch-armed";
+const TABLE: &str = "mustela_killswitch";
+const COMMENT: &str = "Mustela VPN kill switch";
 static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REQUEST: u64 = 32_768;
 
@@ -45,7 +45,7 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
-    let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
+    let mut stream = UnixStream::connect(SOCKET).map_err(|e| format!("Mustela VPN firewall service is unavailable: {e}"))?;
     let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
@@ -68,7 +68,7 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
             Ok(0) => break,
             Ok(size) if output.len() + size <= (if fetch_profile { 65_544 } else { 4096 }) =>
                 output.extend_from_slice(&buffer[..size]),
-            Ok(_) => return Err("RustVPN service response is too long.".into()),
+            Ok(_) => return Err("Mustela VPN service response is too long.".into()),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
                 && Instant::now() < deadline => {},
             Err(error) => return Err(error.to_string()),
@@ -79,7 +79,7 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
         "ok" if !fetch_profile => Ok(String::new()),
         profile if fetch_profile && profile.starts_with("profile\n") => Ok(profile[8..].into()),
         data if fetch_profile && data.starts_with("data\n") => Ok(data[5..].into()),
-        "" => Err("No response from the RustVPN firewall service.".into()),
+        "" => Err("No response from the Mustela VPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
 }
@@ -160,7 +160,11 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
-        "release-rustvpn" => "https://api.github.com/repos/UnLovedCookie/RustVPN/releases/latest",
+        "release-mustela" => {
+            static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+        }
         "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
         "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
         "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",
@@ -172,7 +176,7 @@ fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let reply = crate::control_http::request(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "RustVPN")], "")?;
+        &[("user-agent", "Mustela VPN")], "")?;
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }
@@ -185,7 +189,7 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
         return Ok(true);
     }
     if reply.success { Err("The firewall table name is already in use.".into()) }
-    else { Err(format!("Could not inspect the RustVPN firewall: {}", reply.err.trim())) }
+    else { Err(format!("Could not inspect the Mustela VPN firewall: {}", reply.err.trim())) }
 }
 
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
@@ -312,7 +316,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device @ "rustvpn0"), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
+    let (Some("arm"), Some(device @ "mustela0"), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
         .map_err(|_| "The kill switch needs numeric VPN endpoints.")?;
@@ -386,7 +390,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     let _ = stream.write_all(response.as_bytes());
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => { eprintln!("RustVPN firewall listener: {e}"); break; }
+                Err(e) => { eprintln!("Mustela VPN firewall listener: {e}"); break; }
             }
         }
         let _ = fs::remove_file(SOCKET);
@@ -426,11 +430,11 @@ mod tests {
     #[test]
     fn firewall_rules_default_to_drop_and_scope_transport_exceptions() {
         let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
-        let script = rules("rustvpn0", "udp", &endpoints);
+        let script = rules("mustela0", "udp", &endpoints);
         assert_eq!(script.matches("policy drop").count(), 2);
         assert!(script.contains("ip daddr 192.0.2.4 udp dport 2408 accept"));
         assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
-        assert!(script.contains("oifname \"rustvpn0\" accept"));
+        assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
     }
 
@@ -442,9 +446,9 @@ mod tests {
                 panic!("invalid request reached nft");
             }
         }
-        for request in ["arm wlan0 udp 192.0.2.4:2408", "arm rustwarp tcp 192.0.2.4:2408",
-            "arm rustvpn0 udp peer.example:2408", "arm rustvpn0 udp 127.0.0.1:53",
-            "arm rustvpn0 udp [::ffff:192.0.2.4]:2408", "arm rustvpn0 udp 192.0.2.4:0"] {
+        for request in ["arm wlan0 udp 192.0.2.4:2408", "arm arbitrary0 tcp 192.0.2.4:2408",
+            "arm mustela0 udp peer.example:2408", "arm mustela0 udp 127.0.0.1:53",
+            "arm mustela0 udp [::ffff:192.0.2.4]:2408", "arm mustela0 udp 192.0.2.4:0"] {
             assert!(apply(&NoCommands, request).is_err(), "{request}");
         }
     }

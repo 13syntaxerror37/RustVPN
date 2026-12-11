@@ -1,4 +1,4 @@
-module rustvpn.local/transport
+module mustela.local/transport
 
 go 1.26.3
 

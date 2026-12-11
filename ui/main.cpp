@@ -1,6 +1,5 @@
 #include <QRegularExpression>
 #include <QVersionNumber>
-#include "../compatibility.h"
 #include "diagnostics.h"
 #include "icons.h"
 #include <QAbstractButton>
@@ -57,15 +56,15 @@
 #include <memory>
 
 extern "C" {
-char *rustvpn_request(const char *, const char *, const char *);
-void rustvpn_free(char *);
-int rustvpn_headless();
+char *mustela_request(const char *, const char *, const char *);
+void mustela_free(char *);
+int mustela_headless();
 }
 static QJsonObject invoke(const QString &action, const QString &a = {}, const QString &b = {}) {
     const auto aa=action.toUtf8(), ba=a.toUtf8(), ca=b.toUtf8();
-    char *raw=rustvpn_request(aa.constData(),ba.constData(),ca.constData());
+    char *raw=mustela_request(aa.constData(),ba.constData(),ca.constData());
     const auto doc=QJsonDocument::fromJson(raw ? QByteArray(raw) : QByteArray());
-    rustvpn_free(raw);
+    mustela_free(raw);
     if (doc.isObject()) return doc.object();
     return {{"ok",false},{"message",QStringLiteral("Controller returned invalid data.")}};
 }
@@ -74,7 +73,7 @@ static void qtLog(QtMsgType type, const QMessageLogContext &, const QString &tex
         : type==QtWarningMsg ? "WARN" : type==QtCriticalMsg ? "ERROR" : "FATAL";
     diagnostics::append(level,text.toUtf8().toStdString());
 }
-extern "C" void rustvpn_log_backend(const char *level, const char *message) noexcept {
+extern "C" void mustela_log_backend(const char *level, const char *message) noexcept {
     try { if (level && message) diagnostics::append(level,message); }
     catch (...) {}
 }
@@ -94,14 +93,14 @@ protected:
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
         if (!isEnabled()) p.setOpacity(.5);
         p.setPen(Qt::NoPen);
-        p.setBrush(isChecked() ? QColor("#8bc9b9") : QColor("#3d4c61"));
+        p.setBrush(isChecked() ? QColor("#9ecfb0") : QColor("#40594c"));
         p.drawRoundedRect(QRectF(1,1,46,26),13,13);
-        p.setPen(Qt::NoPen); p.setBrush(isChecked() ? QColor("#142822") : QColor("#e3eaf3"));
+        p.setPen(Qt::NoPen); p.setBrush(isChecked() ? QColor("#142822") : QColor("#e3f0e7"));
         p.drawEllipse(QPointF(isChecked()?34:14,14),9,9);
     }
 };
 static QIcon brand(const char *name) {
-    return QIcon(QStringLiteral(":/rustvpn/assets/")+QString::fromLatin1(name)+QStringLiteral(".png"));
+    return QIcon(QStringLiteral(":/mustela/assets/")+QString::fromLatin1(name)+QStringLiteral(".png"));
 }
 static QVBoxLayout *settingsLayout(QWidget *panel) {
     auto *rows=new QVBoxLayout(panel);
@@ -180,42 +179,55 @@ protected:
 class Window final : public QWidget {
 public:
     Window(const QString &path, bool smoke) : logPath(path) {
-        setWindowTitle(QStringLiteral("RustVPN"));
+        setWindowTitle(QStringLiteral("Mustela VPN"));
         setFixedSize(548,450); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
         setAutoFillBackground(true);
-        setPalette(QApplication::palette());
-        const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
-        const auto background=palette().color(QPalette::Active,QPalette::Window);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
-        accent=palette().color(QPalette::Active,QPalette::Accent);
-#else
-        accent=palette().color(QPalette::Active,QPalette::Highlight);
-#endif
-        setWindowIcon(icons::get(icons::Shield,accent));
+        QPalette colors = QApplication::palette();
+        colors.setColor(QPalette::Window, QColor("#182720"));
+        colors.setColor(QPalette::Base, QColor("#1d3027"));
+        colors.setColor(QPalette::AlternateBase, QColor("#23392e"));
+        colors.setColor(QPalette::Button, QColor("#2a4135"));
+        colors.setColor(QPalette::WindowText, QColor("#e5f2e9"));
+        colors.setColor(QPalette::ButtonText, QColor("#e5f2e9"));
+        colors.setColor(QPalette::Text, QColor("#e5f2e9"));
+        colors.setColor(QPalette::Link, QColor("#a9d8ba"));
+        colors.setColor(QPalette::Highlight, QColor("#9ecfb0"));
+        colors.setColor(QPalette::HighlightedText, QColor("#15271e"));
+        colors.setColor(QPalette::Disabled, QPalette::Text, QColor("#8ca397"));
+        colors.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#8ca397"));
+        colors.setColor(QPalette::Disabled, QPalette::WindowText, QColor("#8ca397"));
+        setPalette(colors);
+        const auto foreground=colors.color(QPalette::WindowText);
+        const auto background=colors.color(QPalette::Window);
+        accent=colors.color(QPalette::Highlight);
+        setWindowIcon(brand("mustela"));
         const auto blend=[&](int weight){
             const auto mix=[weight](int a,int b){return (a*weight+b*(100-weight))/100;};
             return QColor(mix(foreground.red(),background.red()),
                 mix(foreground.green(),background.green()),mix(foreground.blue(),background.blue()));
         };
-        accentInk=qGray(accent.rgb())>145?QColor("#151719"):QColor("#ffffff");
+        accentInk=colors.color(QPalette::HighlightedText);
         cardBorder=blend(27);
-        QFile stylesheet(QStringLiteral(":/rustvpn/style.qss"));
+        QFile stylesheet(QStringLiteral(":/mustela/style.qss"));
         if (stylesheet.open(QIODevice::ReadOnly)) {
             setStyleSheet(QString::fromUtf8(stylesheet.readAll())
                 .replace(QStringLiteral("@muted@"),blend(65).name())
                 .replace(QStringLiteral("@cardBorder@"),cardBorder.name())
-                .replace(QStringLiteral("@settingsText@"),background.lightness()<128?QStringLiteral("#ffffff"):foreground.name())
+                .replace(QStringLiteral("@settingsText@"),foreground.name())
                 .replace(QStringLiteral("@accent@"),accent.name())
                 .replace(QStringLiteral("@accentInk@"),accentInk.name()));
         }
         auto *root=new QVBoxLayout(this); root->setContentsMargins(18,14,18,12); root->setSpacing(8);
         auto *header=new QHBoxLayout; header->setSpacing(10);
-        auto *pageTitle=label(QStringLiteral("RustVPN"),"title");
+        auto *pageTitle=label(QStringLiteral("Mustela VPN"),"title");
+        auto *mark=new QLabel;
+        mark->setPixmap(windowIcon().pixmap(QSize(24,24),devicePixelRatioF()));
+        header->addWidget(mark,0,Qt::AlignVCenter);
         header->addWidget(pageTitle);
         header->addStretch();
         tabs=new QTabBar;
         tabs->setObjectName(QStringLiteral("headerTabs"));
-        tabs->setAccessibleName(QStringLiteral("RustVPN pages"));
+        tabs->setAccessibleName(QStringLiteral("Mustela VPN pages"));
         tabs->setExpanding(false);
         tabs->setCursor(Qt::PointingHandCursor);
         auto *navigation=panel("headerPill");
@@ -228,7 +240,7 @@ public:
         notice=panel("notice"); auto *noticeBox=new QHBoxLayout(notice); noticeBox->setContentsMargins(12,8,8,8);
         noticeText=label({},"muted"); noticeText->setWordWrap(true); noticeText->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred); noticeBox->addWidget(noticeText,1);
         auto *logs=new QPushButton(QStringLiteral("Logs"));
-        logs->setToolTip(QStringLiteral("Open the RustVPN diagnostic log."));
+        logs->setToolTip(QStringLiteral("Open the Mustela VPN diagnostic log."));
         connect(logs,&QPushButton::clicked,this,[this]{openLogs();});
         noticeBox->addWidget(logs,0,Qt::AlignVCenter);
         notice->setFixedHeight(52); notice->hide(); root->addWidget(notice);
@@ -245,12 +257,12 @@ public:
             pages->setCurrentIndex(index);
             pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):
-                index==3?QStringLiteral("Settings"):QStringLiteral("RustVPN"));
+                index==3?QStringLiteral("Settings"):QStringLiteral("Mustela VPN"));
             if (index==1) refreshRegions();
         });
         root->addWidget(pages,1);
         for (auto *widget : findChildren<QWidget *>()) widget->setFocusPolicy(Qt::NoFocus);
-        auto *trayMenu=new QMenu(this); trayMenu->addAction(QStringLiteral("Open RustVPN"),this,[this]{showNormal(); raise(); activateWindow(); poll();});
+        auto *trayMenu=new QMenu(this); trayMenu->addAction(QStringLiteral("Open Mustela VPN"),this,[this]{showNormal(); raise(); activateWindow(); poll();});
         trayAction=trayMenu->addAction(QStringLiteral("Connect"),this,[this]{toggleVpn();}); trayMenu->addSeparator();
         trayMenu->addAction(QStringLiteral("Open logs"),this,[this]{openLogs();});
         trayMenu->addAction(QStringLiteral("Quit"),qApp,&QApplication::quit);
@@ -418,7 +430,7 @@ private:
     }
     QString loginEntry() const {
         return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation))
-            .filePath(QStringLiteral("autostart/rustvpn-login.desktop"));
+            .filePath(QStringLiteral("autostart/mustela-login.desktop"));
     }
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
@@ -436,7 +448,7 @@ private:
                 quoted+=ch;
             }
         }
-        const auto content=QStringLiteral("[Desktop Entry]\nType=Application\nName=RustVPN\nExec=\"%1\" --tray\n").arg(quoted).toUtf8();
+        const auto content=QStringLiteral("[Desktop Entry]\nType=Application\nName=Mustela VPN\nExec=\"%1\" --tray\n").arg(quoted).toUtf8();
         QSaveFile file(path);
         return file.open(QIODevice::WriteOnly) && file.write(content)==content.size() && file.commit();
     }
@@ -494,7 +506,7 @@ private:
             return combo;
         };
         region=addOption(QStringLiteral("VPN region"));
-        region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let RustVPN rank the available gateways."));
+        region->setToolTip(QStringLiteral("Choose a Riseup gateway region, or let Mustela VPN rank the available gateways."));
         protocol=addOption(QStringLiteral("VPN protocol"));
         protocol->setToolTip(QStringLiteral("Choose obfs4 to connect through a Riseup censorship bridge."));
         vpnOptions->addWidget(riseupOptions);
@@ -545,7 +557,7 @@ private:
     void copySourceUpdate(const QString &option, const QString &name) {
         QApplication::clipboard()->setText(QStringLiteral("./install.sh ")+option+QLatin1Char(' ')+name);
         QMessageBox::information(this,QStringLiteral("Source update"),
-            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit RustVPN, and run it from this release’s source directory."));
+            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit Mustela VPN, and run it from this release’s source directory."));
     }
 
     QWidget *settingsPage() {
@@ -573,31 +585,31 @@ private:
             run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
         });
         torSetup=addToggle(QStringLiteral("Use Tor for setup"),
-            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. When off, RustVPN makes those setup requests directly."),true);
+            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. When off, Mustela VPN makes those setup requests directly."),true);
         connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
             torSetup->setChecked(!enabled);
             run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});
         });
         auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
-            QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
+            QStringLiteral("Connect to the selected VPN when Mustela VPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
         connect(autoConnect,&QAbstractButton::clicked,this,[this](bool enabled) {
             settings.setValue(QStringLiteral("autoConnect"),enabled);
             if (!enabled) autoConnectPending=false;
         });
         auto *autoStart=addToggle(QStringLiteral("Start at login"),
-            QStringLiteral("Start RustVPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
+            QStringLiteral("Start Mustela VPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
         connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
             if (setStartAtLogin(enabled)) return;
             autoStart->setChecked(!enabled);
-            error(QStringLiteral("Could not update the RustVPN autostart entry."));
+            error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
         });
         layout->addWidget(options);
         auto *form=new QFormLayout;
         form->setVerticalSpacing(6);
-        form->addRow(QStringLiteral("RustVPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
-        form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " RUSTVPN_GOTATUN_VERSION),"settingsLabel"));
-        form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " RUSTVPN_OPENVPN3_VERSION),"settingsLabel"));
-        form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " RUSTVPN_USQUE_VERSION),"settingsLabel"));
+        form->addRow(QStringLiteral("Mustela VPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
+        form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " MUSTELA_GOTATUN_VERSION),"settingsLabel"));
+        form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " MUSTELA_OPENVPN3_VERSION),"settingsLabel"));
+        form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " MUSTELA_USQUE_VERSION),"settingsLabel"));
         layout->addLayout(form);
         auto *updates=new QPushButton(QStringLiteral("Check for updates"));
         auto *updateActions=new QHBoxLayout;
@@ -624,10 +636,10 @@ private:
                     });
                 }
             };
-            commands(QStringLiteral("Rust crates"),QStringLiteral(":/rustvpn/rust-dependencies.toml"),
+            commands(QStringLiteral("Rust crates"),QStringLiteral(":/mustela/rust-dependencies.toml"),
                 QRegularExpression(QStringLiteral(R"(^([\w-]+)\s*=\s*(?:"[0-9]|\{\s*version\s*=))")),
                 QStringLiteral("--update-crate"));
-            commands(QStringLiteral("Go modules"),QStringLiteral(":/rustvpn/go-dependencies.mod"),
+            commands(QStringLiteral("Go modules"),QStringLiteral(":/mustela/go-dependencies.mod"),
                 QRegularExpression(QStringLiteral(R"(^\s+([\w./-]+)\s+v[0-9])")),
                 QStringLiteral("--update-go-module"));
             menu.addSeparator();
@@ -641,20 +653,20 @@ private:
                 updates->setEnabled(true);
                 updates->setText(QStringLiteral("Check for updates"));
                 QMenu results(this);
-                const auto release=reply.value(QStringLiteral("rustvpn")).toString();
+                const auto release=reply.value(QStringLiteral("mustela")).toString();
                 const QRegularExpression releaseTag(QStringLiteral(R"(^v?[0-9]+\.[0-9]+\.[0-9]+$)"));
                 if (releaseTag.match(release).hasMatch()) {
                     const auto version=release.startsWith(QLatin1Char('v'))?release.mid(1):release;
                     if (QVersionNumber::fromString(version)>QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
-                        auto *item=results.addAction(QStringLiteral("RustVPN ") + release + QStringLiteral(" • Open release"));
+                        auto *item=results.addAction(QStringLiteral("Mustela VPN ") + release + QStringLiteral(" • Open release"));
                         connect(item,&QAction::triggered,this,[release]{
-                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/UnLovedCookie/RustVPN/releases/tag/")+release));
+                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/" MUSTELA_RELEASE_REPOSITORY "/releases/tag/")+release));
                         });
                     } else {
-                        results.addAction(QStringLiteral("RustVPN • Current"))->setEnabled(false);
+                        results.addAction(QStringLiteral("Mustela VPN • Current"))->setEnabled(false);
                     }
                 } else {
-                    results.addAction(QStringLiteral("RustVPN • Release check unavailable"))->setEnabled(false);
+                    results.addAction(QStringLiteral("Mustela VPN • Release check unavailable"))->setEnabled(false);
                 }
                 const auto add = [this,&results,&reply](const QString &id,const QString &name,
                     const QString &installed,bool revision) {
@@ -670,9 +682,9 @@ private:
                         copySourceUpdate(QStringLiteral("--update-engine"),id);
                     });
                 };
-                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(RUSTVPN_OPENVPN3_REV),true);
-                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" RUSTVPN_GOTATUN_VERSION),false);
-                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(RUSTVPN_USQUE_VERSION),false);
+                add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(MUSTELA_OPENVPN3_REV),true);
+                add(QStringLiteral("gotatun"),QStringLiteral("GotaTun"),QStringLiteral("v" MUSTELA_GOTATUN_VERSION),false);
+                add(QStringLiteral("usque"),QStringLiteral("usque"),QStringLiteral(MUSTELA_USQUE_VERSION),false);
                 results.exec(updates->mapToGlobal(QPoint(0,updates->height())));
             });
         });
@@ -699,8 +711,8 @@ private:
         add(QStringLiteral("quad9"),QStringLiteral("Quad9"),brand("quad9"),{QStringLiteral("Malware Filtering"),QStringLiteral("No Logs")});
         add(QStringLiteral("adguard"),QStringLiteral("AdGuard DNS"),brand("adguard"),{QStringLiteral("Ad Blocking"),QStringLiteral("Minimal Logs")});
         dnsChoices.value(QStringLiteral("default"))->choice->setToolTip(QStringLiteral("Use DNS from the VPN profile."));
-        dnsChoices.value(QStringLiteral("quad9"))->choice->setToolTip(QStringLiteral("Use Quad9’s encrypted resolver on the RustVPN connection."));
-        dnsChoices.value(QStringLiteral("adguard"))->choice->setToolTip(QStringLiteral("Use AdGuard’s encrypted resolver on the RustVPN connection."));
+        dnsChoices.value(QStringLiteral("quad9"))->choice->setToolTip(QStringLiteral("Use Quad9’s encrypted resolver on the Mustela VPN connection."));
+        dnsChoices.value(QStringLiteral("adguard"))->choice->setToolTip(QStringLiteral("Use AdGuard’s encrypted resolver on the Mustela VPN connection."));
 
         dnsOptions=new QWidget;
         auto *rows=settingsLayout(dnsOptions);
@@ -780,7 +792,7 @@ private:
         if (intent==Intent::Disconnect && display!=QStringLiteral("disconnected")) display=QStringLiteral("disconnecting");
         const bool online=vpnState==QStringLiteral("connected") && intent!=Intent::Disconnect;
         const bool engaged=active(vpnState) || intent!=Intent::None;
-        const bool ready=initialized && vpnState!=QStringLiteral("unknown") && vpnState!=QStringLiteral("unavailable") && vpnState!=QStringLiteral("legacy");
+        const bool ready=initialized && vpnState!=QStringLiteral("unknown") && vpnState!=QStringLiteral("unavailable");
         QString text=enrollingWarp?QStringLiteral("Registering WARP…"):
             display==QStringLiteral("connected")?(dnsSetup==DnsSetup::Failed?QStringLiteral("VPN active"):
                 dnsSetup==DnsSetup::Confirmed?QStringLiteral("Connected"):QStringLiteral("Applying DNS…")):
@@ -788,7 +800,6 @@ private:
             display==QStringLiteral("disconnecting")?QStringLiteral("Disconnecting…"):
             (display==QStringLiteral("disconnected") || display==QStringLiteral("needs_setup"))?
                 (firewallArmed?QStringLiteral("Traffic blocked"):QStringLiteral("Disconnected")):
-            display==QStringLiteral("legacy")?QStringLiteral("Previous VPN active"):
             display==QStringLiteral("unavailable")?QStringLiteral("Service unavailable"):initialized?QStringLiteral("Status unavailable"):QStringLiteral("Checking…");
         if (cancelling) text=QStringLiteral("Cancelling…");
         stateLabel->setText(text);
@@ -848,7 +859,7 @@ private:
         endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the VPN provider."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
-        tray->setToolTip(QStringLiteral("RustVPN · ")+text); trayAction->setText(canCancel?QStringLiteral("Cancel connection"):engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
+        tray->setToolTip(QStringLiteral("Mustela VPN · ")+text); trayAction->setText(canCancel?QStringLiteral("Cancel connection"):engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
         const int interval=intent!=Intent::None || (online && dnsSetup==DnsSetup::Pending) || activeTransition()?250:isVisible()?5000:30000;
         if(timer.interval()!=interval) timer.setInterval(interval);
     }
@@ -911,7 +922,7 @@ private:
                     const auto item=entry.toObject();
                     const auto id=item.value(QStringLiteral("id")).toString();
                     region->addItem(item.value(QStringLiteral("name")).toString(),id);
-                    if (id==previous || item.value(QStringLiteral("legacy")).toString()==previous)
+                    if (id==previous)
                         selected=region->count()-1;
                 }
                 region->setCurrentIndex(selected);
@@ -1034,7 +1045,7 @@ private:
         if(settings.value(QStringLiteral("warpConsent"),settings.value(QStringLiteral("warpMasqueConsent"),false)).toBool()) return true;
         choosingProfile=true;
         QMessageBox consent(QMessageBox::Question,QStringLiteral("Enable Cloudflare WARP"),
-            QStringLiteral("RustVPN uses Cloudflare’s undocumented registration API to enroll this device for WireGuard or MASQUE. "
+            QStringLiteral("Mustela VPN uses Cloudflare’s undocumented registration API to enroll this device for WireGuard or MASQUE. "
                            "Cloudflare may change the API without notice. Continue under the "
                            "<a href='https://www.cloudflare.com/application/terms/'>Cloudflare WARP Terms of Service</a>?"),
             QMessageBox::Yes | QMessageBox::Cancel,this);
@@ -1074,23 +1085,16 @@ private:
         requestVpn(down);
     }
 };
-static void importPreferences() {
-    QSettings previous(QString::fromLatin1(legacy::Organization),QString::fromLatin1(legacy::Application));
-    QSettings current;
-    const QFileInfo old(previous.fileName());
-    if(old.isFile() && !old.isSymLink() && old.ownerId()==geteuid() && !QFileInfo::exists(current.fileName())) {
-        QDir().mkpath(QFileInfo(current.fileName()).absolutePath());
-        if(QFile::rename(previous.fileName(),current.fileName())) current.sync();
-    }
-}
-int rustvpnOpenVpn3Client();
+int mustelaOpenVpn3Client();
 int main(int argc,char **argv) {
-    if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return rustvpnOpenVpn3Client();
-    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return rustvpn_headless();
-    if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
-    QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
-    QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral(RUSTVPN_VERSION));
+    if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return mustelaOpenVpn3Client();
+    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network"))) return mustela_headless();
+    if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
+    QApplication app(argc,argv);
+    QApplication::setWindowIcon(brand("mustela"));
+    QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
+    QCoreApplication::setOrganizationName(QStringLiteral("Mustela VPN"));
+    QCoreApplication::setApplicationName(QStringLiteral("Mustela VPN")); QCoreApplication::setApplicationVersion(QStringLiteral(MUSTELA_VERSION));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {
@@ -1099,19 +1103,11 @@ int main(int argc,char **argv) {
         if(!testSettings->isValid()) return 1;
         QSettings::setPath(QSettings::NativeFormat,QSettings::UserScope,testSettings->path());
     }
-    // Hold the previous instance lock as well to prevent concurrent old/new GUIs.
-    const auto oldData=QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)+QLatin1Char('/')+QString::fromLatin1(legacy::QtDataDirectory);
-    std::unique_ptr<QLockFile> previousLock;
-    if(!smoke && QDir(oldData).exists()) {
-        previousLock=std::make_unique<QLockFile>(oldData+QStringLiteral("/instance.lock"));
-        if(!previousLock->tryLock(0)) {std::fputs("Quit the previous app from its tray menu before starting RustVPN.\n",stderr);return 0;}
-    }
-    if(!smoke) importPreferences();
     const auto location=QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation); if(!smoke) QDir().mkpath(location);
     QLockFile lock(location+QStringLiteral("/instance.lock"));
-    if(!smoke && !lock.tryLock(0)) {std::fputs("RustVPN is already running in the tray.\n",stderr);return 0;}
+    if(!smoke && !lock.tryLock(0)) {std::fputs("Mustela VPN is already running in the tray.\n",stderr);return 0;}
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
-    qInfo().noquote()<<"RustVPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<getpid()<<"log:"<<QString::fromStdString(path);
+    qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<getpid()<<"log:"<<QString::fromStdString(path);
     Window window(QString::fromStdString(path),smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});

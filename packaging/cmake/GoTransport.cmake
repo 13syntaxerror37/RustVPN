@@ -10,17 +10,17 @@ foreach(source bridge.go masque.go)
 endforeach()
 file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_REV REGEX "^// usque revision ")
 string(REPLACE "// usque revision " "" USQUE_REV "${USQUE_REV}")
-set(RUSTVPN_USQUE_REV "${USQUE_REV}" CACHE STRING "usque source revision")
-if(NOT RUSTVPN_USQUE_REV MATCHES "^[0-9a-f]+$")
+set(MUSTELA_USQUE_REV "${USQUE_REV}" CACHE STRING "usque source revision")
+if(NOT MUSTELA_USQUE_REV MATCHES "^[0-9a-f]+$")
     message(FATAL_ERROR "Invalid usque revision")
 endif()
-file(CONFIGURE OUTPUT "${MASQUE_DIR}/revision" CONTENT "${RUSTVPN_USQUE_REV}
+file(CONFIGURE OUTPUT "${MASQUE_DIR}/revision" CONTENT "${MUSTELA_USQUE_REV}
 " @ONLY)
 add_custom_command(OUTPUT "${MASQUE_DIR}/module-ready"
     BYPRODUCTS "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
     COMMAND ${CMAKE_COMMAND} -E copy source.go.mod go.mod
     COMMAND ${CMAKE_COMMAND} -E copy source.go.sum go.sum
-    COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${RUSTVPN_USQUE_REV}"
+    COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${MUSTELA_USQUE_REV}"
     COMMAND ${CMAKE_COMMAND} -E touch module-ready
     DEPENDS "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)

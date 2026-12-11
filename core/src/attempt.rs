@@ -19,7 +19,7 @@ pub fn scoped<T>(source: c_int, f: impl FnOnce() -> T) -> T {
 }
 
 #[no_mangle]
-pub extern "C" fn rustvpn_stream_cancelled(fd: c_int) -> c_int {
+pub extern "C" fn mustela_stream_cancelled(fd: c_int) -> c_int {
     if fd < 0 { return 0; }
     #[repr(C)]
     struct PollFd { fd: c_int, events: i16, revents: i16 }
@@ -32,7 +32,7 @@ pub extern "C" fn rustvpn_stream_cancelled(fd: c_int) -> c_int {
 
 pub fn cancelled() -> bool {
     if source() == DESKTOP { DESKTOP_CANCELLED.load(Ordering::Acquire) }
-    else { rustvpn_stream_cancelled(source()) != 0 }
+    else { mustela_stream_cancelled(source()) != 0 }
 }
 
 pub fn check() -> Result<(), String> {
@@ -48,8 +48,8 @@ mod tests {
     fn a_completed_request_frame_is_distinct_from_cancellation() {
         let (desktop, service) = UnixStream::pair().unwrap();
         desktop.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(rustvpn_stream_cancelled(service.as_raw_fd()), 0);
+        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 0);
         drop(desktop);
-        assert_eq!(rustvpn_stream_cancelled(service.as_raw_fd()), 1);
+        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 1);
     }
 }

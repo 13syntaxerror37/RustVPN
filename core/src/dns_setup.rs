@@ -1,6 +1,6 @@
 use crate::{checked, Runner};
 
-pub const UNIT: &str = "rustvpn.service";
+pub const UNIT: &str = "mustela.service";
 
 pub(crate) fn ready<R: Runner>(r: &R) -> bool {
     let version=std::fs::read_to_string(crate::routing_service::VERSION).ok();

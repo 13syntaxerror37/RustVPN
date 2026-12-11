@@ -1,16 +1,16 @@
 [Unit]
-Description=RustVPN tunnel, DNS and firewall service
+Description=Mustela VPN tunnel, DNS and firewall service
 After=nftables.service
 Before=network-pre.target NetworkManager.service
 Wants=network-pre.target
 
 [Service]
-StateDirectory=rustvpn
+StateDirectory=mustela
 Environment=APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR=/tmp
 UnsetEnvironment=TARGET_APPIMAGE
-ExecStartPre=/usr/local/rustvpn/rustvpn-service --restore-firewall
-ExecStart=/usr/local/rustvpn/rustvpn-service --dns-router
-ExecStopPost=/usr/local/rustvpn/rustvpn-service --recover-network
+ExecStartPre=/usr/local/mustela/mustela-service --restore-firewall
+ExecStart=/usr/local/mustela/mustela-service --dns-router
+ExecStopPost=/usr/local/mustela/mustela-service --recover-network
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30
