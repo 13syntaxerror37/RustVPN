@@ -152,7 +152,7 @@ fi
 rm -f -- /etc/mustela-firewall-owner /run/mustela-firewall.sock \
     /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,profiles,preferences} \
     /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit" "$policy"
-rm -rf -- /var/lib/mustela /run/mustela-openvpn "$directory"
+rm -rf -- /var/lib/mustela /run/mustela-openvpn /run/mustela-updates "$directory"
 systemctl daemon-reload
 SYSTEM_CLEANUP
 fi

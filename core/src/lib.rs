@@ -434,10 +434,14 @@ fn check_updates<R: Runner>(r: &R) -> String {
         checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
             "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
     };
-    let release = response.ok().and_then(|text| {
+    let text = match response {
+        Ok(text) => text,
+        Err(error) => return failure(&format!("Could not check for updates: {error}")),
+    };
+    let release = (|| {
         let result = json::parse(&text).ok()?;
         result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
-    }).unwrap_or_else(|| quote(""));
+    })().unwrap_or_else(|| quote(""));
     object(&[("ok", "true".into()), ("mustela", release)])
 }
 

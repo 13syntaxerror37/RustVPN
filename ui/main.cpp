@@ -293,6 +293,16 @@ public:
         setExpanding(false);
         setCursor(Qt::PointingHandCursor);
         setAccessibleName(QStringLiteral("Mustela VPN pages"));
+        slide.setDuration(145);
+        slide.setEasingCurve(QEasingCurve::OutCubic);
+        connect(&slide,&QVariantAnimation::valueChanged,this,[this]{update();});
+        connect(this,&QTabBar::currentChanged,this,[this](int index) {
+            const QRect target=tabRect(index);
+            const QRect from=slide.state()==QAbstractAnimation::Running?slide.currentValue().toRect():previous;
+            previous=target;
+            if (isVisible() && animateUi() && from.isValid() && target.isValid()) animateTo(slide,from,target);
+            else {slide.stop();update();}
+        });
     }
 protected:
     QSize tabSizeHint(int index) const override {
@@ -301,20 +311,22 @@ protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
+        const QRect selection=slide.state()==QAbstractAnimation::Running?slide.currentValue().toRect():tabRect(currentIndex());
+        if (selection.isValid()) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(QRectF(selection).adjusted(1,0,-1,0),15,15);
+        }
         for (int index=0; index<count(); ++index) {
             const auto bounds=tabRect(index);
-            const bool selected=index==currentIndex();
-            if (selected) {
-                painter.setPen(Qt::NoPen);
-                painter.setBrush(fill);
-                painter.drawRoundedRect(QRectF(bounds).adjusted(1,0,-1,0),15,15);
-            }
-            painter.setPen(selected?ink:muted);
+            painter.setPen(selection.contains(bounds.center())?ink:muted);
             painter.drawText(bounds,Qt::AlignCenter,tabText(index));
         }
     }
 private:
     QColor fill, ink, muted;
+    QVariantAnimation slide;
+    QRect previous;
 };
 
 class RoundedCombo final : public QComboBox {
@@ -507,7 +519,7 @@ public:
         addPage(settingsPage(),QStringLiteral("Settings"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
             slidePage(index);
-            pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
+            fadeText(pageTitle,index==1?QStringLiteral("VPN Settings"):
                 index==2?QStringLiteral("DNS Settings"):
                 index==3?QStringLiteral("Settings"):QStringLiteral("Mustela VPN"));
             if (index==1) refreshRegions();
@@ -568,7 +580,8 @@ public:
             })) return false;
         }
         if (tabs->tabText(3)!=QStringLiteral("Settings") ||
-                !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup)) return false;
+                !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup) ||
+                torSetup->accessibleName()!=QStringLiteral("Use Tor in app")) return false;
         for (auto *button : settingsPage->findChildren<QAbstractButton *>()) {
             if (!button->isCheckable() || button->isChecked()) continue;
             const auto picture=button->grab().toImage();
@@ -594,8 +607,12 @@ public:
         if (!dnsMode->isEnabled() || !dnsFallback->isEnabled() ||
                 !offlineLock->isEnabled() || stateLabel->text()!=QStringLiteral("Applying DNS…")) return false;
         dnsSetup=DnsSetup::Confirmed;
+        connectedBase=3723;
+        connectedClock.start();
         render();
-        if (stateLabel->text()!=QStringLiteral("Connected")) return false;
+        if (stateLabel->text()!=QStringLiteral("Connected") || durationLabel->isHidden() ||
+                durationLabel->text()!=QStringLiteral("Connected for 01:02:03")) return false;
+        connectedClock.invalidate();
         dnsSetup=DnsSetup::Failed;
         render();
         if (stateLabel->text()!=QStringLiteral("VPN active") ||
@@ -960,6 +977,7 @@ private:
         if (!animateUi() || !row->parentWidget()->isVisible()) {
             if (motion) motion->stop();
             row->setMaximumHeight(QWIDGETSIZE_MAX);
+            row->setProperty("revealed",visible);
             row->setVisible(visible);
             return;
         }
@@ -987,7 +1005,7 @@ private:
         const qint64 seconds=connectedBase+connectedClock.elapsed()/1000;
         const auto elapsed=QStringLiteral("%1:%2:%3").arg(seconds/3600,2,10,QLatin1Char('0'))
             .arg(seconds/60%60,2,10,QLatin1Char('0')).arg(seconds%60,2,10,QLatin1Char('0'));
-        if (durationLabel->isVisible()) durationLabel->setText(QStringLiteral("Connected for %1").arg(elapsed));
+        if (!durationLabel->isHidden()) durationLabel->setText(QStringLiteral("Connected for %1").arg(elapsed));
     }
     QWidget *connectionPage() {
         auto *page=new QWidget; auto *box=new QVBoxLayout(page); box->setContentsMargins(0,12,0,0); box->setSpacing(14);
@@ -1235,7 +1253,7 @@ private:
             const auto release=reply.value(QStringLiteral("mustela")).toString();
             const QRegularExpression tag(QStringLiteral(R"(^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$)"));
             if (!tag.match(release).hasMatch()) {
-                if (manual) error(QStringLiteral("The release check is unavailable."));
+                if (manual) error(reply.value(QStringLiteral("message")).toString(QStringLiteral("The release check is unavailable.")));
                 return;
             }
             if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
