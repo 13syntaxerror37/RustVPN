@@ -83,7 +83,6 @@ QT_QPA_PLATFORM=offscreen "dist/$image" --smoke-test
 # Exercise the installed service execution mode without changing the runner's network.
 sudo unshare --mount --net --propagation private sh -eu -c '
     mount -t tmpfs tmpfs /run
-    mount -t tmpfs tmpfs /tmp
     "$1" --restore-firewall
 ' sh "$service_layout/mustela-service"
 
