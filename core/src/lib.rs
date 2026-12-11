@@ -246,7 +246,20 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
         "riseup" => riseup::status(runner)?,
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
-    Ok(object(&[("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))]))
+    let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
+    if state == State::Connected {
+        if provider == "riseup" {
+            if let Some(city) = riseup::location() { fields.push(("city", quote(&city))); }
+        } else {
+            let device = if masque::active().is_some() { masque::DEVICE }
+                else { wireguard::Provider::from_id(provider).map_or(TUNNEL, |p| p.interface()) };
+            if let Some((country, colo)) = wireguard::exit_location(device) {
+                fields.push(("country", quote(&country)));
+                fields.push(("colo", quote(&colo)));
+            }
+        }
+    }
+    Ok(object(&fields))
 }
 #[cfg(windows)]
 fn tunnel_has_ipv4_route<R: Runner>(_: &R, interface: &str) -> bool {

@@ -55,6 +55,19 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     }
     Ok((State::Disconnected,"Ready".into()))
 }
+/// The directory's name for the connected gateway's location, such as "Paris".
+pub(crate) fn location() -> Option<String> {
+    static CACHE:Mutex<Option<(String,String)>>=Mutex::new(None);
+    let (uuid,_)=crate::openvpn::active()?;
+    let mut cache=CACHE.lock().ok()?;
+    if let Some((key,label))=cache.as_ref() { if *key==uuid { return Some(label.clone()); } }
+    let ip=crate::openvpn::connected_gateway(&uuid)?;
+    let text=fs::read_to_string(user::data_dir().ok()?.join("riseup").join("gateways.json")).ok()?;
+    let label=["udp","tcp"].iter().find_map(|protocol| gateways(&text,"auto",protocol).ok()?
+        .into_iter().find(|gateway| gateway.ip==ip)).map(|gateway| gateway.label)?;
+    *cache=Some((uuid,label.clone()));
+    Some(label)
+}
 #[cfg(windows)]
 fn offload<R:Runner>(_:&R)->String { "OpenVPN · Wintun".into() }
 #[cfg(unix)]

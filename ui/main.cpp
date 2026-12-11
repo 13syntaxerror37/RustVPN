@@ -1,3 +1,4 @@
+#include <QLocale>
 #include <QRegularExpression>
 #include <QVersionNumber>
 #include "diagnostics.h"
@@ -759,7 +760,7 @@ private:
     QString dnsProvider;
     bool choosingProfile=false, enrollingWarp=false;
     QStackedWidget *vpnOptions=nullptr;
-    QLabel *stateLabel=nullptr, *endpoint=nullptr, *profileNotice=nullptr;
+    QLabel *stateLabel=nullptr, *endpoint=nullptr, *location=nullptr, *profileNotice=nullptr;
     QLabel *noticeText=nullptr;
     QFrame *notice=nullptr;
     Switch *dnsFallback=nullptr, *offlineLock=nullptr, *torSetup=nullptr;
@@ -844,6 +845,7 @@ private:
         cardBox->addSpacing(14);
         stateLabel=label(QStringLiteral("Checking…"),"state"); cardBox->addWidget(stateLabel,0,Qt::AlignHCenter);
         endpoint=label({},"muted"); cardBox->addWidget(endpoint,0,Qt::AlignHCenter);
+        location=label({},"muted"); location->hide(); cardBox->addWidget(location,0,Qt::AlignHCenter);
         profileNotice=label(QStringLiteral("WireGuard Profile Missing"),"profileNotice");
         profileNotice->hide();
         cardBox->addWidget(profileNotice,0,Qt::AlignHCenter);
@@ -1264,12 +1266,31 @@ private:
             defaultDns() && online && !systemRoute?QStringLiteral("VPN Default"):QStringLiteral("System DNS");
         const auto preferredDns=dnsChoices.value(dnsProvider)->choice->accessibleName();
         endpoint->setText(QStringLiteral("%1 • %2").arg(providerTitle(),preferredDns));
+        const auto place=online?connectedLocation():QString();
+        location->setText(place);
+        location->setToolTip(QStringLiteral("Where your traffic leaves the VPN"));
+        location->setVisible(!place.isEmpty());
         endpoint->setToolTip(defaultDns()?QStringLiteral("DNS is configured by the VPN provider."):
             dnsState.isEmpty()?QStringLiteral("Checking the active resolver"):
             QStringLiteral("Active resolver: %1").arg(activeDns));
         tray->setToolTip(QStringLiteral("Mustela VPN · ")+text); trayAction->setText(canCancel?QStringLiteral("Cancel connection"):engaged?QStringLiteral("Disconnect"):QStringLiteral("Connect")); trayAction->setEnabled(power->isEnabled());
         const int interval=intent!=Intent::None || (online && dnsSetup==DnsSetup::Pending) || activeTransition()?250:isVisible()?5000:30000;
         if(timer.interval()!=interval) timer.setInterval(interval);
+    }
+    // Riseup reports its gateway's city; WireGuard and MASQUE report the exit
+    // country and the Cloudflare data center seen by the egress check.
+    QString connectedLocation() const {
+        const auto state=latest.value(selectedProvider).toObject();
+        const auto city=state.value(QStringLiteral("city")).toString();
+        if (!city.isEmpty()) return QStringLiteral("Location: %1").arg(city);
+        const auto code=state.value(QStringLiteral("country")).toString();
+        const auto territory=code.isEmpty()?QLocale::AnyTerritory:QLocale::codeToTerritory(code);
+        const auto country=territory==QLocale::AnyTerritory?code:QLocale::territoryToString(territory);
+        const auto colo=state.value(QStringLiteral("colo")).toString();
+        if (selectedProvider==QStringLiteral("warp") && !colo.isEmpty())
+            return country.isEmpty()?QStringLiteral("Location: Cloudflare %1").arg(colo):
+                QStringLiteral("Location: %1 · Cloudflare %2").arg(country,colo);
+        return country.isEmpty()?QString():QStringLiteral("Location: %1").arg(country);
     }
     bool activeTransition() const { return vpnState==QStringLiteral("connecting") || vpnState==QStringLiteral("disconnecting"); }
     void error(const QString &text) {

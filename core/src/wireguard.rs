@@ -154,8 +154,9 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     args.extend_from_slice(revocation);
     args.extend_from_slice(&["--interface", &interface, "--resolve", "www.cloudflare.com:443:104.16.123.96,104.16.124.96",
         "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"]);
+    let _ = fs::remove_file(crate::sys::path(EXIT));
     let trace = checked(r, "curl", &args, 5)?;
-    if confirms_egress(provider, &trace) { Ok(()) }
+    if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
 }
 
@@ -175,6 +176,23 @@ fn curl_interface(device: &str) -> Result<String, String> { Ok(format!("if!{devi
 #[cfg(windows)]
 fn curl_interface(device: &str) -> Result<String, String> {
     crate::sys::net::interface_ipv4(device).map(|ip| ip.to_string()).ok_or_else(|| "The WireGuard tunnel has no IPv4 address.".into())
+}
+/// Where traffic leaves the tunnel, from the egress probe: the country of the
+/// exit address and the Cloudflare data center that answered.
+const EXIT: &str = "/run/mustela-exit";
+fn record_exit(device: &str, trace: &str) {
+    let field = |key: &str| trace.lines().find_map(|line| line.strip_prefix(key)).map(str::trim)
+        .filter(|value| (2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("-");
+    let _ = fs::write(crate::sys::path(EXIT), format!("{device} {} {}", field("loc="), field("colo=")));
+}
+/// The country code and data center recorded for `device`'s current tunnel.
+pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
+    let text = fs::read_to_string(crate::sys::path(EXIT)).ok()?;
+    let mut fields = text.split_whitespace();
+    if fields.next()? != device { return None; }
+    let keep = |value: &str| if value == "-" { String::new() } else { value.to_owned() };
+    Some((keep(fields.next()?), keep(fields.next()?)))
 }
 fn confirms_egress(provider: Provider, trace: &str) -> bool {
     match provider {
