@@ -148,18 +148,20 @@ jobs:
       - name: Install current Arch build dependencies
         run: pacman -Syu --noconfirm --needed git rust go cmake pkgconf qt6-base curl openssl asio jsoncpp libnl
       - uses: actions/checkout@v4
-      - name: Compile with Arch's OpenSSL
+      - name: Build and link RustVPN on Arch
         id: compile
         shell: bash
+        env:
+          RUSTFLAGS: -Ddeprecated
         run: |
           set +e
           set -o pipefail
           openssl version
           (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &&
-            cmake --build build --target rustvpn_openvpn3 --parallel 2) 2>&1 | tee arch-build.log
+            cmake --build build --parallel 2) 2>&1 | tee arch-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/error:|CMake Error/ {print; getline; print; exit}' arch-build.log | paste -sd ' ' | cut -c1-175)" >> "$GITHUB_OUTPUT"
+            printf 'error=%s\n' "$(awk '/error:|CMake Error|undefined reference/ {print; getline; print; exit}' arch-build.log | paste -sd ' ' | cut -c1-175)" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
   arch-diagnostic:
