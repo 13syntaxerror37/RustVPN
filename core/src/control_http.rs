@@ -83,7 +83,10 @@ pub(crate) fn request(
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
     crate::kill_switch::with_control_https(|use_tor| {
-        let deadline = if use_tor { 40 } else { 10 };
+        let deadline = if use_tor {
+            crate::diagnostic("INFO", &format!("RustVPN setup HTTPS to {host} via Tor."));
+            40
+        } else { 10 };
         wait(Duration::from_secs(deadline), async {
             if use_tor {
                 let stream = crate::tor_setup::connect(host).await?;
@@ -93,6 +96,10 @@ pub(crate) fn request(
                     .map_err(|error| format!("Could not reach {host}: {error}"))?;
                 send(stream, host, request).await
             }
+        }).map_err(|error| {
+            if use_tor && error != crate::attempt::CANCELLED {
+                format!("Tor setup for {host}: {error}")
+            } else { error }
         })
     })
 }

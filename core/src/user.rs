@@ -45,6 +45,15 @@ pub fn private_dir(path: &Path) -> Result<(), String> {
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid application path")?;
     private_dir(parent)?;
+    write_private_file(path, bytes)
+}
+
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("Invalid application path")?;
+    let metadata = fs::symlink_metadata(parent).map_err(|error| error.to_string())?;
+    if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o022 != 0 {
+        return Err(format!("Unsafe parent directory: {}", parent.display()));
+    }
     let temporary = parent.join(format!(".rustvpn-{}-{}.tmp",
         std::process::id(), path.file_name().ok_or("Invalid filename")?.to_string_lossy()));
     let result = (|| {

@@ -169,17 +169,10 @@ impl Upstream {
             }
             Connection::Doq(connection, _endpoint) => {
                 let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
-                let mut frame = Vec::with_capacity(query.len() + 2);
-                frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
-                frame.extend_from_slice(query);
-                frame[2..4].fill(0);
-                send.write_all(&frame).await.map_err(|e| e.to_string())?;
+                send.write_all(&doq_query(query)).await.map_err(|e| e.to_string())?;
                 send.finish().map_err(|e| e.to_string())?;
-                let mut frame = recv.read_to_end(LIMIT + 2).await.map_err(|e| e.to_string())?;
-                if frame.len() < 14 || frame[..2] != ((frame.len() - 2) as u16).to_be_bytes() ||
-                    frame[2..4] != [0, 0] { return Err("Invalid DoQ frame.".into()); }
-                frame[2..4].copy_from_slice(&query[..2]);
-                (frame.split_off(2), 4)
+                let frame = recv.read_to_end(LIMIT + 2).await.map_err(|e| e.to_string())?;
+                (doq_reply(frame, [query[0], query[1]])?, 4)
             }
         };
         if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
@@ -191,6 +184,23 @@ impl Upstream {
     }
 }
 
+fn doq_query(query: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(query.len() + 2);
+    frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    frame.extend_from_slice(query);
+    frame[2..4].fill(0);
+    frame
+}
+
+fn doq_reply(mut frame: Vec<u8>, id: [u8; 2]) -> Result<Vec<u8>, String> {
+    if frame.len() < 14 || frame.len() > LIMIT + 2 ||
+        frame[..2] != ((frame.len() - 2) as u16).to_be_bytes() || frame[2..4] != [0, 0] {
+        return Err("Invalid DoQ frame.".into());
+    }
+    frame[2..4].copy_from_slice(&id);
+    Ok(frame.split_off(2))
+}
+
 fn check_doh(status: StatusCode, headers: &http::HeaderMap) -> Result<(), String> {
     if status != StatusCode::OK { return Err(format!("DoH resolver returned HTTP {status}.")); }
     if !headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
@@ -198,4 +208,24 @@ fn check_doh(status: StatusCode, headers: &http::HeaderMap) -> Result<(), String
         return Err("DoH resolver returned an invalid content type.".into());
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doq_enforces_wire_id_and_length() {
+        let mut message = [0; 12];
+        message[..2].copy_from_slice(&[0x12, 0x34]);
+        let mut frame = doq_query(&message);
+        assert_eq!(&frame[..4], &[0, 12, 0, 0]);
+        assert_eq!(doq_reply(frame.clone(), [0x12, 0x34]).unwrap(), message);
+        frame[3] = 1;
+        assert!(doq_reply(frame.clone(), [0, 0]).is_err());
+        frame[3] = 0;
+        frame.pop();
+        assert!(doq_reply(frame, [0, 0]).is_err());
+    }
 }

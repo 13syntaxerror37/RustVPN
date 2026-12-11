@@ -119,7 +119,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
 
 // The transport reads the same on-disk identity used by previous versions.
 pub(crate) fn prepare_masque() -> Result<(), String> {
-    use p256::{elliptic_curve::rand_core::OsRng, pkcs8::EncodePublicKey, SecretKey};
+    use p256::{pkcs8::EncodePublicKey, SecretKey};
     const PATH: &str = "/var/lib/rustvpn/masque.json";
     const REGISTER: &str = "/v0a4471/reg";
     let path = Path::new(PATH);
@@ -134,7 +134,10 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         quote(&public), quote(&timestamp), quote(&serial));
     let account = request(REGISTER, http::Method::POST, "", &payload, true)?;
     let (id, token) = credentials(&account)?;
-    let key = SecretKey::random(&mut OsRng);
+    let mut key_bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(&mut key_bytes))
+        .map_err(|error| format!("Could not generate a MASQUE key: {error}"))?;
+    let key = SecretKey::from_slice(&key_bytes).map_err(|error| error.to_string())?;
     let public = key.public_key().to_public_key_der().map_err(|error| error.to_string())?;
     let secret = key.to_sec1_der().map_err(|error| error.to_string())?;
     let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque","name":"RustVPN"}}"#,
@@ -151,7 +154,7 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
     let identity = format!(r#"{{"Secret":{},"Pin":{},"Endpoint":"{endpoint}","IPv4":"{ipv4}","IPv6":"{ipv6}"}}"#,
         quote(&STANDARD.encode(secret.as_slice())), quote(pin));
-    user::write_private(path, identity.as_bytes())
+    user::write_private_file(path, identity.as_bytes())
 }
 
 #[cfg(test)]
