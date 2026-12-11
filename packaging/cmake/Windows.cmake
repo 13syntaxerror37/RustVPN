@@ -9,9 +9,23 @@ endif()
 find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 include(packaging/cmake/RustCore.cmake)
 
-add_executable(mustela WIN32 ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
+# Arti and Lyrebird versions for the settings page. Lyrebird is read from
+# transport/go.mod although Windows does not build the Go transport.
+set(COMPONENT_VERSIONS "${CMAKE_CURRENT_BINARY_DIR}/component_versions.h")
+add_custom_command(
+    OUTPUT "${COMPONENT_VERSIONS}"
+    COMMAND "${CMAKE_COMMAND}" "-Dcargo_lock=${RUST_MANIFEST_ROOT}/Cargo.lock"
+            "-Dgo_mod=${CMAKE_SOURCE_DIR}/transport/go.mod" "-Doutput=${COMPONENT_VERSIONS}"
+            -P "${CMAKE_SOURCE_DIR}/packaging/cmake/ComponentVersions.cmake"
+    DEPENDS "${RUST_LIBRARY}" "${CMAKE_SOURCE_DIR}/transport/go.mod" "${CMAKE_SOURCE_DIR}/packaging/cmake/ComponentVersions.cmake"
+    VERBATIM
+)
+
+add_executable(mustela WIN32 ui/main.cpp ui/diagnostics.cpp ui/resources.qrc "${COMPONENT_VERSIONS}")
+target_include_directories(mustela PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(mustela PROPERTIES AUTORCC ON)
 target_compile_definitions(mustela PRIVATE UNICODE _UNICODE NOMINMAX
+    MUSTELA_VERSION="${PROJECT_VERSION}" MUSTELA_RELEASE_REPOSITORY="${MUSTELA_RELEASE_REPOSITORY}"
     MUSTELA_OPENVPN3_VERSION="" MUSTELA_OPENVPN3_REV="" MUSTELA_USQUE_VERSION=""
     MUSTELA_GOTATUN_VERSION="${GOTATUN_VERSION}")
 if(MSVC)
