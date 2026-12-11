@@ -282,3 +282,27 @@ impl DnsGuard {
         Ok(Self(engine))
     }
 }
+
+/// Filters that drop IPv6 while Riseup, which is IPv4-only, connects and runs.
+const IPV6: Scope = Scope { provider: GUID::from_u128(0x6f1e1a52_5b0c_4c2e_9a51_52757374564e),
+    sublayer: GUID::from_u128(0x6f1e1a53_5b0c_4c2e_9a51_52757374564e) };
+
+/// Blocks every IPv6 connection except loopback, the Windows form of the
+/// Linux `rustvpn_ipv6` nftables table. Like `DnsGuard`, the filters belong
+/// to a dynamic session and disappear with this value or the service.
+pub(crate) struct Ipv6Guard(#[allow(dead_code)] Engine);
+// The engine handle is not tied to a thread.
+unsafe impl Send for Ipv6Guard {}
+
+impl Ipv6Guard {
+    pub(crate) fn new() -> Result<Self, String> {
+        let rules = [permit(15, vec![Condition::Loopback]), Rule { permit: false, weight: 0, conditions: Vec::new() }];
+        let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
+        let app = AppId::current()?;
+        ensure_sublayer(&engine, IPV6)?;
+        for rule in &rules {
+            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] { add(&engine, IPV6, layer, rule, &app)?; }
+        }
+        Ok(Self(engine))
+    }
+}

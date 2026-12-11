@@ -17,14 +17,15 @@ mod legacy;
 mod wireguard;
 mod warp;
 mod gota;
-#[cfg(unix)]
+// Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
+// Windows that is the static OpenSSL linked into the application, which unit
+// tests do not link.
+#[cfg(any(unix, not(test)))]
 mod riseup_pem;
-/// Riseup credentials are checked with the system libcrypto that OpenVPN 3
-/// uses. Neither is built for Windows yet.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 mod riseup_pem {
-    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err(crate::openvpn::UNSUPPORTED.into()) }
-    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err(crate::openvpn::UNSUPPORTED.into()) }
+    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
+    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
 }
 mod sys;
 pub mod riseup;
@@ -135,6 +136,7 @@ fn program_path(program: &str) -> Option<String> {
     let path = match program {
         "curl" => system.join("curl.exe"),
         "powershell" => system.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        "ping" => system.join("PING.EXE"),
         _ => return None,
     };
     path.is_file().then(|| path.to_string_lossy().into_owned())
@@ -281,7 +283,6 @@ fn is_timeout(error: &str) -> bool {
 
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
-        if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
         if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
         if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
         let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
@@ -378,7 +379,6 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
     if !matches!(provider, "warp" | "proton" | "riseup") { return Err("Unknown VPN provider".into()); }
-    if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
         if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}

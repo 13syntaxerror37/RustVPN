@@ -5,7 +5,8 @@ use std::ptr::{null, null_mut, NonNull};
 type Ptr = *mut c_void;
 type Password = Option<unsafe extern "C" fn(*mut c_char, c_int, c_int, Ptr) -> c_int>;
 
-#[link(name = "crypto")]
+// Windows links OpenSSL's static libcrypto into the application instead.
+#[cfg_attr(unix, link(name = "crypto"))]
 extern "C" {
     fn BIO_new_mem_buf(data: *const c_void, len: c_int) -> Ptr;
     fn BIO_free(bio: Ptr) -> c_int;

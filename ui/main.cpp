@@ -501,10 +501,6 @@ private:
             {QStringLiteral("Closed Source"),QStringLiteral("Minimal Logs")});
         add(QStringLiteral("proton"),QStringLiteral("Proton VPN"),brand("proton"),
             {QStringLiteral("Open Source"),QStringLiteral("No Logs")});
-#ifdef _WIN32
-        // Riseup needs the OpenVPN 3 client, which is not built for Windows yet.
-        vpnCards.value(QStringLiteral("riseup"))->hide();
-#endif
         vpnOptions=new QStackedWidget;
         auto *riseupOptions=new QWidget;
         auto *rows=settingsLayout(riseupOptions);
@@ -1076,12 +1072,7 @@ static void importPreferences() {
         if(QFile::rename(previous.fileName(),current.fileName())) current.sync();
     }
 }
-#ifdef _WIN32
-// Riseup's OpenVPN 3 client is not built for Windows yet.
-static int rustvpnOpenVpn3Client() { return 1; }
-#else
 int rustvpnOpenVpn3Client();
-#endif
 int main(int argc,char **argv) {
     if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return rustvpnOpenVpn3Client();
     // Diagnostics and CI: run one controller request as this user and print its JSON reply.

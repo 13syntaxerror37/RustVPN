@@ -25,7 +25,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ## Install on Windows
 
-Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Cloudflare WARP** over WireGuard and **Proton VPN**, with encrypted DNS and the kill switch. Riseup and WARP MASQUE are Linux-only for now, because they depend on the Linux OpenVPN 3 offload patch and the Go netlink adapters.
+Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** (OpenVPN UDP or the obfs4 bridge), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN**, with encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
 
 Run the installer from the `windows` build job as the account that will use RustVPN. It installs RustVPN in `C:\Program Files\RustVPN`, registers the `RustVPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\RustVPN\rustvpn-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `rustvpn.exe` and `rustvpn-service.exe` with your certificate before building the installer for others.
 
@@ -36,6 +36,9 @@ How the Windows build maps the Linux design:
 | TUN device `rustvpn0` | Wintun adapter `RustVPN` (signed `wintun.dll` next to the executable) |
 | fwmark policy routing | Half-default routes on the adapter, plus a host route that keeps the VPN endpoint on the physical network |
 | nftables kill switch | Windows Filtering Platform filters in a RustVPN sublayer, replaced in one transaction |
+| nftables Riseup IPv6 guard | Filters in a dynamic firewall session that block non-loopback IPv6 until Riseup stops |
+| Go MASQUE and obfs4 archive linked into the executable | `rustvpn-transport.dll`, built with cgo and MinGW-w64, loaded by the service from its own folder |
+| OpenVPN 3 with the Linux `ovpn` driver | OpenVPN 3 Core on a Wintun adapter that the service creates; the client sets its routes with `netsh` |
 | systemd-resolved `~.` domain | DNS servers on the tunnel adapter, and a filter that blocks port 53 outside the tunnel while connected |
 | systemd unit as root | Windows service running as LocalSystem |
 | Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
@@ -44,7 +47,7 @@ How the Windows build maps the Linux design:
 
 Service logs go to `%ProgramData%\RustVPN\service.log`. The desktop log is `%LOCALAPPDATA%\RustVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
 
-To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.20+ and Qt 6.4+ for MSVC, then run `cmake -S . -B build` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll`, `windeployqt` and the Inno Setup installer in `packaging/windows`.
+To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW-w64 gcc (for cgo), CMake 3.20+, Qt 6.4+ for MSVC and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll`, `windeployqt` and the Inno Setup installer in `packaging/windows`.
 
 ### Update or uninstall
 

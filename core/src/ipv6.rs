@@ -1,4 +1,6 @@
 //! A temporary IPv6 block for app-managed Riseup connections.
+// The nftables table is the Linux form; Windows uses firewall filters.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 use crate::{checked, Runner, System};
 use std::{fs, io::ErrorKind};
 
@@ -33,9 +35,13 @@ fn installed<R: Runner>(r: &R) -> Result<bool, String> {
     if reply.err.contains("No such file or directory") { return Ok(false); }
     Err(format!("Could not inspect the RustVPN IPv6 firewall: {}", reply.err.trim()))
 }
+#[cfg(unix)]
 pub(crate) fn nft_available<R: Runner>(r: &R) -> Result<(), String> {
     checked(r, "nft", &["--version"], 5).map(|_| ())
 }
+/// Windows blocks IPv6 with filters in the service, which needs no tool.
+#[cfg(windows)]
+pub(crate) fn nft_available<R: Runner>(_: &R) -> Result<(), String> { Ok(()) }
 pub(crate) fn clear_confirmation() -> Result<(), String> {
     match fs::remove_file(crate::sys::path(STATUS)) {
         Ok(()) => Ok(()),
@@ -43,6 +49,34 @@ pub(crate) fn clear_confirmation() -> Result<(), String> {
         Err(e) => Err(e.to_string()),
     }
 }
+fn confirm(uuids: &[String]) -> Result<(), String> {
+    let value = uuids.join("\n");
+    if fs::read_to_string(crate::sys::path(STATUS)).as_deref().ok() != Some(value.as_str()) {
+        let temporary = crate::sys::path(&format!("{STATUS}.tmp"));
+        fs::write(&temporary, value).map_err(|e| e.to_string())?;
+        fs::rename(temporary, crate::sys::path(STATUS)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+/// The Windows form of the nftables table: filters in a dynamic firewall
+/// session that drop non-loopback IPv6 and vanish if the service stops.
+#[cfg(windows)]
+pub(crate) fn sync(_: &System, uuids: &[String]) -> Result<(), String> {
+    static GUARD: std::sync::Mutex<Option<crate::sys::wfp::Ipv6Guard>> = std::sync::Mutex::new(None);
+    let mut guard = GUARD.lock().map_err(|_| "IPv6 firewall update lock failed")?;
+    if uuids.is_empty() && crate::openvpn::ipv6_lease() { return Ok(()); }
+    if uuids.is_empty() {
+        if guard.take().is_some() { eprintln!("RustVPN removed its IPv6 firewall block"); }
+        return clear_confirmation();
+    }
+    if guard.is_none() {
+        clear_confirmation()?;
+        *guard = Some(crate::sys::wfp::Ipv6Guard::new()?);
+        eprintln!("RustVPN blocked non-loopback IPv6 for Riseup");
+    }
+    confirm(uuids)
+}
+#[cfg(unix)]
 pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _update = UPDATE.lock().map_err(|_| "IPv6 firewall update lock failed")?;
@@ -55,12 +89,7 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
         eprintln!("RustVPN blocked non-loopback IPv6 for Riseup");
     }
     if blocked {
-        let value = uuids.join("\n");
-        if fs::read_to_string(crate::sys::path(STATUS)).as_deref().ok() != Some(value.as_str()) {
-            let temporary = format!("{STATUS}.tmp");
-            fs::write(&temporary, value).map_err(|e| e.to_string())?;
-            fs::rename(temporary, crate::sys::path(STATUS)).map_err(|e| e.to_string())?;
-        }
+        confirm(uuids)?;
     } else {
         if present {
             checked(r, "nft", &["delete", "table", "ip6", TABLE], 5)?;
