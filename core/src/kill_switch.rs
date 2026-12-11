@@ -44,7 +44,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "bridge ", "masque-prepare", "warp-enroll", "https "]
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https "]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -299,12 +299,6 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     }
     if let Some(args) = message.strip_prefix("openvpn ") {
         return crate::openvpn::start(args);
-    }
-    if message=="bridge-stop"{crate::masque::close_bridge();return Ok(());}
-    if let Some(args)=message.strip_prefix("bridge ") {
-        let fields:Vec<_>=args.split_ascii_whitespace().collect();
-        if let [endpoint,cert,iat]=fields.as_slice(){return crate::masque::open_bridge(endpoint,cert,iat);}
-        return Err("Invalid bridge request".into());
     }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {

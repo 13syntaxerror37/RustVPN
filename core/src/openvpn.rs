@@ -110,15 +110,13 @@ pub fn start(request: &str) -> Result<(), String> {
     let (Some(mode), Some(protocol), Some(remotes), Some(ca), Some(client)) =
         (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
         else { return Err("Incomplete OpenVPN request.".into()); };
-    if fields.next().is_some() || !matches!(protocol, "udp" | "tcp" | "bridge")
+    if fields.next().is_some() || !matches!(protocol, "udp" | "tcp")
         || (mode != "default" && !dns::valid_mode(mode)) {
         return Err("Invalid OpenVPN request.".into());
     }
     let endpoints = remotes.split(',').map(|value| {
         let endpoint = value.parse::<SocketAddrV4>().map_err(|_| "Invalid OpenVPN endpoint")?;
-        let valid = if protocol == "bridge" { *endpoint.ip() == Ipv4Addr::LOCALHOST }
-            else { riseup::public_ipv4(*endpoint.ip()) };
-        if !valid || endpoint.port() == 0 { return Err("Invalid OpenVPN endpoint"); }
+        if !riseup::public_ipv4(*endpoint.ip()) || endpoint.port() == 0 { return Err("Invalid OpenVPN endpoint"); }
         Ok(endpoint)
     }).collect::<Result<Vec<_>, _>>()?;
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
@@ -255,7 +253,6 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     // Removing the adapter also removes any route the client left on it.
     #[cfg(windows)]
     drop(ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")?.take());
-    crate::masque::close_bridge();
     links.and(ipv6::sync(&System, &[]))
 }
 

@@ -139,7 +139,7 @@ else
     fi
 fi
 rm -f -- /etc/mustela-firewall-owner /run/mustela-firewall.sock \
-    /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,bridge} \
+    /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque} \
     /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit" "$policy"
 rm -rf -- /var/lib/mustela /run/mustela-openvpn "$directory"
 systemctl daemon-reload

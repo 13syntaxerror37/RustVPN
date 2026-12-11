@@ -182,7 +182,6 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
 fn stop_tunnels() -> Result<(), String> {
     let wireguard = crate::gota::stop();
     let openvpn = crate::openvpn::stop();
-    crate::masque::close_bridge();
     let masque = crate::masque::stop();
     wireguard.and(openvpn).and(masque)
 }

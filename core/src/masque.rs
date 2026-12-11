@@ -14,8 +14,6 @@ mod native {
         fn mustela_masque_endpoint() -> *mut c_char;
         fn mustela_masque_start(fd: std::ffi::c_int) -> *mut c_char;
         fn mustela_masque_stop();
-        fn mustela_bridge_open(endpoint:*const c_char,cert:*const c_char,iat:*const c_char) -> *mut c_char;
-        fn mustela_bridge_stop();
         fn free(p: *mut c_void);
     }
     unsafe fn take(p: *mut c_char) -> Option<String> {
@@ -24,14 +22,6 @@ mod native {
         free(p.cast());
         Some(value)
     }
-    pub fn bridge(endpoint:&str,cert:&str,iat:&str)->Result<u16,String>{
-        use std::ffi::CString;
-        let arg=|s:&str|CString::new(s).map_err(|_|"Invalid bridge argument");
-        let (ep,cert,iat)=(arg(endpoint)?,arg(cert)?,arg(iat)?);
-        let out=unsafe{take(mustela_bridge_open(ep.as_ptr(),cert.as_ptr(),iat.as_ptr()))}.ok_or("Bridge failed")?;
-        out.parse().map_err(|_|out)
-    }
-    pub fn close_bridge(){unsafe{mustela_bridge_stop()}}
     pub fn endpoint() -> Result<String,String> {
         unsafe { take(mustela_masque_endpoint()) }.ok_or_else(|| "Could not enroll WARP".to_owned())
     }
@@ -44,11 +34,6 @@ mod native {
 #[cfg(all(windows, not(test)))]
 mod native {
     use crate::sys::transport;
-    pub fn bridge(endpoint:&str,cert:&str,iat:&str)->Result<u16,String>{
-        let out=transport::bridge_open(endpoint,cert,iat)?;
-        out.parse().map_err(|_|out)
-    }
-    pub fn close_bridge(){transport::bridge_stop()}
     pub fn endpoint() -> Result<String,String> { transport::masque_endpoint() }
     pub fn start() -> Result<(),String> { transport::masque_start(crate::attempt::source()) }
     pub fn stop() { transport::masque_stop() }
@@ -59,8 +44,6 @@ mod native {
     pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
     pub fn start() -> Result<(),String> { Err(UNAVAILABLE.into()) }
     pub fn stop() {}
-    pub fn bridge(_: &str,_: &str,_: &str)->Result<u16,String>{Err("Live bridge unavailable".into())}
-    pub fn close_bridge(){}
 }
 pub fn active() -> Option<(String,String)> {
     if !crate::sys::interface_exists(DEVICE) { return None; }
@@ -167,16 +150,3 @@ mod windows {
     }
 }
 
-pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
-    let addr=endpoint.parse::<std::net::SocketAddrV4>().map_err(|_|"Invalid bridge endpoint")?;
-    if addr.port()==0 || !crate::riseup::public_ipv4(*addr.ip()) || !matches!(iat,"0"|"1"|"2") || cert.len()>128 {
-        return Err("Invalid bridge parameters".into());
-    }
-    let port=native::bridge(endpoint,cert,iat)?;
-    if let Err(e)=fs::write(crate::sys::path("/run/mustela-bridge"),port.to_string()){native::close_bridge();return Err(e.to_string());}
-    Ok(())
-}
-pub fn close_bridge(){
-    native::close_bridge();
-    let _=fs::remove_file(crate::sys::path("/run/mustela-bridge"));
-}

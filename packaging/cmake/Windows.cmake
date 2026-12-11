@@ -1,9 +1,8 @@
 # Windows build: the Qt desktop app and the service, as on Linux.
 #
 # Windows ships the WireGuard providers (Cloudflare WARP and Proton VPN) on
-# GotaTun with Wintun, WARP MASQUE and Riseup's obfs4 bridge in the Go
-# transport, built as mustela-transport.dll next to the executables, and
-# Riseup on OpenVPN 3 Core with Wintun.
+# GotaTun with Wintun, WARP MASQUE in the Go transport (mustela-transport.dll
+# next to the executables), and Riseup on OpenVPN 3 Core with Wintun.
 #
 # OpenVPN 3 needs Asio, JsonCpp and OpenSSL. The supported setup is vcpkg
 # with the static, dynamic-CRT triplet:

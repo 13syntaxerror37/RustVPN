@@ -130,7 +130,7 @@ int mustelaOpenVpn3Client() {
         if (stopping || config.content.empty()) return 1;
         config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
-        // The local obfs4 bridge uses TCP. Keep that path in userspace.
+        // The ovpn kernel offload is used for UDP only.
         config.dco = udp;
         config.compressionMode = "no";
         config.googleDnsFallback = false;

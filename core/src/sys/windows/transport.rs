@@ -1,11 +1,11 @@
-//! The Go transports (WARP MASQUE and Riseup's obfs4 bridge) on Windows.
+//! The Go WARP MASQUE transport on Windows.
 //!
 //! Linux links the Go code into the executable as a static archive. Go cannot
 //! produce an archive that links with MSVC, so Windows builds it as
 //! mustela-transport.dll and the service loads it from its own directory,
 //! never from PATH. Strings the library returns are freed by the library,
 //! which has its own C runtime.
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, CStr};
 use std::sync::OnceLock;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -17,8 +17,6 @@ struct Library {
     start: unsafe extern "C" fn(c_int) -> *mut c_char,
     cancel: unsafe extern "C" fn(),
     stop: unsafe extern "C" fn(),
-    bridge_open: unsafe extern "C" fn(*const c_char, *const c_char, *const c_char) -> *mut c_char,
-    bridge_stop: unsafe extern "C" fn(),
     free: unsafe extern "C" fn(*mut c_char),
 }
 
@@ -46,8 +44,6 @@ fn load() -> Result<Library, String> {
         start: symbol!("mustela_masque_start"),
         cancel: symbol!("mustela_masque_cancel"),
         stop: symbol!("mustela_masque_stop"),
-        bridge_open: symbol!("mustela_bridge_open"),
-        bridge_stop: symbol!("mustela_bridge_stop"),
         free: symbol!("mustela_transport_free"),
     })
 }
@@ -94,16 +90,4 @@ pub(crate) fn masque_start(source: c_int) -> Result<(), String> {
 
 pub(crate) fn masque_stop() {
     if let Ok(library) = library() { unsafe { (library.stop)() } }
-}
-
-pub(crate) fn bridge_open(endpoint: &str, cert: &str, iat: &str) -> Result<String, String> {
-    let library = library()?;
-    let argument = |text: &str| CString::new(text).map_err(|_| "Invalid bridge argument".to_owned());
-    let (endpoint, cert, iat) = (argument(endpoint)?, argument(cert)?, argument(iat)?);
-    take(library, unsafe { (library.bridge_open)(endpoint.as_ptr(), cert.as_ptr(), iat.as_ptr()) })
-        .ok_or_else(|| "Bridge failed".to_owned())
-}
-
-pub(crate) fn bridge_stop() {
-    if let Ok(library) = library() { unsafe { (library.bridge_stop)() } }
 }

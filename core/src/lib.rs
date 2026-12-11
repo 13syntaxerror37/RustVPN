@@ -316,7 +316,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 ("MASQUE tunnel egress verified.".into(),uuid)
             }
             "riseup" => {
-                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp" | "obfs4") {
+                if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp") {
                     return Err("Choose a supported Riseup region and protocol.".into());
                 }
                 ensure_nm_clear(runner)?;
