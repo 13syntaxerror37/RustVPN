@@ -118,6 +118,10 @@ fn bind_udp(address: &str) -> std::io::Result<UdpSocket> {
     crate::sys::udp::ignore_icmp_errors(&socket)?;
     Ok(socket)
 }
+const WORKERS: usize = 16;
+const QUEUE: usize = 256;
+/// A query that waited longer is dropped: the client has given up or retried.
+const MAX_WAIT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct Selection { upstream: Arc<Upstream>, device: &'static str, generation: u64 }
 pub struct Forwarder {
@@ -168,11 +172,13 @@ impl Forwarder {
         let selection=Arc::new(RwLock::new(None::<Selection>));
         let socket = Arc::new(bind_udp(ADDRESS).map_err(|e| format!("Could not bind DNS UDP: {e}"))?);
         let tcp = TcpListener::bind(ADDRESS).map_err(|e| format!("Could not bind DNS TCP: {e}"))?;
-        let (sender, receiver) = mpsc::sync_channel::<Job>(32);
+        // Each worker blocks on one upstream query, so a page that starts dozens
+        // of lookups at once needs several workers and room to queue the rest.
+        let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
         let receiver = Arc::new(Mutex::new(receiver));
         let stats = Arc::new(Stats::default());
         let last_error=Arc::new(Mutex::new(None::<Instant>));
-        for _ in 0..4 {
+        for _ in 0..WORKERS {
             let last_error=Arc::clone(&last_error);
             let receiver = Arc::clone(&receiver);
             let stats = Arc::clone(&stats);
@@ -181,7 +187,7 @@ impl Forwarder {
                 let job = { receiver.lock().unwrap().recv() };
                 let Ok(job) = job else { break; };
                 stats.queries.fetch_add(1, Ordering::Relaxed);
-                if job.created.elapsed() > Duration::from_secs(1) {
+                if job.created.elapsed() > MAX_WAIT {
                     stats.errors.fetch_add(1, Ordering::Relaxed);
                     job.reject(); continue;
                 }
