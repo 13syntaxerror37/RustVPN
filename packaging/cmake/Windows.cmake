@@ -50,8 +50,7 @@ file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usq
 string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
 set(MUSTELA_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
 
-# Arti and Lyrebird versions for the settings page. Lyrebird is read from
-# transport/go.mod.
+# Arti and Lyrebird versions for the settings page, read from Cargo.lock and transport/go.mod.
 set(COMPONENT_VERSIONS "${CMAKE_CURRENT_BINARY_DIR}/component_versions.h")
 add_custom_command(
     OUTPUT "${COMPONENT_VERSIONS}"
