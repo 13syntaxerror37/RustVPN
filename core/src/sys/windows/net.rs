@@ -213,17 +213,22 @@ pub(crate) fn dns_servers(alias: &str) -> Result<Vec<String>, String> {
     let Some(adapter) = luid(alias) else { return Ok(Vec::new()); };
     let mut guid = GUID::default();
     check(unsafe { ConvertInterfaceLuidToGuid(&adapter, &mut guid) }, "Reading the tunnel adapter GUID")?;
+    let mut servers = family_servers(&guid, false)?;
+    servers.extend(family_servers(&guid, true)?);
+    Ok(servers)
+}
+
+fn family_servers(guid: &GUID, ipv6: bool) -> Result<Vec<String>, String> {
+    let flags = if ipv6 { DNS_SETTING_IPV6 } else { 0 };
+    let mut settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: flags as u64, ..Default::default() };
+    let code = unsafe { GetInterfaceDnsSettings(*guid, &mut settings) };
+    if leaving(code) { return Ok(Vec::new()); }
+    check(code, "Reading tunnel DNS servers")?;
     let mut servers = Vec::new();
-    for flags in [0, DNS_SETTING_IPV6] {
-        let mut settings = DNS_INTERFACE_SETTINGS { Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: flags as u64, ..Default::default() };
-        let code = unsafe { GetInterfaceDnsSettings(guid, &mut settings) };
-        if leaving(code) { return Ok(Vec::new()); }
-        check(code, "Reading tunnel DNS servers")?;
-        if !settings.NameServer.is_null() {
-            servers.extend(super::from_wide(settings.NameServer).split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned));
-        }
-        unsafe { FreeInterfaceDnsSettings(&mut settings) };
+    if !settings.NameServer.is_null() {
+        servers.extend(super::from_wide(settings.NameServer).split([',', ' ']).filter(|name| !name.is_empty()).map(str::to_owned));
     }
+    unsafe { FreeInterfaceDnsSettings(&mut settings) };
     Ok(servers)
 }
 
@@ -234,6 +239,9 @@ pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
     check(unsafe { ConvertInterfaceLuidToGuid(&tunnel, &mut guid) }, "Reading the tunnel adapter GUID")?;
     for ipv6 in [false, true] {
         let list: Vec<String> = servers.iter().filter(|ip| ip.is_ipv6() == ipv6).map(ToString::to_string).collect();
+        // Every change makes the DNS client reread the hosts file, which
+        // stalls all lookups for seconds when it is large: skip no-op changes.
+        if family_servers(&guid, ipv6).is_ok_and(|current| current == list) { continue; }
         let mut names = wide(&list.join(","));
         let settings = DNS_INTERFACE_SETTINGS {
             Version: DNS_INTERFACE_SETTINGS_VERSION1,
