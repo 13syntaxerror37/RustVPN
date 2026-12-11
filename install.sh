@@ -8,14 +8,12 @@ case ${1-} in
 esac
 [ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
 gui_install=false
-is_appimage=false
 binary=build/mustela
 icon=ui/assets/mustela.png
 case ${1-} in
     --appimage)
         [ "$#" -ge 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
         [ "${3-}" != --install-gui ] || gui_install=true
-        is_appimage=true
         binary=$2
         icon=packaging/mustela.png
         ;;
@@ -48,11 +46,18 @@ case ${1-} in
         sh build.sh
         ;;
 esac
+helper=$PWD/packaging/dns-routing-install.sh
 if "$gui_install"; then
     command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
-    pkexec --disable-internal-agent /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" "$PWD/packaging/mustela.service" "$(id -u)"
+    installed_helper=/usr/local/mustela/install-service
+    if [ -x "$installed_helper" ]; then
+        pkexec --disable-internal-agent "$installed_helper" "$binary"
+    else
+        chmod u+x "$helper"
+        pkexec --disable-internal-agent "$helper" "$binary"
+    fi
 else
-    sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/mustela.service "$(id -u)"
+    sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)"
 fi
 shared_binary=/usr/local/mustela/mustela-service
 if [ ! -x "$shared_binary" ]; then
@@ -61,16 +66,18 @@ if [ ! -x "$shared_binary" ]; then
 fi
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
-install -d "$bindir" "$apps" "$icons"
-install -m 0644 "$icon" "$icons/mustela.png"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/mustela"
+[ ! -L "$data" ] || { echo 'Refusing a symbolic link for the Mustela data directory.' >&2; exit 1; }
+install -d "$bindir" "$apps"
+install -d -m 0700 "$data"
+install -m 0644 "$icon" "$data/icon.png"
 # The desktop and service can share executable pages from one root-owned file.
 tmp=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
 entry=$(mktemp "$apps/.mustela.XXXXXXXX")
 trap 'rm -f -- "$tmp/mustela" "$entry"; rmdir -- "$tmp"' EXIT
 ln -s "$shared_binary" "$tmp/mustela"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
-MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT="$is_appimage" awk '
+MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 /^Icon=/ {
     path=ENVIRON["MUSTELA_ICON"]
     if (path ~ /[[:cntrl:]]/) exit 1
@@ -87,7 +94,6 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT
     path=ENVIRON["MUSTELA_EXEC"]
     if (path ~ /[[:cntrl:]]/) exit 1
     printf "Exec="
-    if (ENVIRON["MUSTELA_EXTRACT"] == "true") printf "env APPIMAGE_EXTRACT_AND_RUN=1 "
     printf "%c", 34
     for (i=1;i<=length(path);i++) {
         c=substr(path,i,1)
@@ -103,4 +109,5 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT
 chmod 644 "$entry"
 mv -fT -- "$tmp/mustela" "$bindir/mustela"
 mv -f -- "$entry" "$apps/mustela.desktop"
+rm -f -- "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/mustela.png"
 echo "Installed $bindir/mustela"

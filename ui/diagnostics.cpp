@@ -22,17 +22,24 @@ struct Logger {
 };
 Logger &logger() { static Logger instance; return instance; }
 }
+std::string dataDirectory() {
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    if (!local || !*local) return {};
+    return (std::filesystem::path(local)/L"MustelaVPN").string();
+}
+bool prepareDataDirectory(const std::string &dir) {
+    if (dir.empty()) return false;
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    return !error && std::filesystem::is_directory(dir, error);
+}
 std::string initialize() {
     auto &log = logger();
     std::lock_guard<std::mutex> lock(log.mutex);
     if (log.file) return log.path.string();
-    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
-    if (!local || !*local) return {};
-    const auto dir = std::filesystem::path(local)/L"MustelaVPN";
-    std::error_code error;
-    std::filesystem::create_directories(dir, error);
-    if (error) return {};
-    log.path = dir/L"app.log";
+    const auto data = dataDirectory();
+    if (!prepareDataDirectory(data)) return {};
+    log.path = std::filesystem::path(data)/L"app.log";
     return log.open() ? log.path.string() : std::string();
 }
 void append(const char *level, const std::string &message) {
@@ -102,22 +109,29 @@ void writeAll(int fd, const std::string &line) {
     }
 }
 }
+std::string dataDirectory() {
+    const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+    if (data && *data == '/') return (std::filesystem::path(data)/"mustela").string();
+    if (home && *home == '/') return (std::filesystem::path(home)/".local/share/mustela").string();
+    return {};
+}
+
+bool prepareDataDirectory(const std::string &dir) {
+    if (dir.empty()) return false;
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    struct stat meta {};
+    return !error && !lstat(dir.c_str(), &meta) && S_ISDIR(meta.st_mode) &&
+        meta.st_uid == geteuid() && !chmod(dir.c_str(), 0700);
+}
+
 std::string initialize() {
     auto &log = logger();
     std::lock_guard<std::mutex> lock(log.mutex);
     if (log.fd >= 0) return log.path;
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-    std::filesystem::path base;
-    if (state && *state == '/') base = state;
-    else if (home && *home == '/') base = std::filesystem::path(home)/".local/state";
-    else return {};
-    const auto dir = base/"mustela";
-    std::error_code error;
-    std::filesystem::create_directories(dir, error);
-    struct stat meta {};
-    if (error || lstat(dir.c_str(), &meta) || !S_ISDIR(meta.st_mode) ||
-        meta.st_uid != geteuid() || chmod(dir.c_str(), 0700)) return {};
-    log.path = (dir/"app.log").string();
+    const auto dir = dataDirectory();
+    if (!prepareDataDirectory(dir)) return {};
+    log.path = (std::filesystem::path(dir)/"app.log").string();
     return log.open() ? log.path : std::string();
 }
 void append(const char *level, const std::string &message) {

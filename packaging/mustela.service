@@ -6,8 +6,6 @@ Wants=network-pre.target
 
 [Service]
 StateDirectory=mustela
-Environment=APPIMAGE_EXTRACT_AND_RUN=1 TMPDIR=/tmp
-UnsetEnvironment=TARGET_APPIMAGE
 ExecStartPre=/usr/local/mustela/mustela-service --restore-firewall
 ExecStart=/usr/local/mustela/mustela-service --dns-router
 ExecStopPost=/usr/local/mustela/mustela-service --recover-network

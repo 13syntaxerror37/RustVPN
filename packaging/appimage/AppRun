@@ -9,6 +9,7 @@ case ${1-} in
         trap 'rm -rf -- "$scratch"' EXIT
         if [ "$1" = --update-gui ]; then
             tag=${2-}
+            case $tag in *[!v0-9.]*|'') echo 'Invalid Mustela VPN release tag.' >&2; exit 1;; esac
             printf '%s\n' "$tag" | grep -Eq '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$' ||
                 { echo 'Invalid Mustela VPN release tag.' >&2; exit 1; }
             repo=$(cat "$APPDIR/usr/share/mustela/release-repository.txt")
@@ -40,6 +41,7 @@ case ${1-} in
         ;;
     --uninstall)
         shift
+        export MUSTELA_UNINSTALL_IMAGE="${APPIMAGE:-}"
         exec /bin/bash "$APPDIR/usr/share/mustela/uninstall.sh" "$@"
         ;;
 esac
