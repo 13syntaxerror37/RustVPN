@@ -227,6 +227,10 @@ pub fn serve() -> Result<(),String> {
     #[cfg(windows)]
     crate::sys::secure_state_dirs()?;
     let r=System;
+    // Windows: a leftover from a crash must not keep the service from starting.
+    #[cfg(windows)]
+    if let Err(error) = recover_network() { eprintln!("RustVPN network recovery at startup: {error}"); }
+    #[cfg(unix)]
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
     let firewall=kill_switch::start(&STOP)?;

@@ -38,7 +38,7 @@ Name: "{autoprograms}\RustVPN"; Filename: "{app}\rustvpn.exe"
 ; Register the service and authorize the user running Setup, as install.sh
 ; does on Linux. To authorize another account later, run as administrator:
 ;   "C:\Program Files\RustVPN\rustvpn-service.exe" --install-service <DOMAIN\user>
-Filename: "{app}\rustvpn-service.exe"; Parameters: "--install-service ""{username}"""; Flags: runhidden waituntilterminated; StatusMsg: "Installing the RustVPN service..."
+; The service is registered from [Code] (CurStepChanged) so a failure is shown.
 Filename: "{app}\rustvpn.exe"; Description: "Start RustVPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
@@ -50,6 +50,28 @@ Filename: "{app}\rustvpn-service.exe"; Parameters: "--uninstall-service"; Flags:
 Type: filesandordirs; Name: "{commonappdata}\RustVPN"
 
 [Code]
+// Register and start the service for the user running Setup, and show the
+// reason when that fails instead of leaving the app without its service.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Details: AnsiString;
+  Service: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  Service := ExpandConstant('{app}\rustvpn-service.exe');
+  WizardForm.StatusLabel.Caption := 'Installing the RustVPN service...';
+  if not Exec(Service, '--install-service "' + GetUserNameString + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  if ResultCode <> 0 then begin
+    Details := '';
+    LoadStringFromFile(ExpandConstant('{commonappdata}\RustVPN\service.log'), Details);
+    SuppressibleMsgBox('The RustVPN service could not be installed (code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
+      String(Details) + #13#10 + 'To retry, run this as administrator:' + #13#10 +
+      '"' + Service + '" --install-service "' + GetUserNameString + '"', mbError, MB_OK, IDOK);
+  end;
+end;
+
 // Stop the running service so its executable can be replaced on upgrade.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

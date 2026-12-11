@@ -3,24 +3,27 @@
 //! Each request is one pipe message and each reply is one message. The
 //! service identifies the caller by impersonating it and reading its token's
 //! user SID, the Windows counterpart of SO_PEERCRED. The desktop only talks
-//! to a pipe whose server process runs as LocalSystem, so another process
-//! cannot squat the name to collect requests.
+//! to a pipe owned by LocalSystem, so another process cannot squat the name
+//! to collect requests: only SYSTEM (or an administrator, who could replace
+//! the service anyway) can create a pipe with that owner. The server process
+//! token itself cannot be opened by a standard user, so it is not checked.
 use super::{token_sid, Handle};
 use std::ffi::c_int;
 use std::io;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::{RevertToSelf, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY};
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT};
+use windows_sys::Win32::Security::{RevertToSelf, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
-    PROCESS_QUERY_LIMITED_INFORMATION};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 const NAME: &str = r"\\.\pipe\RustVPN.service";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
-// SYSTEM has full access. Signed-in users may connect, read and write.
-const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;AU)";
+// Owned by SYSTEM, which has full access. Signed-in users may connect, read and write.
+const PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;AU)";
 
 fn wide() -> Vec<u16> { super::net::wide(NAME) }
 
@@ -77,8 +80,7 @@ impl Client {
             if last_error() != ERROR_PIPE_BUSY || Instant::now() >= deadline { return Err(error()); }
             unsafe { WaitNamedPipeW(name.as_ptr(), 200) };
         };
-        let mut server = 0;
-        let trusted = unsafe { GetNamedPipeServerProcessId(pipe.0, &mut server) } != 0 && process_sid(server).as_deref() == Some(LOCAL_SYSTEM);
+        let trusted = owner_sid(pipe.0).as_deref() == Some(LOCAL_SYSTEM);
         if !trusted { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The RustVPN pipe is not served by the RustVPN service.")); }
         let mode = PIPE_READMODE_MESSAGE;
         if unsafe { SetNamedPipeHandleState(pipe.0, &mode, std::ptr::null(), std::ptr::null()) } == 0 { return Err(error()); }
@@ -104,13 +106,21 @@ impl Client {
     }
 }
 
-fn process_sid(pid: u32) -> Option<String> {
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() { return None; }
-    let process = Handle(process);
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 { return None; }
-    token_sid(Handle(token).0)
+/// The owner of a kernel object, as a SID string.
+fn owner_sid(object: HANDLE) -> Option<String> {
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    if unsafe { GetSecurityInfo(object, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner,
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor) } != 0 { return None; }
+    let descriptor = Descriptor(descriptor);
+    let mut text = std::ptr::null_mut();
+    let sid = (unsafe { ConvertSidToStringSidW(owner, &mut text) } != 0).then(|| {
+        let sid = super::from_wide(text);
+        unsafe { LocalFree(text.cast()) };
+        sid
+    });
+    drop(descriptor);
+    sid
 }
 
 struct Descriptor(PSECURITY_DESCRIPTOR);

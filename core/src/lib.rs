@@ -281,6 +281,7 @@ fn is_timeout(error: &str) -> bool {
 
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
+        if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
         if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
         if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
         let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
@@ -304,7 +305,6 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
         if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
-        if cfg!(windows) && provider == "riseup" { return Err(openvpn::UNSUPPORTED.into()); }
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
@@ -486,7 +486,12 @@ pub extern "C" fn rustvpn_headless() -> i32 {
             _ => Err("Invalid internal application mode".into()),
         })();
         match result { Ok(message) => { if !message.is_empty() { println!("{message}"); } 0 },
-            Err(message) => { eprintln!("{message}"); 1 } }
+            Err(message) => {
+                // The Windows build has no console, so keep setup errors where the installer can show them.
+                #[cfg(windows)]
+                sys::service::log(&format!("{}: {message}", args.join(" ")));
+                eprintln!("{message}"); 1
+            } }
     });
     result.unwrap_or(1)
 }

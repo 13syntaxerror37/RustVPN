@@ -266,8 +266,8 @@ public:
             if (why==QSystemTrayIcon::Trigger) { if(isVisible()) hide(); else {showNormal(); raise(); activateWindow(); poll();} }
         });
         if (!smoke && QSystemTrayIcon::isSystemTrayAvailable()) tray->show();
-        selectedProvider=settings.value(QStringLiteral("provider"),QStringLiteral("riseup")).toString();
-        if (!vpnCards.contains(selectedProvider)) selectedProvider=QStringLiteral("riseup");
+        selectedProvider=settings.value(QStringLiteral("provider"),defaultProvider()).toString();
+        if (!vpnCards.contains(selectedProvider) || vpnCards.value(selectedProvider)->isHidden()) selectedProvider=defaultProvider();
         selectProvider(selectedProvider);
         autoConnectPending=!smoke && settings.value(QStringLiteral("autoConnect"),false).toBool();
         jobs.setMaxThreadCount(2);
@@ -501,6 +501,10 @@ private:
             {QStringLiteral("Closed Source"),QStringLiteral("Minimal Logs")});
         add(QStringLiteral("proton"),QStringLiteral("Proton VPN"),brand("proton"),
             {QStringLiteral("Open Source"),QStringLiteral("No Logs")});
+#ifdef _WIN32
+        // Riseup needs the OpenVPN 3 client, which is not built for Windows yet.
+        vpnCards.value(QStringLiteral("riseup"))->hide();
+#endif
         vpnOptions=new QStackedWidget;
         auto *riseupOptions=new QWidget;
         auto *rows=settingsLayout(riseupOptions);
@@ -537,6 +541,12 @@ private:
         warpProtocol=addOption(QStringLiteral("VPN protocol"));
         warpProtocol->addItems({QStringLiteral("WireGuard"),QStringLiteral("MASQUE")});
         warpProtocol->setCurrentIndex(settings.value(QStringLiteral("warpMasque"),false).toBool()?1:0);
+#ifdef _WIN32
+        // MASQUE is not available on Windows yet.
+        warpProtocol->setCurrentIndex(0);
+        warpProtocol->setEnabled(false);
+        warpProtocol->setToolTip(QStringLiteral("MASQUE is not available on Windows yet."));
+#endif
         connect(warpProtocol,&QComboBox::currentIndexChanged,this,[this](int index){
             settings.setValue(QStringLiteral("warpMasque"),index==1); render();
         });
@@ -736,6 +746,13 @@ private:
     bool usingMasque() const {return selectedProvider==QStringLiteral("warp") && warpProtocol->currentIndex()==1;}
     QComboBox *warpProtocol=nullptr;
     bool usingWireGuard() const { return selectedProvider!=QStringLiteral("riseup"); }
+    static QString defaultProvider() {
+#ifdef _WIN32
+        return QStringLiteral("warp");
+#else
+        return QStringLiteral("riseup");
+#endif
+    }
     QString providerTitle() const { return vpnCards.value(selectedProvider)->choice->accessibleName(); }
     void selectProvider(const QString &id) {
         auto *card=vpnCards.value(id);

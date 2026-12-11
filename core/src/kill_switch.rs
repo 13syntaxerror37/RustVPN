@@ -49,7 +49,13 @@ fn exchange(message: &str, fetch_profile: bool) -> Result<String, String> {
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
     }
-    let mut stream = ipc::Client::connect().map_err(|e| format!("RustVPN firewall service is unavailable: {e}"))?;
+    let mut stream = ipc::Client::connect().map_err(|e| {
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+            return "The RustVPN service is not running. Reinstall RustVPN, or start the \"RustVPN Service\" in Services. \
+                Details are in C:\\ProgramData\\RustVPN\\service.log.".to_string();
+        }
+        format!("RustVPN firewall service is unavailable: {e}")
+    })?;
     let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };

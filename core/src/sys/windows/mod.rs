@@ -29,7 +29,7 @@ impl Drop for Handle {
     fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseHandle(self.0) }; } }
 }
 
-fn from_wide(text: *const u16) -> String {
+pub(crate) fn from_wide(text: *const u16) -> String {
     let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
     String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) })
 }

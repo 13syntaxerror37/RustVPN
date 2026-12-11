@@ -136,6 +136,16 @@ unsafe extern "system" fn handler(control: u32, _: u32, _: *mut core::ffi::c_voi
 
 /// Services have no console. Send the service's diagnostics, which Linux
 /// leaves to the journal, to %ProgramData%\RustVPN\service.log instead.
+/// Appends a timestamped line to service.log.
+pub(crate) fn log(message: &str) {
+    use std::io::Write;
+    if super::secure_state_dirs().is_err() { return; }
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(super::state_dir().join("service.log")) {
+        let _ = writeln!(file, "{} {message}", crate::warp::format_utc(seconds));
+    }
+}
+
 fn redirect_stderr() {
     use std::os::windows::io::IntoRawHandle;
     use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
@@ -155,7 +165,9 @@ unsafe extern "system" fn service_main(_: u32, _: *mut windows_sys::core::PWSTR)
     if handle.is_null() { return; }
     STATUS_HANDLE.store(handle, std::sync::atomic::Ordering::Release);
     report(SERVICE_RUNNING, 0);
+    log("service started");
     let result = CONTROL.get().map(|control| (control.run)()).unwrap_or(Err("Service not configured".into()));
+    match &result { Ok(()) => log("service stopped"), Err(error) => log(&format!("service stopped: {error}")) }
     report(SERVICE_STOPPED, if result.is_ok() { 0 } else { 1 });
     if let Ok(mut slot) = RESULT.lock() { *slot = Some(result); }
 }

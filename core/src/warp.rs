@@ -22,7 +22,7 @@ fn utc_timestamp<R: Runner>(_: &R) -> Result<String, String> {
     Ok(format_utc(seconds))
 }
 #[cfg(any(windows, test))]
-fn format_utc(seconds: i64) -> String {
+pub(crate) fn format_utc(seconds: i64) -> String {
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     let z = days + 719_468;
