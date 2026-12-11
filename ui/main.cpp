@@ -1090,6 +1090,14 @@ int rustvpnOpenVpn3Client();
 #endif
 int main(int argc,char **argv) {
     if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return rustvpnOpenVpn3Client();
+    // Diagnostics and CI: run one controller request as this user and print its JSON reply.
+    if(argc>2 && argc<6 && !std::strcmp(argv[1],"--request")) {
+        char *raw=rustvpn_request(argv[2],argc>3?argv[3]:"",argc>4?argv[4]:"");
+        const bool ok=raw && QJsonDocument::fromJson(QByteArray(raw)).object().value(QStringLiteral("ok")).toBool();
+        std::fputs(raw?raw:"null",stdout); std::fputs("\n",stdout); std::fflush(stdout);
+        rustvpn_free(raw);
+        return ok?0:1;
+    }
     if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network")
         || !std::strcmp(argv[1],"--install-service") || !std::strcmp(argv[1],"--uninstall-service"))) return rustvpn_headless();
 #ifndef _WIN32
