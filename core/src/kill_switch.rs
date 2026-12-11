@@ -210,18 +210,18 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(update: bool, enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
-    if !offline_armed() {
-        return enroll(if update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Normal });
-    }
+pub(crate) fn with_control_https<T>(update: bool, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+    if !offline_armed() { return request(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    // GitHub updates use the scoped direct HTTPS exception even if provider
+    // setup uses Tor. Connected requests follow the ordinary VPN route.
+    let route = if !update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
     crate::attempt::scoped(-1, || idle(&System, route))?;
-    let result = enroll(route);
+    let result = request(route);
     // Restore the original block even when the desktop cancels the request.
     crate::attempt::scoped(-1, || idle(&System, SetupRoute::Normal))?;
     result

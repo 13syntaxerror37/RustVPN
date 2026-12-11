@@ -15,6 +15,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEnterEvent>
 #include <QEventLoop>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -445,13 +446,24 @@ public:
         name->style()->unpolish(name);
         name->style()->polish(name);
         name->update();
+        update();
     }
 protected:
+    void enterEvent(QEnterEvent *event) override {
+        QWidget::enterEvent(event);
+        update();
+    }
+    void leaveEvent(QEvent *event) override {
+        QWidget::leaveEvent(event);
+        update();
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         const bool selected=choice->isChecked();
-        painter.setPen(QPen(selected?accent:border,1));
+        const auto outline=selected?accent:border;
+        const bool highlight=choice->isEnabled() && underMouse();
+        painter.setPen(QPen(highlight?outline.lighter(135):outline,1));
         painter.setBrush(palette().color(selected?QPalette::AlternateBase:QPalette::Base));
         painter.drawRoundedRect(QRectF(rect()).adjusted(.5,.5,-.5,-.5),12,12);
     }
@@ -706,12 +718,20 @@ public:
         // The paint path must provide an outline even for an unselected DNS card.
         dnsChoices.value(QStringLiteral("quad9"))->choice->setChecked(true);
         for (const auto &id : {QStringLiteral("quad9"),QStringLiteral("adguard"),QStringLiteral("default")}) {
-            auto *button=dnsChoices.value(id)->choice;
-            if (button->isChecked()) continue;
-            const auto outline=button->parentWidget()->grab().toImage();
+            auto *card=dnsChoices.value(id);
+            if (card->choice->isChecked()) continue;
+            card->setAttribute(Qt::WA_UnderMouse,false);
+            const auto outline=card->grab().toImage();
             if (outline.isNull()) return false;
             const auto x=outline.width()/2;
-            if (outline.pixelColor(x,0)==outline.pixelColor(x,qRound(outline.devicePixelRatio()))) return false;
+            const auto border=outline.pixelColor(x,0);
+            if (border==outline.pixelColor(x,qRound(outline.devicePixelRatio()))) return false;
+            card->setAttribute(Qt::WA_UnderMouse,true);
+            if (card->grab().toImage().pixelColor(x,0)==border) return false;
+            card->choice->setEnabled(false);
+            if (card->grab().toImage().pixelColor(x,0)!=border) return false;
+            card->choice->setEnabled(true);
+            card->setAttribute(Qt::WA_UnderMouse,false);
         }
         qInfo()<<"Fixed-window page layout smoke passed"; return true;
     }
@@ -1138,7 +1158,7 @@ private:
             run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
         });
         torSetup=addToggle(QStringLiteral("Use Tor in app"),
-            QStringLiteral("Use Tor for updates and for provider setup while the kill switch blocks traffic. When off, those requests use direct HTTPS."),true);
+            QStringLiteral("Use Tor for provider setup while the kill switch blocks traffic. Updates use the VPN when connected or a scoped HTTPS exception when blocked."),true);
         connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
             torSetup->setChecked(!enabled);
             run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});

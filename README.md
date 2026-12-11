@@ -69,7 +69,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 On Linux, **Check for updates** can verify and download a new AppImage to a location you choose. Automatic checks are on by default. You can also update through your package manager. Opening the new AppImage asks for approval to update the matching system service.
 
-With **Use Tor in app** enabled, the service checks and downloads updates through Tor, including when the kill switch blocks ordinary internet traffic. Initial service setup needs an internet connection. If upgrading from a service older than v0.9.17 with the kill switch on, connect the VPN in the old app before opening the new AppImage.
+Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception. Initial service setup needs an internet connection. If upgrading from a service older than v0.9.17 with the kill switch on, connect the VPN in the old app before opening the new AppImage.
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
@@ -87,7 +87,7 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 ## DNS and traffic protection
 
 - **Quad9** with DoH3 and encrypted fallbacks is the default for new installations. **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
-- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, Riseup directory and certificate requests, and app update checks use embedded Arti by default. With **Use Tor in app** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint.
+- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration and Riseup directory and certificate requests use embedded Arti by default. With **Use Tor in app** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
 ## Troubleshooting

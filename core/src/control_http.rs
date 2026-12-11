@@ -180,12 +180,8 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
                 let request = Request::get(format!("/{path}")).header(header::HOST, host)
                     .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
                     .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-                let (response, _driver) = if matches!(route, SetupRoute::Tor) {
-                    exchange(crate::tor_setup::connect(host).await?, host, request).await?
-                } else {
-                    let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await?;
-                    exchange(stream, host, request).await?
-                };
+                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await?;
+                let (response, _driver) = exchange(stream, host, request).await?;
                 if response.status().is_redirection() {
                     url = response.headers().get(header::LOCATION)
                         .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();
