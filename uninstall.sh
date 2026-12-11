@@ -83,7 +83,7 @@ fi
 if [[ -e $directory ]]; then
     [[ -d $directory ]] || die "Expected a directory: $directory"
     unexpected=$(find "$directory" -mindepth 1 -maxdepth 1 \
-        ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service \
+        ! -name mustela-service ! -name MustelaVPN.AppImage ! -name app ! -name install-service ! -name lib \
         ! -name '.mustela-service.*' -print -quit)
     [[ -z $unexpected ]] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
@@ -146,7 +146,11 @@ systemctl daemon-reload
 SYSTEM_CLEANUP
 fi
 
-if [[ -L $launcher && $(readlink -- "$launcher") == "$binary" ]]; then rm -- "$launcher"; fi
+if [[ -L $launcher ]]; then
+    case $(readlink -- "$launcher") in
+        "$binary"|"$data/mustela/desktop/launch") rm -- "$launcher";;
+    esac
+fi
 rm -rf -- "${user_paths[@]}"
 rmdir -- "$config/Mustela VPN" "$data/Mustela VPN" 2>/dev/null || :
 if [[ -n $download ]]; then rm -- "$download"; fi

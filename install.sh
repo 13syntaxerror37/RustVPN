@@ -8,13 +8,17 @@ case ${1-} in
 esac
 [ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
 gui_install=false
-binary=build/mustela
+binary=build/mustela-service
+desktop=build/mustela
+switch=keep
 icon=ui/assets/mustela.png
 case ${1-} in
     --appimage)
-        [ "$#" -ge 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
-        [ "${3-}" != --install-gui ] || gui_install=true
-        binary=$2
+        [ "$#" = 5 ] && [ -f "$2" ] && [ -f "$4" ] || { echo 'Missing AppImage or service package.' >&2; exit 1; }
+        [ "$3" != --install-gui ] || gui_install=true
+        desktop=$2
+        binary=$4
+        [ "$5" != --disconnect ] || switch=disconnect
         icon=packaging/mustela.png
         ;;
     *)
@@ -46,31 +50,44 @@ case ${1-} in
         sh build.sh
         ;;
 esac
-helper=$PWD/packaging/dns-routing-install.sh
-if "$gui_install"; then
-    command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
-    chmod u+x "$helper"
-    pkexec --disable-internal-agent "$helper" "$binary"
-else
-    sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)"
-fi
-shared_binary=/usr/local/mustela/mustela-service
-if [ ! -x "$shared_binary" ]; then
-    printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
-    exit 1
-fi
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 data="${XDG_DATA_HOME:-$HOME/.local/share}/mustela"
 [ ! -L "$data" ] || { echo 'Refusing a symbolic link for the Mustela data directory.' >&2; exit 1; }
 install -d "$bindir" "$apps"
 install -d -m 0700 "$data"
-install -m 0644 "$icon" "$data/icon.png"
-# The desktop and service can share executable pages from one root-owned file.
-tmp=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
+tmp=$(mktemp -d "$data/.install.XXXXXXXX")
 entry=$(mktemp "$apps/.mustela.XXXXXXXX")
-trap 'rm -f -- "$tmp/mustela" "$entry"; rmdir -- "$tmp"' EXIT
-ln -s "$shared_binary" "$tmp/mustela"
+trap 'rm -f -- "$entry"; rm -rf -- "$tmp"' EXIT
+mkdir "$tmp/desktop"
+if [ "${1-}" = --appimage ]; then
+    install -m 0755 "$desktop" "$tmp/desktop/MustelaVPN.AppImage"
+    (cd "$tmp/desktop" && env -u APPIMAGE -u APPDIR -u TARGET_APPIMAGE -u APPIMAGE_EXTRACT_AND_RUN \
+        ./MustelaVPN.AppImage --appimage-extract >/dev/null)
+    mv -- "$tmp/desktop/squashfs-root" "$tmp/desktop/app"
+    install -m 0755 packaging/launch-installed "$tmp/desktop/launch"
+else
+    install -m 0755 "$desktop" "$tmp/desktop/launch"
+fi
+install -m 0644 "$icon" "$data/icon.png"
+helper=$PWD/packaging/dns-routing-install.sh
+if "$gui_install"; then
+    command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
+    chmod u+x "$helper"
+    pkexec --disable-internal-agent "$helper" "$binary" "$switch"
+else
+    sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)" "$switch"
+fi
+if [ -e "$data/desktop" ]; then mv -T -- "$data/desktop" "$tmp/previous-desktop"; fi
+if ! mv -T -- "$tmp/desktop" "$data/desktop"; then
+    if [ -e "$tmp/previous-desktop" ]; then mv -T -- "$tmp/previous-desktop" "$data/desktop"; fi
+    exit 1
+fi
+# Stage the launcher beside the destination, which can be on a different filesystem.
+launcher=$(mktemp "$bindir/.mustela.XXXXXXXX")
+trap 'rm -f -- "$entry" "$launcher"; rm -rf -- "$tmp"' EXIT
+rm -- "$launcher"
+ln -s "$data/desktop/launch" "$launcher"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
 MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 /^Icon=/ {
@@ -102,7 +119,7 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 }
 {print}' packaging/mustela.desktop > "$entry"
 chmod 644 "$entry"
-mv -fT -- "$tmp/mustela" "$bindir/mustela"
+mv -fT -- "$launcher" "$bindir/mustela"
 mv -f -- "$entry" "$apps/mustela.desktop"
 rm -f -- "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/mustela.png"
 echo "Installed $bindir/mustela"

@@ -78,8 +78,11 @@
 extern "C" {
 char *mustela_request(const char *, const char *, const char *);
 void mustela_free(char *);
-int mustela_headless();
 }
+#ifdef _WIN32
+extern "C" int mustela_headless();
+int mustelaOpenVpn3Client();
+#endif
 static QJsonObject invoke(const QString &action, const QString &a = {}, const QString &b = {}) {
     const auto aa=action.toUtf8(), ba=a.toUtf8(), ca=b.toUtf8();
     char *raw=mustela_request(aa.constData(),ba.constData(),ca.constData());
@@ -146,7 +149,10 @@ static bool prompt(QWidget *parent,const QString &title,const QString &body,
     return dialog.exec()==QDialog::Accepted;
 }
 
-static const QString installedLauncher=QStringLiteral("/usr/local/mustela/mustela-service");
+static const QString installedService=QStringLiteral("/usr/local/mustela/mustela-service");
+static QString installedLauncher() {
+    return QDir(QString::fromStdString(diagnostics::dataDirectory())).filePath(QStringLiteral("desktop/launch"));
+}
 
 static QString appImage() {
     return qEnvironmentVariable("MUSTELA_APPIMAGE",qEnvironmentVariable("APPIMAGE"));
@@ -154,7 +160,7 @@ static QString appImage() {
 
 static QProcessEnvironment hostEnvironment() {
     auto environment=QProcessEnvironment::systemEnvironment();
-    for (const auto *name : {"LD_LIBRARY_PATH","LD_PRELOAD","QT_PLUGIN_PATH","APPIMAGE","APPDIR","TARGET_APPIMAGE","MUSTELA_APPIMAGE","APPIMAGE_EXTRACT_AND_RUN"}) {
+    for (const auto *name : {"LD_LIBRARY_PATH","LD_PRELOAD","QT_PLUGIN_PATH","APPIMAGE","APPDIR","TARGET_APPIMAGE","MUSTELA_APPIMAGE","APPIMAGE_EXTRACT_AND_RUN","OWD","ARGV0"}) {
         environment.remove(QLatin1String(name));
     }
     return environment;
@@ -162,8 +168,12 @@ static QProcessEnvironment hostEnvironment() {
 
 static bool startInstalledImage() {
     QProcess launch;
-    launch.setProgram(installedLauncher);
+    launch.setProgram(installedLauncher());
     launch.setProcessEnvironment(hostEnvironment());
+    launch.setWorkingDirectory(QDir::homePath());
+    launch.setStandardInputFile(QProcess::nullDevice());
+    launch.setStandardOutputFile(QProcess::nullDevice());
+    launch.setStandardErrorFile(QProcess::nullDevice());
     return launch.startDetached();
 }
 
@@ -798,7 +808,7 @@ private:
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
         if (!enabled) return !QFileInfo::exists(path) || QFile::remove(path);
-        const auto executable=appImage().isEmpty()?QCoreApplication::applicationFilePath():installedLauncher;
+        const auto executable=appImage().isEmpty()?QCoreApplication::applicationFilePath():installedLauncher();
         if (executable.contains(QLatin1Char('\n')) || executable.contains(QLatin1Char('\r')) ||
             !QDir().mkpath(QFileInfo(path).absolutePath())) return false;
         QString quoted;
@@ -1476,8 +1486,9 @@ private:
         requestVpn(down);
     }
 };
-int mustelaOpenVpn3Client();
 int main(int argc,char **argv) {
+#ifdef _WIN32
+    // Windows ships one executable; the service runs it as mustela-service.exe.
     if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return mustelaOpenVpn3Client();
     // Diagnostics and CI: run one controller request as this user and print its JSON reply.
     if(argc>2 && argc<6 && !std::strcmp(argv[1],"--request")) {
@@ -1489,7 +1500,7 @@ int main(int argc,char **argv) {
     }
     if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network")
         || !std::strcmp(argv[1],"--install-service") || !std::strcmp(argv[1],"--uninstall-service"))) return mustela_headless();
-#ifndef _WIN32
+#else
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
 #endif
     QApplication app(argc,argv);
@@ -1529,13 +1540,20 @@ int main(int argc,char **argv) {
     }
     const auto settingsPath=location+QStringLiteral("/settings.ini");
     const auto image=qEnvironmentVariable("APPIMAGE");
-    if (!smoke && !image.isEmpty() && QFileInfo(image).canonicalFilePath()!=QFileInfo(installedLauncher).canonicalFilePath()) {
-        const bool upgrade=QFileInfo::exists(installedLauncher);
-        const auto action=upgrade?QStringLiteral("Update Mustela VPN and restart its system service."):
-            QStringLiteral("Install Mustela VPN and its system service, which manages the VPN connection, DNS, and kill switch. Your desktop will ask for administrator approval.");
+    if (!smoke && !image.isEmpty()) {
+        QFile serviceVersion(QStringLiteral("/run/mustela-dns-version"));
+        if (QFileInfo::exists(installedLauncher()) && serviceVersion.open(QIODevice::ReadOnly) &&
+                serviceVersion.read(32).trimmed()==MUSTELA_VERSION &&
+                QSettings(settingsPath,QSettings::IniFormat).value(QStringLiteral("installedAppVersion")).toString()==QStringLiteral(MUSTELA_VERSION)) {
+            lock.unlock();
+            return startInstalledImage()?0:1;
+        }
+        const bool upgrade=QFileInfo::exists(installedService);
+        const auto detail=upgrade?QStringLiteral("Install this version and restart the Mustela VPN service. Any active Mustela VPN connection will disconnect."):
+            QStringLiteral("Install Mustela VPN and download the separate system service for connections, DNS, and the kill switch.");
         if (!prompt(nullptr,upgrade?QStringLiteral("Update Mustela VPN"):QStringLiteral("Install Mustela VPN"),
-                    action,upgrade?QStringLiteral("Update"):QStringLiteral("Install"))) return 0;
-        if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui")})) return 1;
+                    detail,upgrade?QStringLiteral("Update"):QStringLiteral("Install"))) return 0;
+        if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")})) return 1;
         lock.unlock();
         return startInstalledImage()?0:1;
     }
@@ -1576,6 +1594,10 @@ int main(int argc,char **argv) {
     }
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
     qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<QCoreApplication::applicationPid()<<"log:"<<QString::fromStdString(path);
+    if (!smoke && !qEnvironmentVariable("MUSTELA_APPIMAGE").isEmpty()) {
+        QSettings installed(settingsPath,QSettings::IniFormat);
+        installed.setValue(QStringLiteral("installedAppVersion"),QStringLiteral(MUSTELA_VERSION));
+    }
     Window window(QString::fromStdString(path),settingsPath,smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});
