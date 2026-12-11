@@ -1883,7 +1883,7 @@ int main(int argc,char **argv) {
     if (argc==4 && !std::strcmp(argv[1],"--stage-service")) {
         QFile version(QStringLiteral("/run/mustela-dns-version"));
         if (!version.open(QIODevice::ReadOnly) ||
-            QVersionNumber::fromString(QString::fromLatin1(version.read(32).trimmed()))<QVersionNumber(0,9,17)) return 2;
+            QVersionNumber::fromString(QString::fromLatin1(version.read(32).trimmed()))<QVersionNumber(0,9,18)) return 2;
         const auto reply=invoke(QStringLiteral("download_update"),QString::fromLocal8Bit(argv[2]),QStringLiteral("service"));
         const auto source=reply.value(QStringLiteral("path")).toString();
         if (reply.value(QStringLiteral("ok")).toBool() && !source.isEmpty() &&

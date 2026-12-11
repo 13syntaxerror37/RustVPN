@@ -20,8 +20,8 @@
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v0.9.17-x86_64.AppImage
-./MustelaVPN-v0.9.17-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.18-x86_64.AppImage
+./MustelaVPN-v0.9.18-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
@@ -69,7 +69,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 On Linux, **Check for updates** can verify and download a new AppImage to a location you choose. Automatic checks are on by default. You can also update through your package manager. Opening the new AppImage asks for approval to update the matching system service.
 
-Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception. Initial service setup needs an internet connection. If upgrading from a service older than v0.9.17 with the kill switch on, connect the VPN in the old app before opening the new AppImage.
+Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception. Initial service setup needs an internet connection. If upgrading from a service older than v0.9.18 with the kill switch on, connect the VPN in the old app before opening the new AppImage.
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
