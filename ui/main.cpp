@@ -657,6 +657,10 @@ public:
         intent=Intent::Connect;
         render();
         if (power->property("phase").toString()!=QStringLiteral("connecting")) return false;
+        for (int index=1;index<pages->count();++index) {
+            auto *effect=qobject_cast<QGraphicsOpacityEffect *>(pages->widget(index)->graphicsEffect());
+            if (!effect || !effect->isEnabled() || effect->opacity()>=1.0) return false;
+        }
         operationBusy=true;
         render();
         if (!power->isEnabled() || power->accessibleName()!=QStringLiteral("Cancel connection")) return false;
@@ -667,6 +671,9 @@ public:
         operationBusy=false;
         intent=Intent::None;
         render();
+        for (int index=1;index<pages->count();++index) {
+            if (pages->widget(index)->graphicsEffect()->isEnabled()) return false;
+        }
         // Exercise each fixed-size page, including encrypted DNS options and the error banner.
         for(bool warning : {false,true}) {
             noticeText->setText(QStringLiteral("A connection error appears here. Full details are available in the log."));
@@ -1019,6 +1026,39 @@ private:
         const auto height=row->isHidden()?0:row->height();
         if (visible && row->isHidden()) {row->setMaximumHeight(0);row->show();}
         if (height || visible) animateTo(*motion,height,visible?row->sizeHint().height():0);
+    }
+    void fadeSettings(bool dimmed) {
+        for (int index=1;index<pages->count();++index) {
+            auto *page=pages->widget(index);
+            auto *effect=qobject_cast<QGraphicsOpacityEffect *>(page->graphicsEffect());
+            if (!effect && !dimmed) continue;
+            if (!effect) {
+                effect=new QGraphicsOpacityEffect(page);
+                effect->setOpacity(1.0);
+                page->setGraphicsEffect(effect);
+                auto *motion=new QVariantAnimation(effect);
+                motion->setDuration(155);
+                motion->setEasingCurve(QEasingCurve::OutCubic);
+                connect(motion,&QVariantAnimation::valueChanged,effect,[effect](const QVariant &value) {
+                    effect->setOpacity(value.toReal());
+                });
+                connect(motion,&QVariantAnimation::finished,effect,[effect] {
+                    effect->setEnabled(effect->opacity()<1.0);
+                });
+            }
+            if (effect->property("dimmed").toBool()==dimmed) continue;
+            effect->setProperty("dimmed",dimmed);
+            const qreal opacity=dimmed?0.55:1.0;
+            auto *motion=effect->findChild<QVariantAnimation *>();
+            if (page->isVisible() && animateUi()) {
+                effect->setEnabled(true);
+                animateTo(*motion,effect->opacity(),opacity);
+            } else {
+                motion->stop();
+                effect->setOpacity(opacity);
+                effect->setEnabled(dimmed);
+            }
+        }
     }
     void renderDuration() {
         if (!durationLabel || !connectedClock.isValid()) return;
@@ -1424,6 +1464,8 @@ private:
         if (intent==Intent::Disconnect && display!=QStringLiteral("disconnected")) display=QStringLiteral("disconnecting");
         const bool online=vpnState==QStringLiteral("connected") && intent!=Intent::Disconnect;
         const bool engaged=active(vpnState) || intent!=Intent::None;
+        const bool changing=activeTransition() || intent!=Intent::None || enrollingWarp || restartAfterDisconnect;
+        fadeSettings(changing);
         const bool ready=initialized && vpnState!=QStringLiteral("unknown") && vpnState!=QStringLiteral("unavailable");
         QString text=enrollingWarp?QStringLiteral("Registering WARP…"):
             display==QStringLiteral("connected")?(dnsSetup==DnsSetup::Failed?QStringLiteral("VPN active"):
@@ -1474,7 +1516,7 @@ private:
         protocol->setEnabled(!operationBusy && !activeTransition());
         for (auto *card : vpnCards) {
             card->choice->setEnabled(!operationBusy && !activeTransition());
-            card->setDimmed(!card->choice->isEnabled());
+            card->setDimmed(!changing && !card->choice->isEnabled());
         }
         const bool systemRoute=systemOwnsDns();
         const bool dnsOn=!systemRoute && dnsState.value(QStringLiteral("running")).toBool() && dnsState.value(QStringLiteral("selected")).toBool();
@@ -1483,7 +1525,7 @@ private:
         dnsFallback->setEnabled(editable);
         for (auto *card : dnsChoices) {
             card->choice->setEnabled(editable);
-            card->setDimmed(!editable);
+            card->setDimmed(!changing && !editable);
         }
         dnsMode->setEnabled(editable && customDns());
         const auto mode=dnsState.value(QStringLiteral("mode")).toString();
