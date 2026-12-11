@@ -138,7 +138,7 @@ pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String>
     verify_on(r, provider, provider.interface())
 }
 
-fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     if !crate::tunnel_has_ipv4_route(r,device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }

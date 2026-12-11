@@ -228,12 +228,44 @@ jobs:
           version: '6.8.3'
           arch: win64_msvc2022_64
           cache: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: transport/go.sum
+      - name: Find MinGW-w64 gcc for the Go transport
+        # cgo builds mustela-transport.dll with MinGW-w64 gcc.
+        shell: pwsh
+        run: |
+          $dirs = 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin'
+          $found = $dirs | Where-Object { Test-Path "$_\gcc.exe" } | Select-Object -First 1
+          if (-not $found) {
+            C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+            $found = 'C:\msys64\ucrt64\bin'
+          }
+          & "$found\gcc.exe" --version | Select-Object -First 1
+          $found >> $env:GITHUB_PATH
+      - name: Cache OpenVPN 3 dependencies
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\vcpkg-cache
+          key: vcpkg-x64-windows-static-md-asio-jsoncpp-openssl-tap-windows6-v1
+      - name: Install OpenVPN 3 dependencies
+        shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
       - name: Test Rust controller
         run: cargo test --lib
       - name: Build Qt application
+        shell: pwsh
         run: |
-          cmake -S . -B build
+          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Headless UI smoke test
         env:
           QT_QPA_PLATFORM: offscreen
@@ -251,6 +283,7 @@ jobs:
           Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
           windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\mustela.exe
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
+          if (-not (Test-Path stage\mustela-transport.dll)) { throw 'Missing Go transport library' }
       - name: Build the installer
         shell: pwsh
         run: |
@@ -293,6 +326,52 @@ jobs:
             Request @('disconnect', 'warp') | Out-Null
           }
           if (-not $connected) { throw 'WARP connection failed' }
+      - name: Connect to Cloudflare WARP over MASQUE through the service
+        # Live network test; it depends on Cloudflare, so it reports without failing the build.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = Join-Path $PWD 'stage\mustela.exe'
+          function Request([string[]] $arguments) {
+            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
+            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
+            return $run.ExitCode
+          }
+          $connected = (Request @('connect', 'warp', 'endpoint/masque/default')) -eq 0
+          if ($connected) {
+            Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+            Get-NetRoute -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+            $trace = curl.exe -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace
+            $trace
+            Request @('disconnect', 'warp') | Out-Null
+            if (-not ($trace -match 'warp=(on|plus)')) { throw 'Traffic did not leave through WARP' }
+          }
+          if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw 'The MASQUE adapter remained after disconnecting' }
+          if (-not $connected) { throw 'WARP MASQUE connection failed' }
+      - name: Connect to Riseup over OpenVPN 3 through the service
+        # Live network test; it depends on Riseup, so it reports without failing the build.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = Join-Path $PWD 'stage\mustela.exe'
+          function Request([string[]] $arguments) {
+            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
+            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
+            return $run.ExitCode
+          }
+          $failed = @()
+          foreach ($transport in 'udp', 'obfs4') {
+            $connected = (Request @('connect', 'riseup', "auto/$transport/default")) -eq 0
+            if ($connected) {
+              Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+              Get-NetRoute -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+              curl.exe -s --max-time 10 https://api.ipify.org; Write-Host ''
+              Request @('snapshot') | Out-Null
+              Request @('disconnect', 'riseup') | Out-Null
+            } else { $failed += $transport }
+            if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw "The Riseup adapter remained after $transport" }
+          }
+          if ($failed) { throw "Riseup failed over: $($failed -join ', ')" }
       - name: Show the service log and remove the service
         if: always()
         shell: pwsh

@@ -55,6 +55,9 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     }
     Ok((State::Disconnected,"Ready".into()))
 }
+#[cfg(windows)]
+fn offload<R:Runner>(_:&R)->String { "OpenVPN · Wintun".into() }
+#[cfg(unix)]
 fn offload<R:Runner>(r:&R)->String {
     static CACHE:OnceLock<Mutex<Option<Memo<String>>>>=OnceLock::new();
     let cache=CACHE.get_or_init(||Mutex::new(None));
@@ -151,6 +154,16 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
     if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
     Ok(out)
 }
+/// Windows ping prints "time=23ms" or "time<1ms" on its reply line, with
+/// the word for time in the system language.
+#[cfg(any(windows, test))]
+fn windows_ping_ms(text: &str) -> Option<f64> {
+    let line = text.lines().find(|line| line.contains("TTL="))?;
+    line.split_whitespace().filter_map(|word| word.strip_suffix("ms"))
+        .find_map(|word| word.rsplit(['=', '<']).next()?.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+#[cfg(any(unix, test))]
 fn ping_ms(text: &str) -> Option<f64> {
     let line = text.lines().find(|s| s.starts_with("rtt ") || s.starts_with("round-trip "))?;
     let value: f64 = line.split('=').nth(1)?.trim().split('/').nth(1)?.parse().ok()?;
@@ -160,7 +173,10 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
     let source = crate::attempt::source();
     let mut results = std::thread::scope(|scope| {
         let jobs: Vec<_> = list.into_iter().map(|g| scope.spawn(move || {
+            #[cfg(unix)]
             let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "1", "-W", "0.4", &g.ip.to_string()], 2)).ok().and_then(|text| ping_ms(&text));
+            #[cfg(windows)]
+            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "1", "-w", "400", "-4", &g.ip.to_string()], 2)).ok().and_then(|text| windows_ping_ms(&text));
             (g, measured)
         })).collect();
         jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
@@ -418,6 +434,9 @@ mod tests {
     #[test] fn parses_ping_average_without_inventing_measurements() {
         assert_eq!(ping_ms("rtt min/avg/max/mdev = 21.1/23.4/25.7/2.3 ms"), Some(23.4));
         assert_eq!(ping_ms("100% packet loss"), None);
+        assert_eq!(windows_ping_ms("Reply from 198.51.100.7: bytes=32 time=23ms TTL=52"), Some(23.0));
+        assert_eq!(windows_ping_ms("Antwort von 198.51.100.7: Bytes=32 Zeit<1ms TTL=52"), Some(1.0));
+        assert_eq!(windows_ping_ms("Request timed out."), None);
     }
     // Uses the openssl command, which the Windows build does not need.
     #[cfg(unix)]

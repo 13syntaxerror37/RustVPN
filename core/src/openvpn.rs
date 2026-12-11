@@ -1,5 +1,12 @@
 //! Service-owned Riseup OpenVPN lifecycle.
-use crate::{checked, dns, ipv6, kill_switch, riseup, System};
+//!
+//! On Windows the OpenVPN 3 client uses a Wintun adapter that the service
+//! creates and owns, and configures it itself through netsh. Its profile
+//! ends with a marker line; the service then keeps the client's standard
+//! input open and closes it to ask for a clean disconnect.
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, ipv6, kill_switch, riseup, System};
 use std::{
     fs,
     io::Write,
@@ -15,8 +22,12 @@ const DIRECTORY: &str = "/run/mustela-openvpn";
 const STATUS: &str = "/run/mustela-openvpn-status";
 const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
-/// Riseup needs the OpenVPN 3 client, which is not built for Windows yet.
-pub(crate) const UNSUPPORTED: &str = "Riseup is not available on Windows yet. Use Cloudflare WARP or Proton VPN.";
+/// Ends the profile on Windows, where standard input stays open afterwards.
+#[cfg(windows)]
+const PROFILE_END: &str = "</mustela-profile>";
+/// The Wintun adapter the Windows client attaches to. Dropping it removes the adapter.
+#[cfg(windows)]
+static ADAPTER: Mutex<Option<std::sync::Arc<wintun_bindings::Adapter>>> = Mutex::new(None);
 
 pub fn active() -> Option<(String, String)> {
     if !crate::sys::interface_exists(DEVICE) { return None; }
@@ -62,6 +73,27 @@ fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
     Err("Required OpenVPN PEM block is missing.".into())
 }
 
+#[cfg(windows)]
+fn provider_dns(servers: &str) -> Result<(), String> {
+    let servers: Vec<std::net::IpAddr> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
+        .map(Into::into).collect();
+    if servers.is_empty() { return Err("OpenVPN 3 did not report a Riseup IPv4 DNS server.".into()); }
+    crate::sys::dns::route_all(&servers)
+}
+
+/// Creates the adapter for the client, using the signed wintun.dll next to the service.
+#[cfg(windows)]
+fn create_adapter() -> Result<(), String> {
+    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
+    let wintun = unsafe { wintun_bindings::load_from_path(&path) }
+        .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+    let adapter = wintun_bindings::Adapter::create(&wintun, DEVICE, "MustelaVPN", None)
+        .map_err(|error| format!("Could not create the {DEVICE} adapter: {error}"))?;
+    *ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")? = Some(adapter);
+    Ok(())
+}
+
+#[cfg(unix)]
 fn provider_dns(servers: &str) -> Result<(), String> {
     let servers: Vec<_> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
         .map(|ip| ip.to_string()).collect();
@@ -92,7 +124,6 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if cfg!(windows) { return Err(UNSUPPORTED.into()); }
     if crate::gota::active().is_some() || process.is_some() || crate::sys::interface_exists(DEVICE) ||
         crate::masque::active().is_some() {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
@@ -106,6 +137,10 @@ pub fn start(request: &str) -> Result<(), String> {
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
     if protocol == "udp" { config.push_str("server-poll-timeout 5\n"); }
+    // The service sets the resolvers and blocks IPv6 itself, as on Linux.
+    // block-ipv6 also keeps the client from routing IPv6 to the adapter.
+    #[cfg(windows)]
+    config.push_str("block-ipv6\npull-filter ignore \"dhcp-option\"\npull-filter ignore \"dns \"\npull-filter ignore \"block-outside-dns\"\n");
     for endpoint in &endpoints {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
@@ -114,12 +149,30 @@ pub fn start(request: &str) -> Result<(), String> {
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
         eprintln!("Mustela VPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        #[cfg(unix)]
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
             .spawn().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let child = {
+            create_adapter()?;
+            let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+            // No console window; output goes to the service log.
+            std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+            command.arg("--openvpn3-client").stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?
+        };
         *process = Some(child);
-        let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
-        input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
-        drop(input);
+        #[cfg(unix)]
+        {
+            let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+            input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
+            drop(input);
+        }
+        #[cfg(windows)]
+        {
+            let input = process.as_mut().and_then(|child| child.stdin.as_mut()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+            input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
+                .map_err(|error| error.to_string())?;
+        }
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             crate::attempt::check()?;
@@ -128,7 +181,11 @@ pub fn start(request: &str) -> Result<(), String> {
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
+                    #[cfg(unix)]
                     checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
+                    // The adapter now exists, so an armed kill switch can admit it.
+                    #[cfg(windows)]
+                    kill_switch::refresh_tunnel()?;
                     if mode == "default" { provider_dns(&servers)?; }
                     crate::attempt::check()?;
                     let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
@@ -164,7 +221,12 @@ mod tests {
 }
 
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
     if let Some(mut child) = process.take() {
+        // Closing standard input asks the Windows client to disconnect and
+        // remove its routes.
+        drop(child.stdin.take());
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             // The child is still unreaped, so its PID is ours even if it exits
             // immediately after try_wait. SIGTERM also works before management starts.
@@ -190,6 +252,9 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
         removed.and(runtime)
     } else { Ok(()) };
+    // Removing the adapter also removes any route the client left on it.
+    #[cfg(windows)]
+    drop(ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")?.take());
     crate::masque::close_bridge();
     links.and(ipv6::sync(&System, &[]))
 }
