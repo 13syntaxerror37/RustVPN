@@ -292,6 +292,7 @@ mod tests {
         assert_eq!(catch_all_links("Global: ~.\nLink 2 (wlan0): lan", "mustela0"), Ok(false));
         assert!(catch_all_links("Link 10 (mustela0): ~.\nLink 2 (wlan0): ~.", "mustela0").is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn encrypted_dns_keeps_the_systemd_resolved_cache() {
         // systemd-resolved skips caching answers from a loopback server unless told otherwise,
