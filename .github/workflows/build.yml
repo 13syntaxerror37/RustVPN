@@ -6,7 +6,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     outputs:
-      compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error }}
+      compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error || steps.package.outputs.error }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -136,10 +136,18 @@ jobs:
         if: steps.openvpn-smoke.outputs.offload == 'true'
         run: printf '%s\n' 'The OpenVPN 3 smoke test passed with an ovpn link and tunnel traffic.'
       - name: Package and test the AppImage
+        id: package
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh packaging/appimage/package.sh
+        run: |
+          set +e
+          sh packaging/appimage/package.sh 2>&1 | tee appimage-build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf 'error=%s\n' "$(awk '/[Ee]rror|[Ff]ailed|[Ff]atal|Page overflow|not found|FAILED/ {print}' appimage-build.log | tail -4 | paste -sd ' ' | cut -c1-230)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
       - name: Upload AppImage
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4

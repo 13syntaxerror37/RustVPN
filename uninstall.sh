@@ -62,7 +62,9 @@ done
 # Stop recovery from rearming the offline kill switch.
 rm -f -- /var/lib/rustvpn/block-offline
 systemctl disable --now rustvpn.service
-APPIMAGE_EXTRACT_AND_RUN=1 "$binary" --recover-network
+recovery_tmp=$(mktemp -d /tmp/rustvpn-recovery.XXXXXXXX)
+trap 'rm -rf -- "$recovery_tmp"' EXIT
+env -u TARGET_APPIMAGE TMPDIR="$recovery_tmp" APPIMAGE_EXTRACT_AND_RUN=1 "$binary" --recover-network
 rm -f -- /etc/rustvpn-firewall-owner /run/rustvpn-firewall.sock \
     /run/rustvpn-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,bridge} \
     /run/rustvpn-riseup-ipv6{,.tmp} /run/rustvpn-killswitch-armed

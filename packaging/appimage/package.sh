@@ -40,3 +40,9 @@ image=RustVPN-v$version-x86_64.AppImage
 (cd dist && sha256sum "$image" > "$image.sha256")
 QT_QPA_PLATFORM=offscreen "dist/$image" --smoke-test
 "dist/$image" --uninstall --audit
+# Exercise the installed service execution mode without changing the runner's network.
+sudo unshare --mount --net --propagation private sh -eu -c '
+    mount -t tmpfs tmpfs /run
+    mount -t tmpfs tmpfs /tmp
+    TMPDIR=/tmp APPIMAGE_EXTRACT_AND_RUN=1 "$1" --restore-firewall
+' sh "$(realpath "dist/$image")"
