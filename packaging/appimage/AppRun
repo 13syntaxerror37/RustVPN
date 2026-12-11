@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+case ${1-} in
+    --install)
+        [ -n "${APPIMAGE:-}" ] || { echo 'Run --install from the AppImage file.' >&2; exit 1; }
+        # The administrator must be able to read the installer, even on a FUSE launch.
+        if [ "${APPIMAGE_EXTRACT_AND_RUN:-}" != 1 ]; then
+            APPIMAGE_EXTRACT_AND_RUN=1 exec "$APPIMAGE" "$@"
+        fi
+        exec /bin/sh "$APPDIR/usr/share/rustvpn/install.sh" --appimage "$APPIMAGE"
+        ;;
+    --uninstall)
+        shift
+        exec /bin/bash "$APPDIR/usr/share/rustvpn/uninstall.sh" "$@"
+        ;;
+esac
+export QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+exec "$APPDIR/usr/bin/rustvpn" "$@"

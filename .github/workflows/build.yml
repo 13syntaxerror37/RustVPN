@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev qt6-wayland cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         id: rust-tests
@@ -135,6 +135,18 @@ jobs:
       - name: Kernel offload exercised
         if: steps.openvpn-smoke.outputs.offload == 'true'
         run: printf '%s\n' 'The OpenVPN 3 smoke test passed with an ovpn link and tunnel traffic.'
+      - name: Package and test the AppImage
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh packaging/appimage/package.sh
+      - name: Upload AppImage
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustvpn-appimage
+          path: dist/RustVPN-*.AppImage*
+          if-no-files-found: error
       - name: Save resolved dependency files
         if: always()
         uses: actions/upload-artifact@v4
@@ -191,3 +203,31 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: exit 1
+  publish-release:
+    needs: [linux, arch-openssl]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'UnLovedCookie/RustVPN'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustvpn-appimage
+          path: dist
+      - name: Publish a new RustVPN version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          images=(RustVPN-v*-x86_64.AppImage)
+          [[ ${#images[@]} == 1 && -f ${images[0]} ]]
+          image=${images[0]}
+          tag=${image#RustVPN-}
+          tag=${tag%-x86_64.AppImage}
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum -c "$image.sha256"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "RustVPN $tag" --generate-notes

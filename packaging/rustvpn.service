@@ -6,6 +6,7 @@ Wants=network-pre.target
 
 [Service]
 StateDirectory=rustvpn
+Environment=APPIMAGE_EXTRACT_AND_RUN=1
 ExecStartPre=/usr/local/rustvpn/rustvpn-service --restore-firewall
 ExecStart=/usr/local/rustvpn/rustvpn-service --dns-router
 ExecStopPost=/usr/local/rustvpn/rustvpn-service --recover-network

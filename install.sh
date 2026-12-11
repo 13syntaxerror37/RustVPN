@@ -2,18 +2,47 @@
 set -eu
 cd -- "$(dirname -- "$0")"
 case ${1-} in
-    -h|--help) echo 'Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun|usque]'; exit 0 ;;
+    -h|--help)
+        echo 'Usage: ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE | --update-go-module MODULE]'
+        exit 0 ;;
 esac
-[ "$(id -u)" != 0 ] || { echo 'Run install.sh as your desktop user.' >&2; exit 1; }
-mkdir -p build
-if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
-    [ core/src/json.rs -nt build/engine-versions ]; then
-    rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
-    mv -f -- build/engine-versions.tmp build/engine-versions
-fi
-build/engine-versions "$@"
-sh build.sh
-sudo /bin/sh packaging/dns-routing-install.sh build/rustvpn packaging/rustvpn.service "$(id -u)"
+[ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
+binary=build/rustvpn
+case ${1-} in
+    --appimage)
+        [ "$#" = 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
+        binary=$2
+        ;;
+    *)
+        mkdir -p build
+        if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
+            [ core/src/json.rs -nt build/engine-versions ]; then
+            rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
+            mv -f -- build/engine-versions.tmp build/engine-versions
+        fi
+        unset RUSTVPN_UPDATE_CRATE RUSTVPN_UPDATE_GO
+        case ${1-} in
+            --update-crate|--update-go-module)
+                [ "$#" = 2 ] || { echo 'Specify one dependency to update.' >&2; exit 1; }
+                if [ "$1" = --update-crate ]; then
+                    awk -v name="$2" '/^\[/ { section = ($0 == "[dependencies]") } section && $1 == name && $2 == "=" { found = 1 } END { exit !found }' core/Cargo.toml ||
+                        { echo 'Unknown direct Rust dependency.' >&2; exit 1; }
+                    RUSTVPN_UPDATE_CRATE=$2
+                    export RUSTVPN_UPDATE_CRATE
+                else
+                    awk -v name="$2" '$1 == name && $2 ~ /^v[0-9]/ { found = 1 } END { exit !found }' transport/go.mod ||
+                        { echo 'Unknown direct Go dependency.' >&2; exit 1; }
+                    RUSTVPN_UPDATE_GO=$2
+                    export RUSTVPN_UPDATE_GO
+                fi
+                set -- --pinned
+                ;;
+        esac
+        build/engine-versions "$@"
+        sh build.sh
+        ;;
+esac
+sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/rustvpn.service "$(id -u)"
 shared_binary=/usr/local/rustvpn/rustvpn-service
 if [ ! -x "$shared_binary" ]; then
     printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2

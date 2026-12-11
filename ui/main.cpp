@@ -1,3 +1,5 @@
+#include <QRegularExpression>
+#include <QVersionNumber>
 #include "../compatibility.h"
 #include "diagnostics.h"
 #include "icons.h"
@@ -421,7 +423,8 @@ private:
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
         if (!enabled) return !QFileInfo::exists(path) || QFile::remove(path);
-        const auto executable=QCoreApplication::applicationFilePath();
+        const auto image=qEnvironmentVariable("APPIMAGE");
+        const auto executable=image.isEmpty()?QCoreApplication::applicationFilePath():image;
         if (executable.contains(QLatin1Char('\n')) || executable.contains(QLatin1Char('\r')) ||
             !QDir().mkpath(QFileInfo(path).absolutePath())) return false;
         QString quoted;
@@ -539,6 +542,12 @@ private:
         return page;
     }
 
+    void copySourceUpdate(const QString &option, const QString &name) {
+        QApplication::clipboard()->setText(QStringLiteral("./install.sh ")+option+QLatin1Char(' ')+name);
+        QMessageBox::information(this,QStringLiteral("Source update"),
+            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit RustVPN, and run it from this release’s source directory."));
+    }
+
     QWidget *settingsPage() {
         auto *page=new QWidget;
         auto *layout=providerLayout(page);
@@ -590,15 +599,63 @@ private:
         form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " RUSTVPN_OPENVPN3_VERSION),"settingsLabel"));
         form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " RUSTVPN_USQUE_VERSION),"settingsLabel"));
         layout->addLayout(form);
-        auto *updates=new QPushButton(QStringLiteral("Check for engine updates"));
-        layout->addWidget(updates,0,Qt::AlignLeft);
+        auto *updates=new QPushButton(QStringLiteral("Check for updates"));
+        auto *updateActions=new QHBoxLayout;
+        updateActions->addWidget(updates);
+        auto *libraries=new QPushButton(QStringLiteral("Libraries"));
+        updateActions->addWidget(libraries);
+        updateActions->addStretch();
+        layout->addLayout(updateActions);
+        connect(libraries,&QPushButton::clicked,this,[this,libraries]{
+            QMenu menu(this);
+            const auto commands=[this,&menu](const QString &label, const QString &resource,
+                                             const QRegularExpression &declaration, const QString &option) {
+                auto *group=menu.addMenu(label);
+                QFile file(resource);
+                if (!file.open(QIODevice::ReadOnly)) return;
+                for (const auto &line : QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'))) {
+                    const auto match=declaration.match(line);
+                    if (!match.hasMatch()) continue;
+                    const auto name=match.captured(1);
+                    if (name==QStringLiteral("gotatun") || name==QStringLiteral("version")) continue;
+                    auto *action=group->addAction(name);
+                    connect(action,&QAction::triggered,this,[this,option,name]{
+                        copySourceUpdate(option,name);
+                    });
+                }
+            };
+            commands(QStringLiteral("Rust crates"),QStringLiteral(":/rustvpn/rust-dependencies.toml"),
+                QRegularExpression(QStringLiteral(R"(^([\w-]+)\s*=\s*(?:"[0-9]|\{\s*version\s*=))")),
+                QStringLiteral("--update-crate"));
+            commands(QStringLiteral("Go modules"),QStringLiteral(":/rustvpn/go-dependencies.mod"),
+                QRegularExpression(QStringLiteral(R"(^\s+([\w./-]+)\s+v[0-9])")),
+                QStringLiteral("--update-go-module"));
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("Host libraries use your package manager"))->setEnabled(false);
+            menu.exec(libraries->mapToGlobal(QPoint(0,libraries->height())));
+        });
         connect(updates,&QPushButton::clicked,this,[this,updates]{
             updates->setEnabled(false);
             updates->setText(QStringLiteral("Checking…"));
-            background([]{return invoke(QStringLiteral("engine_updates"));},[this,updates](const QJsonObject &reply){
+            background([]{return invoke(QStringLiteral("check_updates"));},[this,updates](const QJsonObject &reply){
                 updates->setEnabled(true);
-                updates->setText(QStringLiteral("Check for engine updates"));
+                updates->setText(QStringLiteral("Check for updates"));
                 QMenu results(this);
+                const auto release=reply.value(QStringLiteral("rustvpn")).toString();
+                const QRegularExpression releaseTag(QStringLiteral(R"(^v?[0-9]+\.[0-9]+\.[0-9]+$)"));
+                if (releaseTag.match(release).hasMatch()) {
+                    const auto version=release.startsWith(QLatin1Char('v'))?release.mid(1):release;
+                    if (QVersionNumber::fromString(version)>QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
+                        auto *item=results.addAction(QStringLiteral("RustVPN ") + release + QStringLiteral(" • Open release"));
+                        connect(item,&QAction::triggered,this,[release]{
+                            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/UnLovedCookie/RustVPN/releases/tag/")+release));
+                        });
+                    } else {
+                        results.addAction(QStringLiteral("RustVPN • Current"))->setEnabled(false);
+                    }
+                } else {
+                    results.addAction(QStringLiteral("RustVPN • Release check unavailable"))->setEnabled(false);
+                }
                 const auto add = [this,&results,&reply](const QString &id,const QString &name,
                     const QString &installed,bool revision) {
                     const auto latest=reply.value(id).toString();
@@ -610,10 +667,7 @@ private:
                     auto *item=results.addAction(name+QStringLiteral(" • ")+
                         (revision?latest.left(8):latest)+QStringLiteral(" • Copy update command"));
                     connect(item,&QAction::triggered,this,[this,id]{
-                        const auto command=QStringLiteral("./install.sh --update-engine ")+id;
-                        QApplication::clipboard()->setText(command);
-                        QMessageBox::information(this,QStringLiteral("Engine update"),
-                            QStringLiteral("Update command copied. Disconnect, turn off the kill switch, quit RustVPN, and run it from this release’s source directory."));
+                        copySourceUpdate(QStringLiteral("--update-engine"),id);
                     });
                 };
                 add(QStringLiteral("openvpn3"),QStringLiteral("OpenVPN 3 Core"),QStringLiteral(RUSTVPN_OPENVPN3_REV),true);
@@ -1036,7 +1090,7 @@ int main(int argc,char **argv) {
     if(geteuid()==0) {std::fputs("Run RustVPN as your regular user.\n",stderr);return 1;}
     QApplication app(argc,argv); QApplication::setFont(QFontDatabase::systemFont(QFontDatabase::GeneralFont));
     QCoreApplication::setOrganizationName(QStringLiteral("RustVPN"));
-    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral("0.9.3"));
+    QCoreApplication::setApplicationName(QStringLiteral("RustVPN")); QCoreApplication::setApplicationVersion(QStringLiteral(RUSTVPN_VERSION));
     const bool smoke=app.arguments().contains(QStringLiteral("--smoke-test"));
     std::unique_ptr<QTemporaryDir> testSettings;
     if(smoke) {

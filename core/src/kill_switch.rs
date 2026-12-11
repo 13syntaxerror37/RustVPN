@@ -160,6 +160,7 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
+        "release-rustvpn" => "https://api.github.com/repos/UnLovedCookie/RustVPN/releases/latest",
         "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
         "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
         "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",

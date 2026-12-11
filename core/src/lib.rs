@@ -69,6 +69,7 @@ impl Runner for System {
             (program=="nmcli" && args.iter().any(|v| matches!(*v,"up"|"down"|"modify"|"add"|"delete"))) ||
             (program=="systemctl" && args.iter().any(|v| matches!(*v,"restart"|"stop"|"daemon-reload")));
         let mut child = Command::new(path).args(args)
+            .env_remove("LD_LIBRARY_PATH")
             .env("LC_ALL", "C").env("NO_COLOR", "1")
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
             .spawn().map_err(|e| format!("Could not start {program}: {e}"))?;
@@ -361,7 +362,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     }
     Ok(success("Kill switch enabled."))
 }
-fn engine_updates<R: Runner + Sync>(r: &R) -> String {
+fn check_updates<R: Runner + Sync>(r: &R) -> String {
     let upstream = |resource: &str, branch: bool| -> String {
         let url = kill_switch::control_url(resource).expect("known engine resource");
         let response = if kill_switch::offline_armed() { kill_switch::fetch_https(resource) } else {
@@ -378,10 +379,11 @@ fn engine_updates<R: Runner + Sync>(r: &R) -> String {
         quote(version.as_deref().unwrap_or(""))
     };
     thread::scope(|scope| {
+        let release = scope.spawn(|| upstream("release-rustvpn", false));
         let openvpn = scope.spawn(|| upstream("engine-openvpn3", true));
         let gotatun = scope.spawn(|| upstream("engine-gotatun", false));
         let usque = upstream("engine-usque", false);
-        object(&[("ok", "true".into()), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
+        object(&[("ok", "true".into()), ("rustvpn", release.join().unwrap_or_else(|_| quote(""))), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
             ("gotatun", gotatun.join().unwrap_or_else(|_| quote(""))), ("usque", usque)])
     })
 }
@@ -395,7 +397,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "engine_updates" => return engine_updates(runner),
+        "check_updates" => return check_updates(runner),
         "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }

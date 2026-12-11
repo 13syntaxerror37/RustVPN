@@ -17,6 +17,16 @@ if [ -f build/engines.cmake ]; then
 else
     cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 fi
+if [ -n "${RUSTVPN_UPDATE_CRATE:-}" ]; then
+    manifest=Cargo.toml
+    if [ "$(cat build/gotatun.revision)" != v0.11.0 ]; then manifest=build/rust-workspace/Cargo.toml; fi
+    cargo update --manifest-path "$manifest" -p "$RUSTVPN_UPDATE_CRATE"
+fi
+if [ -n "${RUSTVPN_UPDATE_GO:-}" ]; then
+    cmake --build build --target masque_module
+    (cd build/masque && go get "$RUSTVPN_UPDATE_GO@latest")
+    touch build/masque/module-ready
+fi
 if [ -n "${RUSTVPN_BUILD_JOBS:-}" ]; then
     cmake --build build --parallel "$RUSTVPN_BUILD_JOBS"
 else

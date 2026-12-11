@@ -24,6 +24,7 @@ add_custom_command(OUTPUT "${MASQUE_DIR}/module-ready"
     COMMAND ${CMAKE_COMMAND} -E touch module-ready
     DEPENDS "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
+add_custom_target(masque_module DEPENDS "${MASQUE_DIR}/module-ready")
 add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
     COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -buildvcs=false -mod=mod -trimpath -ldflags=-w -buildmode=c-archive -o libmasque.a .
     DEPENDS ${MASQUE_SOURCES} "${MASQUE_DIR}/module-ready"

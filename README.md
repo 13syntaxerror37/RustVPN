@@ -23,9 +23,20 @@ Run the installer as your desktop user. It builds RustVPN, asks for administrato
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
+### AppImage
+
+Download the x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/RustVPN/releases), make it executable, and install the service once.
+
+```sh
+chmod +x RustVPN-v*-x86_64.AppImage
+./RustVPN-v0.9.4-x86_64.AppImage --install
+```
+
+Launch RustVPN from the application menu after setup. The installer copies the image to the root-owned service path and registers it with systemd. The same download supports `--uninstall` and `--uninstall --audit`. The host still needs systemd-resolved and the networking tools listed above.
+
 ### Update or uninstall
 
-Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled versions and has the kill switch, Tor setup, auto-connect, and login controls.
+Disconnect and release the kill switch before running `./install.sh` again. The first build downloads the engines and their dependencies. Later installs reuse build artifacts. Use `./install.sh --pinned` to reuse saved or bundled engine revisions, or `./install.sh --update-engine openvpn3`, `gotatun`, or `usque` to update one engine. **Settings** shows the bundled engine versions. **Check for updates** checks RustVPN and its VPN engines. **Libraries** provides source rebuild commands for individual direct Rust and Go dependencies. Rust updates stay within the manifest’s allowed versions. Host libraries are managed by the distribution.
 
 Quit RustVPN before uninstalling. Run `bash uninstall.sh --audit` to list current installation paths, or `bash uninstall.sh` to remove the app, its service, and its saved settings and credentials. The uninstaller covers the layout created by this installer. Earlier layouts can be removed with their matching uninstaller.
 
