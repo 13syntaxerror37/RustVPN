@@ -659,22 +659,24 @@ private:
                 return;
             }
             if (QVersionNumber::fromString(release.mid(1))<=QVersionNumber::fromString(QCoreApplication::applicationVersion())) {
-                if (manual) QMessageBox::information(this,QStringLiteral("Updates"),QStringLiteral("Mustela VPN is up to date."));
+                if (manual) prompt(this,QStringLiteral("Updates"),QStringLiteral("Mustela VPN is up to date."));
                 return;
             }
             if (!manual && settings.value(QStringLiteral("declinedUpdate")).toString()==release) return;
             if (updating) return;
-            const auto answer=QMessageBox::question(this,QStringLiteral("Update available"),
+            const bool accepted=prompt(this,QStringLiteral("Update available"),
                 QStringLiteral("Mustela VPN %1 is available. You have %2.\n\nDownload and install it now? "
-                    "The VPN disconnects while it updates.").arg(release.mid(1),QCoreApplication::applicationVersion()));
-            if (answer!=QMessageBox::Yes) { settings.setValue(QStringLiteral("declinedUpdate"),release); return; }
+                    "The VPN disconnects while it updates.").arg(release.mid(1),QCoreApplication::applicationVersion()),
+                QStringLiteral("Update"));
+            if (!accepted) { settings.setValue(QStringLiteral("declinedUpdate"),release); return; }
             installUpdate(release);
         });
     }
     void installUpdate(const QString &release) {
         updating=true;
-        auto *progress=new QProgressDialog(QStringLiteral("Downloading Mustela VPN %1…").arg(release.mid(1)),QString(),0,0,this);
-        progress->setCancelButton(nullptr);
+        auto *progress=new QDialog(this);
+        setupDialog(*progress,QStringLiteral("Updating Mustela VPN"),
+            QStringLiteral("Downloading Mustela VPN %1…").arg(release.mid(1)),false);
         progress->setWindowModality(Qt::WindowModal);
         progress->setWindowFlag(Qt::WindowCloseButtonHint,false);
         progress->show();
