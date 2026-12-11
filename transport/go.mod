@@ -11,4 +11,5 @@ require (
  github.com/quic-go/quic-go v0.60.0
  github.com/vishvananda/netlink v1.3.1
  golang.org/x/sys v0.46.0
+ golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
 )

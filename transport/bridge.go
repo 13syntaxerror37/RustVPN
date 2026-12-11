@@ -12,10 +12,8 @@ import (
     "sync"
     "syscall"
     "time"
-    "github.com/vishvananda/netlink"
     pt "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/goptlib"
     "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird/transports/obfs4"
-    "golang.org/x/sys/unix"
 )
 
 var bridge struct {sync.Mutex; stop context.CancelFunc; done chan struct{}}
@@ -24,13 +22,12 @@ func listenBridge(endpoint,cert,iat string) (int,error) {
     bridge.Lock();defer bridge.Unlock()
     if bridge.stop!=nil{return 0,errors.New("an obfs4 bridge is already active")}
     peer,err:=net.ResolveTCPAddr("tcp4",endpoint);if err!=nil{return 0,err}
-    routes,err:=netlink.RouteGet(peer.IP);if err!=nil||len(routes)==0{return 0,errors.New("no route to bridge")}
-    uplink,err:=netlink.LinkByIndex(routes[0].LinkIndex);if err!=nil{return 0,err}
+    uplink,err:=uplinkFor(peer.IP);if err!=nil{return 0,errors.New("no route to bridge")}
     factory,err:=new(obfs4.Transport).ClientFactory("");if err!=nil{return 0,err}
     params:=pt.Args{};params.Add("cert",cert);params.Add("iat-mode",iat)
     if _,err=factory.ParseArgs(&params);err!=nil{return 0,errors.New("invalid Riseup bridge parameters")}
     dialer:=net.Dialer{Timeout:8*time.Second, Control:func(_, _ string,c syscall.RawConn)error{
-        var bind error;err:=c.Control(func(fd uintptr){bind=unix.BindToDevice(int(fd),uplink.Attrs().Name)})
+        var bind error;err:=c.Control(func(fd uintptr){bind=uplink.bind(fd)})
         if err!=nil{return err};return bind
     }}
     listener,err:=net.Listen("tcp4","127.0.0.1:0");if err!=nil{return 0,err}

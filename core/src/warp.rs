@@ -225,7 +225,19 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
     let identity = masque_identity(&STANDARD.encode(secret), pin,
         &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string());
-    user::write_private_file(path, identity.as_bytes())
+    user::write_private_file(path, identity.as_bytes())?;
+    crate::sys::restrict_file(path)
+}
+
+/// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
+#[cfg(windows)]
+pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
+    let stored = std::fs::read_to_string(crate::sys::path("/var/lib/rustvpn/masque.json"))
+        .map_err(|error| format!("Could not read the saved MASQUE identity: {error}"))?;
+    let identity = json::parse(&stored)?;
+    let ipv4 = text(&identity, "IPv4")?.parse().map_err(|_| ERR)?;
+    let ipv6 = text(&identity, "IPv6")?.parse().map_err(|_| ERR)?;
+    Ok((ipv4, ipv6))
 }
 
 #[cfg(test)]

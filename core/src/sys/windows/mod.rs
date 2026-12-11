@@ -7,6 +7,8 @@ pub(crate) mod dns;
 pub(crate) mod ipc;
 pub(crate) mod net;
 pub(crate) mod service;
+#[cfg(not(test))]
+pub(crate) mod transport;
 pub(crate) mod udp;
 pub(crate) mod wfp;
 
@@ -91,6 +93,7 @@ pub(crate) fn path(linux: &str) -> PathBuf {
 // Directories holding credentials are SYSTEM and administrators only.
 const STATE_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 const PRIVATE_SDDL: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const PRIVATE_FILE_SDDL: &str = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
 
 /// Creates the service directories and replaces any inherited permissions.
 pub(crate) fn secure_state_dirs() -> Result<(), String> {
@@ -148,6 +151,9 @@ pub(crate) fn shared_writable(_: &Metadata) -> bool { false }
 pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
     if path.starts_with(state_dir()) && is_local_system() { apply_sddl(path, PRIVATE_SDDL) } else { Ok(()) }
 }
+/// Closes a service credential file to users. The state folder lets users
+/// read its status markers, so a key saved there needs its own permissions.
+pub(crate) fn restrict_file(path: &Path) -> Result<(), String> { apply_sddl(path, PRIVATE_FILE_SDDL) }
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::create_dir(path) }
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> { OpenOptions::new().create_new(true).write(true).open(path) }
 pub(crate) fn lock_file(path: &Path) -> Result<File, String> {

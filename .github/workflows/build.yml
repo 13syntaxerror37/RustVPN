@@ -208,6 +208,22 @@ jobs:
           version: '6.8.3'
           arch: win64_msvc2022_64
           cache: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: transport/go.sum
+      - name: Find MinGW-w64 gcc for the Go transport
+        # cgo builds rustvpn-transport.dll with MinGW-w64 gcc.
+        shell: pwsh
+        run: |
+          $dirs = 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin'
+          $found = $dirs | Where-Object { Test-Path "$_\gcc.exe" } | Select-Object -First 1
+          if (-not $found) {
+            C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
+            $found = 'C:\msys64\ucrt64\bin'
+          }
+          & "$found\gcc.exe" --version | Select-Object -First 1
+          $found >> $env:GITHUB_PATH
       - name: Test Rust controller
         run: cargo test --lib
       - name: Build Qt application
@@ -231,6 +247,7 @@ jobs:
           Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
           windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\rustvpn.exe
           if (-not (Test-Path stage\rustvpn-service.exe)) { throw 'Missing service executable' }
+          if (-not (Test-Path stage\rustvpn-transport.dll)) { throw 'Missing Go transport library' }
       - name: Build the installer
         shell: pwsh
         run: |
@@ -273,6 +290,28 @@ jobs:
             Request @('disconnect', 'warp') | Out-Null
           }
           if (-not $connected) { throw 'WARP connection failed' }
+      - name: Connect to Cloudflare WARP over MASQUE through the service
+        # Live network test; it depends on Cloudflare, so it reports without failing the build.
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $app = Join-Path $PWD 'stage\rustvpn.exe'
+          function Request([string[]] $arguments) {
+            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
+            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
+            return $run.ExitCode
+          }
+          $connected = (Request @('connect', 'warp', 'endpoint/masque/default')) -eq 0
+          if ($connected) {
+            Get-NetIPAddress -InterfaceAlias RustVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+            Get-NetRoute -InterfaceAlias RustVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
+            $trace = curl.exe -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace
+            $trace
+            Request @('disconnect', 'warp') | Out-Null
+            if (-not ($trace -match 'warp=(on|plus)')) { throw 'Traffic did not leave through WARP' }
+          }
+          if (Get-NetAdapter -Name RustVPN -ErrorAction SilentlyContinue) { throw 'The MASQUE adapter remained after disconnecting' }
+          if (-not $connected) { throw 'WARP MASQUE connection failed' }
       - name: Show the service log and remove the service
         if: always()
         shell: pwsh

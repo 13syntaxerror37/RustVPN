@@ -1,11 +1,13 @@
 //! Cloudflare CONNECT-IP sessions run inside the existing routing service.
-use crate::{checked, dns, kill_switch, System};
+#[cfg(unix)]
+use crate::checked;
+use crate::{dns, kill_switch, System};
 use std::{fs, net::SocketAddr};
 
 pub const DEVICE: &str = crate::TUNNEL;
 const STATUS: &str = "/run/rustvpn-masque";
 
-#[cfg(not(any(test, windows)))]
+#[cfg(all(unix, not(test)))]
 mod native {
     use std::ffi::{c_char, c_void, CStr};
     extern "C" {
@@ -38,11 +40,22 @@ mod native {
     }
     pub fn stop() { unsafe { rustvpn_masque_stop() } }
 }
-#[cfg(any(test, windows))]
+/// Windows loads the same Go transport from rustvpn-transport.dll.
+#[cfg(all(windows, not(test)))]
 mod native {
-    // The Go MASQUE and obfs4 adapters use Linux netlink and are not built for Windows yet.
-    const UNAVAILABLE: &str = if cfg!(windows) { "MASQUE is not available on Windows yet. Use WARP over WireGuard." }
-        else { "No live MASQUE transport in unit tests" };
+    use crate::sys::transport;
+    pub fn bridge(endpoint:&str,cert:&str,iat:&str)->Result<u16,String>{
+        let out=transport::bridge_open(endpoint,cert,iat)?;
+        out.parse().map_err(|_|out)
+    }
+    pub fn close_bridge(){transport::bridge_stop()}
+    pub fn endpoint() -> Result<String,String> { transport::masque_endpoint() }
+    pub fn start() -> Result<(),String> { transport::masque_start(crate::attempt::source()) }
+    pub fn stop() { transport::masque_stop() }
+}
+#[cfg(test)]
+mod native {
+    const UNAVAILABLE: &str = "No live MASQUE transport in unit tests";
     pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
     pub fn start() -> Result<(),String> { Err(UNAVAILABLE.into()) }
     pub fn stop() {}
@@ -56,7 +69,16 @@ pub fn active() -> Option<(String,String)> {
     (crate::valid_uuid(uuid) && (mode=="default" || dns::valid_mode(mode))).then(||(uuid.into(),mode.into()))
 }
 
+/// Routes added for the Windows tunnel; Linux routes belong to the device.
+#[cfg(windows)]
+static ROUTES: std::sync::Mutex<Option<crate::sys::net::Routes>> = std::sync::Mutex::new(None);
+
 pub fn stop() -> Result<(),String> {
+    #[cfg(windows)]
+    {
+        if let Err(error) = crate::sys::dns::clear() { eprintln!("RustVPN DNS cleanup: {error}"); }
+        drop(ROUTES.lock().map_err(|_| "MASQUE route state unavailable")?.take());
+    }
     native::stop();
     match fs::remove_file(crate::sys::path(STATUS)) {
         Err(e) if e.kind()!=std::io::ErrorKind::NotFound => Err(e.to_string()),
@@ -65,8 +87,6 @@ pub fn stop() -> Result<(),String> {
 }
 
 pub fn endpoint()->Result<SocketAddr,String>{
-    // Do not register a MASQUE identity that this platform cannot use.
-    if cfg!(windows) { return native::endpoint().map(|_| unreachable!()); }
     crate::warp::prepare_masque()?;
     let peer = native::endpoint()?;
     if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
@@ -87,6 +107,10 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     native::start()?;
     let result=(|| {
         crate::attempt::check()?;
+        #[cfg(windows)]
+        return windows::setup(mode,addr);
+        #[cfg(unix)]
+        {
         checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "RustVPN MASQUE"], 4)?;
         if !crate::tunnel_has_ipv4_route(&System,DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
         let v6=checked(&System,"ip",&["-6","route","get","2620:fe::fe"],4)?;
@@ -99,13 +123,49 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         }
         let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
         if !trace.lines().any(|l|matches!(l,"warp=on"|"warp=plus")) { return Err("WARP egress verification failed.".into()); }
-        let uuid=crate::sys::random_uuid()?;
-        fs::write(crate::sys::path(STATUS),format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+        write_status(mode)
+        }
     })();
     if result.is_err(){stop()?;}
     result
 }
 
+
+fn write_status(mode:&str)->Result<(),String>{
+    let uuid=crate::sys::random_uuid()?;
+    fs::write(crate::sys::path(STATUS),format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+}
+
+/// The adapter exists once the transport has connected. The service then
+/// gives it the WARP addresses, the full-tunnel routes and the resolvers,
+/// as it does for WireGuard.
+#[cfg(windows)]
+mod windows {
+    use super::{DEVICE, ROUTES};
+    use std::net::{IpAddr, SocketAddr};
+
+    pub(super) fn setup(mode:&str,endpoint:SocketAddr)->Result<(),String>{
+        let (ipv4,ipv6)=crate::warp::masque_addresses()?;
+        let addresses=[ipnetwork::IpNetwork::new(ipv4.into(),32).map_err(|e|e.to_string())?,
+            ipnetwork::IpNetwork::new(ipv6.into(),128).map_err(|e|e.to_string())?];
+        crate::sys::net::configure(DEVICE,1280,&addresses)?;
+        // An armed kill switch can now admit the adapter.
+        crate::kill_switch::refresh_tunnel()?;
+        let mut routes=crate::sys::net::Routes::default();
+        routes.tunnel_all(DEVICE,&[endpoint.ip()])?;
+        *ROUTES.lock().map_err(|_|"MASQUE route state unavailable")?=Some(routes);
+        if mode=="default" {
+            let servers:[IpAddr;2]=["1.1.1.1".parse().unwrap(),"2606:4700:4700::1111".parse().unwrap()];
+            crate::sys::dns::route_all(&servers)?;
+        }
+        crate::attempt::check()?;
+        crate::wireguard::verify_on(&crate::System,crate::wireguard::Provider::Warp,DEVICE).inspect_err(|error|{
+            eprintln!("RustVPN MASQUE: egress probe failed: {error}");
+            eprintln!("RustVPN MASQUE {}",crate::sys::net::diagnose(DEVICE,"104.16.123.96".parse().unwrap()));
+        }).map_err(|_|"WARP egress verification failed.".to_string())?;
+        super::write_status(mode)
+    }
+}
 
 pub fn open_bridge(endpoint:&str,cert:&str,iat:&str)->Result<(),String>{
     let addr=endpoint.parse::<std::net::SocketAddrV4>().map_err(|_|"Invalid bridge endpoint")?;

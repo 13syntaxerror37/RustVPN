@@ -541,12 +541,6 @@ private:
         warpProtocol=addOption(QStringLiteral("VPN protocol"));
         warpProtocol->addItems({QStringLiteral("WireGuard"),QStringLiteral("MASQUE")});
         warpProtocol->setCurrentIndex(settings.value(QStringLiteral("warpMasque"),false).toBool()?1:0);
-#ifdef _WIN32
-        // MASQUE is not available on Windows yet.
-        warpProtocol->setCurrentIndex(0);
-        warpProtocol->setEnabled(false);
-        warpProtocol->setToolTip(QStringLiteral("MASQUE is not available on Windows yet."));
-#endif
         connect(warpProtocol,&QComboBox::currentIndexChanged,this,[this](int index){
             settings.setValue(QStringLiteral("warpMasque"),index==1); render();
         });

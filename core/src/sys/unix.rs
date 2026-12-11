@@ -32,6 +32,8 @@ pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0
 pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
 }
+/// Service credential files are already private to root.
+pub(crate) fn restrict_file(_: &Path) -> Result<(), String> { Ok(()) }
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::DirBuilder::new().mode(0o700).create(path) }
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
