@@ -28,6 +28,7 @@ Compression=lzma2
 SolidCompression=yes
 CloseApplications=yes
 UninstallDisplayIcon={app}\mustela.exe
+SetupIconFile=mustela.ico
 LicenseFile=..\..\LICENSE
 
 [Files]

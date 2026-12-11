@@ -66,7 +66,7 @@ file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usq
 string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
 set(MUSTELA_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
 
-add_executable(mustela WIN32 ui/main.cpp ui/diagnostics.cpp ui/resources.qrc)
+add_executable(mustela WIN32 ui/main.cpp ui/diagnostics.cpp ui/resources.qrc packaging/windows/mustela.rc)
 set_target_properties(mustela PROPERTIES AUTORCC ON)
 target_compile_definitions(mustela PRIVATE UNICODE _UNICODE NOMINMAX
     MUSTELA_VERSION="${PROJECT_VERSION}" MUSTELA_RELEASE_REPOSITORY="${MUSTELA_RELEASE_REPOSITORY}"

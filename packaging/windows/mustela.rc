@@ -1,0 +1,2 @@
+// Embeds the Mustela VPN logo in mustela.exe, for Explorer, shortcuts and the taskbar.
+IDI_ICON1 ICON "mustela.ico"
