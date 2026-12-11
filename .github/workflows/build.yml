@@ -26,7 +26,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         id: rust-tests
@@ -437,7 +437,9 @@ jobs:
           installer="MustelaVPN-${tag#v}-windows-x64.exe"
           mv "windows/$installer" .
           sha256sum "$installer" > "$installer.sha256"
-          assets=("$image" "$image.sha256" "$service" "$service.sha256" "$installer" "$installer.sha256")
+          zsync=()
+          if [[ -f $image.zsync ]]; then zsync=("$image.zsync"); fi
+          assets=("$image" "$image.sha256" "${zsync[@]}" "$service" "$service.sha256" "$installer" "$installer.sha256")
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Attach whatever an earlier run of this version left out.
             present=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
