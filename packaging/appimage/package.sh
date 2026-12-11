@@ -23,7 +23,6 @@ plugins=$appdir/usr/plugins
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
 install -m 0755 install.sh uninstall.sh "$share/"
 install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service "$share/packaging/"
-install -m 0755 packaging/appimage/launch-installed "$share/packaging/"
 install -m 0644 packaging/mustela.desktop build/release-repository.txt packaging/appimage/release-download.sh "$share/"
 printf '%s\n' "$version" > "$share/release-version.txt"
 install -m 0644 ui/assets/mustela.png "$share/packaging/"
@@ -86,12 +85,8 @@ sudo unshare --mount --net --propagation private sh -eu -c '
     "$1" --restore-firewall
 ' sh "$service_layout/mustela-service"
 
-# Validate the installed launcher without mounting the AppImage for each run.
-fixture=$tools/installed
+# A desktop launcher points to the original download, including paths with spaces.
+fixture="$tools/desktop launcher"
 mkdir "$fixture"
-image_path=$(realpath "dist/$image")
-(cd "$fixture" && umask 077 && "$image_path" --appimage-extract >/dev/null)
-chmod -R a+rX,go-w "$fixture/squashfs-root"
-mv "$fixture/squashfs-root" "$fixture/app"
-install -m 0755 packaging/appimage/launch-installed "$fixture/launch"
-QT_QPA_PLATFORM=offscreen "$fixture/launch" --smoke-test
+ln -s -- "$(realpath "dist/$image")" "$fixture/mustela"
+QT_QPA_PLATFORM=offscreen "$fixture/mustela" --smoke-test

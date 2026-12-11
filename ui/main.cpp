@@ -151,11 +151,11 @@ static bool prompt(QWidget *parent,const QString &title,const QString &body,
 
 static const QString installedService=QStringLiteral("/usr/local/mustela/mustela-service");
 static QString installedLauncher() {
-    return QDir(QString::fromStdString(diagnostics::dataDirectory())).filePath(QStringLiteral("desktop/launch"));
+    return QDir::home().filePath(QStringLiteral(".local/bin/mustela"));
 }
 
 static QString appImage() {
-    return qEnvironmentVariable("MUSTELA_APPIMAGE",qEnvironmentVariable("APPIMAGE"));
+    return qEnvironmentVariable("APPIMAGE");
 }
 
 static QProcessEnvironment hostEnvironment() {
@@ -1543,20 +1543,16 @@ int main(int argc,char **argv) {
     const auto image=qEnvironmentVariable("APPIMAGE");
     if (!smoke && !image.isEmpty()) {
         QFile serviceVersion(QStringLiteral("/run/mustela-dns-version"));
-        if (QFileInfo::exists(installedLauncher()) && serviceVersion.open(QIODevice::ReadOnly) &&
-                serviceVersion.read(32).trimmed()==MUSTELA_VERSION &&
-                QSettings(settingsPath,QSettings::IniFormat).value(QStringLiteral("installedAppVersion")).toString()==QStringLiteral(MUSTELA_VERSION)) {
-            lock.unlock();
-            return startInstalledImage()?0:1;
+        const bool registered=QFileInfo(installedLauncher()).canonicalFilePath()==QFileInfo(image).canonicalFilePath() &&
+            serviceVersion.open(QIODevice::ReadOnly) && serviceVersion.read(32).trimmed()==MUSTELA_VERSION;
+        if (!registered) {
+            const bool upgrade=QFileInfo::exists(installedService);
+            const auto detail=upgrade?QStringLiteral("Use this AppImage in its current location and update the separate VPN service. Any active Mustela VPN connection will disconnect."):
+                QStringLiteral("Use this AppImage in its current location and install the separate system service for connections, DNS, and the kill switch.");
+            if (!prompt(nullptr,upgrade?QStringLiteral("Update Mustela VPN"):QStringLiteral("Set up Mustela VPN"),
+                        detail,upgrade?QStringLiteral("Update"):QStringLiteral("Set up"))) return 0;
+            if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")})) return 1;
         }
-        const bool upgrade=QFileInfo::exists(installedService);
-        const auto detail=upgrade?QStringLiteral("Install this version and restart the Mustela VPN service. Any active Mustela VPN connection will disconnect."):
-            QStringLiteral("Install Mustela VPN and download the separate system service for connections, DNS, and the kill switch.");
-        if (!prompt(nullptr,upgrade?QStringLiteral("Update Mustela VPN"):QStringLiteral("Install Mustela VPN"),
-                    detail,upgrade?QStringLiteral("Update"):QStringLiteral("Install"))) return 0;
-        if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")})) return 1;
-        lock.unlock();
-        return startInstalledImage()?0:1;
     }
     if (!smoke) {
         QSettings previous;
@@ -1595,10 +1591,6 @@ int main(int argc,char **argv) {
     }
     const auto path=smoke?std::string():diagnostics::initialize(); qInstallMessageHandler(qtLog);
     qInfo().noquote()<<"Mustela VPN"<<QCoreApplication::applicationVersion()<<"started; PID"<<QCoreApplication::applicationPid()<<"log:"<<QString::fromStdString(path);
-    if (!smoke && !qEnvironmentVariable("MUSTELA_APPIMAGE").isEmpty()) {
-        QSettings installed(settingsPath,QSettings::IniFormat);
-        installed.setValue(QStringLiteral("installedAppVersion"),QStringLiteral(MUSTELA_VERSION));
-    }
     Window window(QString::fromStdString(path),settingsPath,smoke);
     if(!app.arguments().contains(QStringLiteral("--tray")) || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
     if(smoke) QTimer::singleShot(0,&app,[&window]{QCoreApplication::exit(window.smokeTest()?0:1);});
