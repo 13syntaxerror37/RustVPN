@@ -21,8 +21,11 @@ pub(crate) fn route_all(servers: &[IpAddr]) -> Result<(), String> {
     if servers.is_empty() { return Err("No DNS servers to apply.".into()); }
     // Addresses come from parsed IpAddr values, so they need no quoting beyond this.
     let list = servers.iter().map(|ip| format!("'{ip}'")).collect::<Vec<_>>().join(",");
+    // Changing the policy already makes the DNS client drop its cache and
+    // reread the hosts file, which takes seconds when that file is large, so
+    // an explicit Clear-DnsClientCache would only add another pause.
     powershell(&format!("$ErrorActionPreference='Stop'; {OWN_RULES} | Remove-DnsClientNrptRule -Force; \
-        Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{COMMENT}'; Clear-DnsClientCache")).map(drop)
+        Add-DnsClientNrptRule -Namespace '.' -NameServers {list} -Comment '{COMMENT}'")).map(drop)
 }
 
 /// The servers of RustVPN's catch-all rule, if one is installed.
@@ -33,5 +36,5 @@ pub(crate) fn routed_servers() -> Result<Vec<String>, String> {
 
 /// Removes RustVPN's rule and returns name resolution to the adapters.
 pub(crate) fn clear() -> Result<(), String> {
-    powershell(&format!("$ErrorActionPreference='Stop'; {OWN_RULES} | Remove-DnsClientNrptRule -Force; Clear-DnsClientCache")).map(drop)
+    powershell(&format!("$ErrorActionPreference='Stop'; {OWN_RULES} | Remove-DnsClientNrptRule -Force")).map(drop)
 }
