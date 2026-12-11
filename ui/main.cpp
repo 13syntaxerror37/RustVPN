@@ -255,7 +255,7 @@ class ProviderCard final : public QWidget {
 public:
     QPushButton *choice;
     ProviderCard(const QString &title, const QIcon &icon, const QStringList &tags, const QUrl &policy,
-                 const QColor &highlight, const QColor &outline) : accent(highlight), border(outline) {
+                 const QColor &highlight, const QColor &outline, const QColor &mutedText) : accent(highlight), border(outline) {
         setObjectName(QStringLiteral("providerCard"));
         setFixedHeight(44);
         auto *row=new QHBoxLayout(this);
@@ -277,10 +277,9 @@ public:
         content->addWidget(image);
         name=label(title,"providerTitle");
         if (!tags.isEmpty()) {
-            const auto muted=palette().color(QPalette::PlaceholderText).name();
             name->setTextFormat(Qt::RichText);
             name->setText(title.toHtmlEscaped()+QStringLiteral("  <span style='font-size:11px; font-weight:normal; color:%1'>%2</span>")
-                .arg(muted,tags.join(QStringLiteral(" · ")).toHtmlEscaped()));
+                .arg(mutedText.name(),tags.join(QStringLiteral(" · ")).toHtmlEscaped()));
         }
         content->addWidget(name);
         content->addStretch();
@@ -333,10 +332,11 @@ public:
         };
         accentInk=QColor("#15271e");
         cardBorder=blend(27);
+        mutedText=blend(65);
         QFile stylesheet(QStringLiteral(":/mustela/style.qss"));
         if (stylesheet.open(QIODevice::ReadOnly)) {
             setStyleSheet(QString::fromUtf8(stylesheet.readAll())
-                .replace(QStringLiteral("@muted@"),blend(65).name())
+                .replace(QStringLiteral("@muted@"),mutedText.name())
                 .replace(QStringLiteral("@cardBorder@"),cardBorder.name())
                 .replace(QStringLiteral("@settingsText@"),foreground.name())
                 .replace(QStringLiteral("@accent@"),accent.name())
@@ -350,7 +350,7 @@ public:
         header->addWidget(mark,0,Qt::AlignVCenter);
         header->addWidget(pageTitle);
         header->addStretch();
-        tabs=new PillTabs(accent,accentInk,blend(65));
+        tabs=new PillTabs(accent,accentInk,mutedText);
         auto *navigation=panel("headerPill");
         navigation->setAttribute(Qt::WA_StyledBackground);
         auto *pill=new QHBoxLayout(navigation);
@@ -525,6 +525,11 @@ public:
             qCritical()<<"Selected navigation tab did not render as a pill";
             return false;
         }
+        const auto *tagLabel=dnsChoices.value(QStringLiteral("quad9"))->findChild<QLabel *>(QStringLiteral("providerTitle"));
+        if (!tagLabel || !tagLabel->text().contains(QStringLiteral("color:")+mutedText.name())) {
+            qCritical()<<"The provider tags did not use the muted theme text color";
+            return false;
+        }
         // The paint path must provide an outline even for an unselected DNS card.
         dnsChoices.value(QStringLiteral("quad9"))->choice->setChecked(true);
         for (const auto &id : {QStringLiteral("quad9"),QStringLiteral("adguard"),QStringLiteral("default")}) {
@@ -554,7 +559,7 @@ private:
     QThreadPool jobs;
     QTabBar *tabs=nullptr;
     QStackedWidget *pages=nullptr;
-    QColor accent, accentInk, cardBorder;
+    QColor accent, accentInk, cardBorder, mutedText;
     QMap<QString,ProviderCard *> vpnCards;
     QPushButton *power=nullptr;
     QComboBox *region=nullptr, *protocol=nullptr;
@@ -635,7 +640,7 @@ private:
         auto *box=providerLayout(page);
         auto *group=new QButtonGroup(page);
         const auto add=[&](const QString &id, const QString &title, const QIcon &icon, const QStringList &tags) {
-            auto *card=new ProviderCard(title,icon,tags,privacyPolicy(id),accent,cardBorder);
+            auto *card=new ProviderCard(title,icon,tags,privacyPolicy(id),accent,cardBorder,mutedText);
             vpnCards.insert(id,card);
             group->addButton(card->choice);
             box->addWidget(card);
@@ -804,7 +809,7 @@ private:
             dnsProvider=QStringLiteral("default");
         auto *dnsCards=new QButtonGroup(page);
         const auto add=[&](const QString &id,const QString &name,const QIcon &icon,const QStringList &tags) {
-            auto *card=new ProviderCard(name,icon,tags,privacyPolicy(id),accent,cardBorder);
+            auto *card=new ProviderCard(name,icon,tags,privacyPolicy(id),accent,cardBorder,mutedText);
             dnsCards->addButton(card->choice);
             dnsChoices.insert(id,card);
             card->choice->setChecked(dnsProvider==id);
