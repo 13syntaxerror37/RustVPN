@@ -69,6 +69,38 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
     })
 }
 
+async fn direct_connect(host: &str) -> Result<TcpStream, String> {
+    // Keep WARP enrollment independent of the system resolver while disconnected.
+    if host != WARP_HOST { return TcpStream::connect((host, 443)).await.map_err(|error| error.to_string()); }
+    const RESOLVER: &str = "cloudflare-dns.com";
+    let query = Request::get(format!("/dns-query?name={host}&type=A"))
+        .header(header::HOST, RESOLVER).header(header::CONNECTION, "close")
+        .header(header::ACCEPT, "application/dns-json")
+        .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
+    let stream = TcpStream::connect((std::net::Ipv4Addr::new(1, 1, 1, 1), 443)).await
+        .map_err(|error| format!("Could not reach the WARP setup resolver: {error}"))?;
+    let response = send(stream, RESOLVER, query).await?;
+    if response.status != 200 {
+        return Err(format!("WARP setup resolver returned HTTP {}.", response.status));
+    }
+    let data = crate::json::parse(&response.body)?;
+    if !matches!(data.get("Status"), Some(crate::json::Json::Number(code)) if *code == 0.0) {
+        return Err("WARP setup resolver could not resolve the API host.".into());
+    }
+    let addresses = data.get("Answer").and_then(crate::json::Json::array).unwrap_or_default();
+    for answer in addresses {
+        if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
+        let Some(address) = answer.get("data").and_then(crate::json::Json::text)
+            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
+        if address.is_private() || address.is_loopback() || address.is_link_local() ||
+            address.is_unspecified() || address.is_multicast() || address.is_broadcast() { continue; }
+        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((address, 443))).await {
+            return Ok(stream);
+        }
+    }
+    Err("Could not connect to any address returned by the WARP setup resolver.".into())
+}
+
 pub(crate) fn request(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str,
 ) -> Result<Reply, String> {
@@ -92,7 +124,7 @@ pub(crate) fn request(
                 let stream = crate::tor_setup::connect(host).await?;
                 send(stream, host, request).await
             } else {
-                let stream = TcpStream::connect((host, 443)).await
+                let stream = direct_connect(host).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?;
                 send(stream, host, request).await
             }
