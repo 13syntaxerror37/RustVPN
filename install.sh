@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd -- "$(dirname -- "$0")"
+[ "$(uname -s)" = Linux ] || { echo 'install.sh builds and installs the Linux version.' >&2; exit 1; }
 case ${1-} in
     -h|--help)
         echo 'Usage: ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE | --update-go-module MODULE]'
@@ -48,7 +49,7 @@ trap 'rm -f -- "$entry"; rm -rf -- "$tmp"' EXIT
 target=$data/mustela
 install -m 0755 "$desktop" "$tmp/mustela"
 install -m 0644 "$icon" "$data/icon.png"
-sudo /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" packaging/mustela.service "$(id -u)" keep
+sudo /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" packaging/mustela.service "$(id -u)" disconnect
 mv -fT -- "$tmp/mustela" "$target"
 launcher_dir=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
 trap 'rm -f -- "$entry"; rm -rf -- "$tmp" "$launcher_dir"' EXIT

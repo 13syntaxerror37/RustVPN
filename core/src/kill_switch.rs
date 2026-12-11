@@ -57,7 +57,8 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         }
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
-    let seconds = if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
+    let seconds = if message.starts_with("release-download ") { 400 }
+        else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
@@ -209,8 +210,10 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
-    if !armed() || !offline_armed() { return enroll(SetupRoute::Normal); }
+pub(crate) fn with_control_https<T>(update: bool, enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+    if !offline_armed() {
+        return enroll(if update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Normal });
+    }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
@@ -241,8 +244,8 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
-    let reply = crate::control_http::request(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "")?;
+    let reply = crate::control_http::request_via(host, &format!("/{path}"), http::Method::GET,
+        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela")?;
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }
@@ -327,7 +330,7 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         if device!=crate::masque::DEVICE || crate::masque::active().is_none(){return Err("No active MASQUE tunnel".into());}
         return apply(r,&format!("live arm {device} udp {}",crate::masque::endpoint()?));
     }
-    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
+    let _update = FIREWALL_UPDATE.try_lock().map_err(|_| "The firewall is busy with an app request. Try again when it finishes.")?;
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
         if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
@@ -421,6 +424,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     if stop.load(Ordering::Relaxed) { break; }
                     let request = stream.read_request(MAX_REQUEST);
                     if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::update::stage(&args).map(|path| format!("data\n{}", path.display()))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     let response = if let Some(message) = request {
                         let result = crate::attempt::scoped(stream.source(), || {
                             if message == "warp-enroll" {

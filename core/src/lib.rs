@@ -14,6 +14,7 @@ mod masque;
 mod openvpn;
 mod user;
 mod wireguard;
+mod update;
 mod warp;
 mod gota;
 // Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
@@ -248,6 +249,13 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
     if state == State::Connected {
+        let marker = if provider == "riseup" { openvpn::STATUS }
+            else if provider == "warp" && masque::active().is_some() { masque::STATUS }
+            else { gota::STATUS };
+        if let Ok(elapsed) = std::fs::metadata(sys::path(marker)).and_then(|meta| meta.modified())
+            .map(|since| since.elapsed().unwrap_or_default()) {
+            fields.push(("connected_seconds", elapsed.as_secs().to_string()));
+        }
         if provider == "riseup" {
             if let Some(city) = riseup::location() { fields.push(("city", quote(&city))); }
         } else {
@@ -344,7 +352,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             _ => return Err("Unsupported VPN provider or protocol.".into()),
         };
         if custom {
-            match session::wait_for_service(runner, &uuid, mode) {
+            match session::wait_for_service(&uuid, mode) {
                 Ok(()) => {
                     if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
                     Ok(success(&format!("{message} Mustela VPN DNS service applied {mode}.")))
@@ -370,7 +378,6 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         } else {
             riseup::disconnect()?
         };
-        kill_switch::after_disconnect()?;
         Ok(success(&message))
     }
 }
@@ -421,7 +428,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
 fn check_updates<R: Runner>(r: &R) -> String {
     let resource = "release-mustela";
     let url = kill_switch::control_url(resource).expect("known update resource");
-    let response = if kill_switch::offline_armed() {
+    let response = if kill_switch::available() {
         kill_switch::fetch_https(resource)
     } else {
         checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
@@ -449,8 +456,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "check_updates" => return check_updates(runner),
-        #[cfg(windows)]
-        "download_update" => return match sys::update::download(runner, arg1) {
+        "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
         },

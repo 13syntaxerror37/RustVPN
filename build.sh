@@ -28,8 +28,8 @@ if [ -n "${MUSTELA_UPDATE_GO:-}" ]; then
     touch build/masque/module-ready
 fi
 if [ -n "${MUSTELA_BUILD_JOBS:-}" ]; then
-    cmake --build build --parallel "$MUSTELA_BUILD_JOBS"
+    cmake --build build --target mustela mustela-service --parallel "$MUSTELA_BUILD_JOBS"
 else
-    cmake --build build --parallel
+    cmake --build build --target mustela mustela-service --parallel
 fi
 printf '\nRun: ./build/mustela 2>&1 | tee mustela-run.log\n'

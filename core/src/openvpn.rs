@@ -19,7 +19,7 @@ use std::{
 
 const DEVICE: &str = riseup::IFACE;
 const DIRECTORY: &str = "/run/mustela-openvpn";
-const STATUS: &str = "/run/mustela-openvpn-status";
+pub(crate) const STATUS: &str = "/run/mustela-openvpn-status";
 const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 /// Ends the profile on Windows, where standard input stays open afterwards.
@@ -215,9 +215,9 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
                     eprintln!("Mustela VPN could not signal OpenVPN: {}", std::io::Error::last_os_error());
                 }
             }
-            for _ in 0..30 {
+            for _ in 0..150 {
                 if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(20));
             }
             if child.try_wait().map_err(|e| e.to_string())?.is_none() {
                 child.kill().map_err(|e| e.to_string())?;
