@@ -17,7 +17,15 @@ mod legacy;
 mod wireguard;
 mod warp;
 mod gota;
+#[cfg(unix)]
 mod riseup_pem;
+/// Riseup credentials are checked with the system libcrypto that OpenVPN 3
+/// uses. Neither is built for Windows yet.
+#[cfg(windows)]
+mod riseup_pem {
+    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err(crate::openvpn::UNSUPPORTED.into()) }
+    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err(crate::openvpn::UNSUPPORTED.into()) }
+}
 mod sys;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
