@@ -41,6 +41,18 @@ pub const TUNNEL: &str = "mustela0";
 #[cfg(windows)]
 pub const TUNNEL: &str = "MustelaVPN";
 const SHORT: u64 = 5;
+
+/// True once no adapter named `name` exists. Windows deletes an adapter
+/// asynchronously, so one from a tunnel that just stopped can linger for a
+/// moment; wait up to two seconds before treating it as in use.
+pub(crate) fn tunnel_released(name: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sys::interface_exists(name) {
+        if Instant::now() >= deadline { return false; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
 const OUTPUT_LIMIT: usize = 65536;
 
 #[derive(Clone, Debug)]

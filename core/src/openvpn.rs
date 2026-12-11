@@ -115,8 +115,8 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
-    if crate::gota::active().is_some() || process.is_some() || crate::sys::interface_exists(DEVICE) ||
-        crate::masque::active().is_some() {
+    if crate::gota::active().is_some() || process.is_some() || crate::masque::active().is_some() ||
+        !crate::tunnel_released(DEVICE) {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
     crate::ensure_nm_clear(&System)?;

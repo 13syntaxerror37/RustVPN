@@ -133,8 +133,8 @@ pub fn start(request: &str) -> Result<(), String> {
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
     let iface = provider.interface();
     let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
-    if active.is_some() || crate::sys::interface_exists(iface)
-        || crate::openvpn::active().is_some() || crate::masque::active().is_some() {
+    if active.is_some() || crate::openvpn::active().is_some() || crate::masque::active().is_some()
+        || !crate::tunnel_released(iface) {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System)?;

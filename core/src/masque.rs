@@ -83,7 +83,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System)?;
-    if crate::sys::interface_exists(DEVICE){return Err("MASQUE interface already exists.".into());}
+    if !crate::tunnel_released(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     if guard { kill_switch::service_arm(DEVICE,addr)?; }
     crate::attempt::check()?;
