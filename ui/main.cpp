@@ -179,7 +179,7 @@ class Window final : public QWidget {
 public:
     Window(const QString &path, bool smoke) : logPath(path) {
         setWindowTitle(QStringLiteral("RustVPN"));
-        setFixedSize(560,512); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
+        setFixedSize(548,450); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
         setAutoFillBackground(true);
         setPalette(QApplication::palette());
         const auto foreground=palette().color(QPalette::Active,QPalette::WindowText);
@@ -238,11 +238,12 @@ public:
         addPage(connectionPage(),QStringLiteral("Connection"));
         addPage(providerPage(),QStringLiteral("VPN"));
         addPage(dnsPage(),QStringLiteral("DNS"));
-        addPage(aboutPage(),QStringLiteral("About"));
+        addPage(settingsPage(),QStringLiteral("Settings"));
         connect(tabs,&QTabBar::currentChanged,this,[this,pageTitle](int index) {
             pages->setCurrentIndex(index);
             pageTitle->setText(index==1?QStringLiteral("VPN Settings"):
-                index==2?QStringLiteral("DNS Settings"):QStringLiteral("RustVPN"));
+                index==2?QStringLiteral("DNS Settings"):
+                index==3?QStringLiteral("Settings"):QStringLiteral("RustVPN"));
             if (index==1) refreshRegions();
         });
         root->addWidget(pages,1);
@@ -273,6 +274,9 @@ public:
         jobs.waitForDone();
     }
     bool smokeTest() {
+        auto *settingsPage=pages->widget(3);
+        if (tabs->tabText(3)!=QStringLiteral("Settings") ||
+                !settingsPage->isAncestorOf(offlineLock) || !settingsPage->isAncestorOf(torSetup)) return false;
         // Include the Proton setup panel and the missing-profile state in the layout check.
         latest.insert(QStringLiteral("proton"), QJsonObject{{"state","needs_setup"}});
         initialized=true;
@@ -453,46 +457,6 @@ private:
         profileNotice->hide();
         cardBox->addWidget(profileNotice,0,Qt::AlignHCenter);
         cardBox->addStretch(); box->addLayout(cardBox,1);
-        auto *options=new QWidget(page);
-        auto *rows=settingsLayout(options);
-        const auto addToggle=[&](const QString &name,const QString &tip,bool checked) {
-            auto *row=new QHBoxLayout;
-            row->addWidget(label(name,"settingsLabel"));
-            row->addStretch();
-            auto *toggle=new Switch(name);
-            toggle->setChecked(checked);
-            toggle->setToolTip(tip);
-            row->addWidget(toggle);
-            rows->addLayout(row);
-            return toggle;
-        };
-        offlineLock=addToggle(QStringLiteral("Kill switch"),
-            QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
-        connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
-            offlineLock->setChecked(!enabled);
-            if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
-            run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
-        });
-        torSetup=addToggle(QStringLiteral("Tor for offline setup"),
-            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. Turning this off blocks those requests until a VPN is connected or the kill switch is off."),true);
-        connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
-            torSetup->setChecked(!enabled);
-            run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});
-        });
-        auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
-            QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
-        connect(autoConnect,&QAbstractButton::clicked,this,[this](bool enabled) {
-            settings.setValue(QStringLiteral("autoConnect"),enabled);
-            if (!enabled) autoConnectPending=false;
-        });
-        auto *autoStart=addToggle(QStringLiteral("Start at login"),
-            QStringLiteral("Start RustVPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
-        connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
-            if (setStartAtLogin(enabled)) return;
-            autoStart->setChecked(!enabled);
-            error(QStringLiteral("Could not update the RustVPN autostart entry."));
-        });
-        box->addWidget(options);
         return page;
     }
     QWidget *providerPage() {
@@ -575,14 +539,52 @@ private:
         return page;
     }
 
-    QWidget *aboutPage() {
+    QWidget *settingsPage() {
         auto *page=new QWidget;
         auto *layout=providerLayout(page);
-        auto *description=label(QStringLiteral("RustVPN is a Linux VPN client for Riseup, Cloudflare WARP, and Proton VPN with encrypted DNS and a system-wide kill switch."),"settingsLabel");
-        description->setWordWrap(true);
-        layout->addWidget(description);
+        auto *options=new QWidget(page);
+        auto *rows=settingsLayout(options);
+        rows->setContentsMargins(0,0,0,0);
+        const auto addToggle=[&](const QString &name,const QString &tip,bool checked) {
+            auto *row=new QHBoxLayout;
+            row->addWidget(label(name,"settingsLabel"));
+            row->addStretch();
+            auto *toggle=new Switch(name);
+            toggle->setChecked(checked);
+            toggle->setToolTip(tip);
+            row->addWidget(toggle);
+            rows->addLayout(row);
+            return toggle;
+        };
+        offlineLock=addToggle(QStringLiteral("Kill switch"),
+            QStringLiteral("Block internet access even after disconnecting and at startup. Set up provider credentials first."),false);
+        connect(offlineLock,&QAbstractButton::clicked,this,[this](bool enabled){
+            offlineLock->setChecked(!enabled);
+            if(enabled && selectedProvider==QStringLiteral("warp") && !acceptWarpTerms()) return;
+            run(enabled?QStringLiteral("lock_on"):QStringLiteral("lock_off"),selectedProvider,connectionOptions());
+        });
+        torSetup=addToggle(QStringLiteral("Use Tor for setup"),
+            QStringLiteral("Use Tor for provider setup and update checks while the kill switch blocks traffic. When off, RustVPN makes those setup requests directly."),true);
+        connect(torSetup,&QAbstractButton::clicked,this,[this](bool enabled){
+            torSetup->setChecked(!enabled);
+            run(enabled?QStringLiteral("tor_setup_on"):QStringLiteral("tor_setup_off"),{},{});
+        });
+        auto *autoConnect=addToggle(QStringLiteral("Auto-connect"),
+            QStringLiteral("Connect to the selected VPN when RustVPN starts."),settings.value(QStringLiteral("autoConnect"),false).toBool());
+        connect(autoConnect,&QAbstractButton::clicked,this,[this](bool enabled) {
+            settings.setValue(QStringLiteral("autoConnect"),enabled);
+            if (!enabled) autoConnectPending=false;
+        });
+        auto *autoStart=addToggle(QStringLiteral("Start at login"),
+            QStringLiteral("Start RustVPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
+        connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
+            if (setStartAtLogin(enabled)) return;
+            autoStart->setChecked(!enabled);
+            error(QStringLiteral("Could not update the RustVPN autostart entry."));
+        });
+        layout->addWidget(options);
         auto *form=new QFormLayout;
-        form->setVerticalSpacing(12);
+        form->setVerticalSpacing(6);
         form->addRow(QStringLiteral("RustVPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
         form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " RUSTVPN_GOTATUN_VERSION),"settingsLabel"));
         form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " RUSTVPN_OPENVPN3_VERSION),"settingsLabel"));

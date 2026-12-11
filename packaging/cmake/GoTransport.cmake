@@ -16,11 +16,16 @@ if(NOT RUSTVPN_USQUE_REV MATCHES "^[0-9a-f]+$")
 endif()
 file(CONFIGURE OUTPUT "${MASQUE_DIR}/revision" CONTENT "${RUSTVPN_USQUE_REV}
 " @ONLY)
-add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
+add_custom_command(OUTPUT "${MASQUE_DIR}/module-ready"
+    BYPRODUCTS "${MASQUE_DIR}/go.mod" "${MASQUE_DIR}/go.sum"
     COMMAND ${CMAKE_COMMAND} -E copy source.go.mod go.mod
     COMMAND ${CMAKE_COMMAND} -E copy source.go.sum go.sum
     COMMAND "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${RUSTVPN_USQUE_REV}"
+    COMMAND ${CMAKE_COMMAND} -E touch module-ready
+    DEPENDS "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
+    WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
+add_custom_command(OUTPUT "${MASQUE_DIR}/libmasque.a"
     COMMAND ${CMAKE_COMMAND} -E env CGO_ENABLED=1 "${GO_EXECUTABLE}" build -buildvcs=false -mod=mod -trimpath -ldflags=-w -buildmode=c-archive -o libmasque.a .
-    DEPENDS ${MASQUE_SOURCES} "${MASQUE_DIR}/source.go.mod" "${MASQUE_DIR}/source.go.sum" "${MASQUE_DIR}/revision"
+    DEPENDS ${MASQUE_SOURCES} "${MASQUE_DIR}/module-ready"
     WORKING_DIRECTORY "${MASQUE_DIR}" VERBATIM)
 add_custom_target(masque_archive DEPENDS "${MASQUE_DIR}/libmasque.a")

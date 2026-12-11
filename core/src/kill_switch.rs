@@ -111,10 +111,17 @@ pub(crate) fn restore() -> Result<(), String> {
     after_disconnect_service()
 }
 
-fn idle_rules(control_https: bool) -> String {
-    let enrollment = if control_https {
-        format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK)
-    } else { String::new() };
+#[derive(Clone, Copy)]
+pub(crate) enum SetupRoute { Normal, Tor, Direct }
+
+fn idle_rules(route: SetupRoute) -> String {
+    let enrollment = match route {
+        SetupRoute::Normal => String::new(),
+        SetupRoute::Tor => format!(
+            "meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK),
+        SetupRoute::Direct => format!(
+            "meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK),
+    };
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -126,27 +133,25 @@ fn idle_rules(control_https: bool) -> String {
 }}"#)
 }
 
-fn idle<R: Runner>(r: &R, control_https: bool) -> Result<(), String> {
-    let mut script = idle_rules(control_https);
+fn idle<R: Runner>(r: &R, route: SetupRoute) -> Result<(), String> {
+    let mut script = idle_rules(route);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(ARMED, "offline").map_err(|e| e.to_string())
 }
 
-pub(crate) fn with_control_https<T>(enroll: impl FnOnce(bool) -> Result<T, String>) -> Result<T, String> {
-    if !armed() || !offline_armed() { return enroll(false); }
+pub(crate) fn with_control_https<T>(enroll: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+    if !armed() || !offline_armed() { return enroll(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
-    if !tor_setup_enabled() {
-        return Err("Tor setup is disabled. Enable it to make setup requests while the kill switch is blocking traffic.".into());
-    }
     if !locked() || !offline_armed() {
-        return Err("Direct VPN control requests are only allowed while the kill switch is idle.".into());
+        return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    crate::attempt::scoped(-1, || idle(&System, true))?;
-    let result = enroll(true);
+    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    crate::attempt::scoped(-1, || idle(&System, route))?;
+    let result = enroll(route);
     // Restore the original block even when the desktop cancels the request.
-    crate::attempt::scoped(-1, || idle(&System, false))?;
+    crate::attempt::scoped(-1, || idle(&System, SetupRoute::Normal))?;
     result
 }
 
@@ -266,8 +271,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     match message {
         "tor-setup-on" => remove_marker(TOR_OFF),
         "tor-setup-off" => fs::write(TOR_OFF, "off").map_err(|error| error.to_string()),
-        "lock" => enable(r, || idle(r, false)),
-        "idle" if locked() => idle(r, false),
+        "lock" => enable(r, || idle(r, SetupRoute::Normal)),
+        "idle" if locked() => idle(r, SetupRoute::Normal),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
@@ -396,12 +401,19 @@ pub(crate) fn stop(handle: thread::JoinHandle<()>) {
 mod tests {
     use super::*;
     #[test]
-    fn setup_exception_only_applies_to_marked_tor_tcp() {
-        assert!(!idle_rules(false).contains("42428"));
-        let guarded = idle_rules(true);
-        assert!(guarded.contains("policy drop"));
-        assert!(guarded.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
-        assert!(!guarded.contains("udp dport 53"));
+    fn setup_exceptions_are_separate_and_limited_to_marked_service_sockets() {
+        let offline = idle_rules(SetupRoute::Normal);
+        let tor = idle_rules(SetupRoute::Tor);
+        let direct = idle_rules(SetupRoute::Direct);
+        assert!(!offline.contains("meta mark"));
+        assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
+        assert!(!tor.contains("42429"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
+        assert!(!direct.contains("42428"));
+        for rules in [offline, tor, direct] {
+            assert_eq!(rules.matches("policy drop").count(), 2);
+            assert!(!rules.contains("udp dport 53"));
+        }
     }
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {

@@ -57,6 +57,11 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --target masque_archive
           test "$before" = "$(stat -c '%y' "$archive")"
+          module=build/masque/module-ready
+          resolved=$(stat -c '%y' "$module")
+          touch build/masque/masque.go
+          cmake --build build --target masque_archive
+          test "$resolved" = "$(stat -c '%y' "$module")"
       - name: Verify the staged single-binary installation
         id: installed
         run: |

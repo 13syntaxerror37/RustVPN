@@ -19,7 +19,7 @@ QPushButton#providerChoice { background:transparent; border:1px solid transparen
 QLabel#privacyLink { font-size:12px; }
 QFrame#headerPill { background:palette(alternate-base); border:0; border-radius:17px; }
 QTabBar#headerTabs { background:transparent; border:0; outline:0; }
-QTabBar#headerTabs::tab { background:transparent; color:@muted@; border:1px solid transparent; border-radius:15px; padding:5px 11px; margin:0 1px; }
+QTabBar#headerTabs::tab { background:transparent; color:@muted@; border:1px solid transparent; border-radius:15px; padding:5px 9px; margin:0 1px; }
 QTabBar#headerTabs::tab:hover { background:palette(alternate-base); color:palette(window-text); }
 QTabBar#headerTabs::tab:selected { background:@accent@; color:@accentInk@; border-color:@accent@; }
 QPushButton#power:disabled { background:palette(button); border-color:@cardBorder@; }

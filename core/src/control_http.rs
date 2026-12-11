@@ -1,4 +1,5 @@
 //! Fixed HTTPS endpoints used by the privileged service for setup and metadata.
+use crate::kill_switch::SetupRoute;
 use bytes::Bytes;
 use http::{Request, Method, header};
 use http_body_util::{BodyExt, Full, Limited};
@@ -9,6 +10,7 @@ use tokio::{io::{AsyncRead, AsyncWrite}, net::TcpStream, runtime::Runtime};
 use tokio_rustls::TlsConnector;
 
 pub(crate) const WARP_HOST: &str = "api.cloudflareclient.com";
+pub(crate) const SETUP_MARK: u32 = 42429;
 pub(crate) const LIMIT: usize = 65_536;
 
 pub(crate) fn runtime() -> Result<&'static Runtime, String> {
@@ -69,23 +71,31 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
     })
 }
 
-async fn direct_connect(host: &str) -> Result<TcpStream, String> {
-    // Keep WARP enrollment independent of the system resolver while disconnected.
-    if host != WARP_HOST { return TcpStream::connect((host, 443)).await.map_err(|error| error.to_string()); }
+async fn connect_ipv4(address: std::net::Ipv4Addr, guarded: bool) -> std::io::Result<TcpStream> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    if guarded { socket2::SockRef::from(&socket).set_mark(SETUP_MARK)?; }
+    socket.connect((address, 443).into()).await
+}
+
+async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> {
+    // Use HTTPS bootstrap when system DNS is blocked or WARP is being enrolled.
+    if !guarded && host != WARP_HOST {
+        return TcpStream::connect((host, 443)).await.map_err(|error| error.to_string());
+    }
     const RESOLVER: &str = "cloudflare-dns.com";
     let query = Request::get(format!("/dns-query?name={host}&type=A"))
         .header(header::HOST, RESOLVER).header(header::CONNECTION, "close")
         .header(header::ACCEPT, "application/dns-json")
         .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-    let stream = TcpStream::connect((std::net::Ipv4Addr::new(1, 1, 1, 1), 443)).await
-        .map_err(|error| format!("Could not reach the WARP setup resolver: {error}"))?;
+    let stream = connect_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), guarded).await
+        .map_err(|error| format!("Could not reach the setup resolver: {error}"))?;
     let response = send(stream, RESOLVER, query).await?;
     if response.status != 200 {
-        return Err(format!("WARP setup resolver returned HTTP {}.", response.status));
+        return Err(format!("Setup resolver returned HTTP {}.", response.status));
     }
     let data = crate::json::parse(&response.body)?;
     if !matches!(data.get("Status"), Some(crate::json::Json::Number(code)) if *code == 0.0) {
-        return Err("WARP setup resolver could not resolve the API host.".into());
+        return Err("Setup resolver could not resolve the API host.".into());
     }
     let addresses = data.get("Answer").and_then(crate::json::Json::array).unwrap_or_default();
     for answer in addresses {
@@ -94,11 +104,11 @@ async fn direct_connect(host: &str) -> Result<TcpStream, String> {
             .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
         if address.is_private() || address.is_loopback() || address.is_link_local() ||
             address.is_unspecified() || address.is_multicast() || address.is_broadcast() { continue; }
-        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((address, 443))).await {
+        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, guarded)).await {
             return Ok(stream);
         }
     }
-    Err("Could not connect to any address returned by the WARP setup resolver.".into())
+    Err("Could not connect to any address returned by the setup resolver.".into())
 }
 
 pub(crate) fn request(
@@ -114,7 +124,8 @@ pub(crate) fn request(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    crate::kill_switch::with_control_https(|use_tor| {
+    crate::kill_switch::with_control_https(|route| {
+        let use_tor = matches!(route, SetupRoute::Tor);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("RustVPN setup HTTPS to {host} via Tor."));
             40
@@ -124,7 +135,7 @@ pub(crate) fn request(
                 let stream = crate::tor_setup::connect(host).await?;
                 send(stream, host, request).await
             } else {
-                let stream = direct_connect(host).await
+                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?;
                 send(stream, host, request).await
             }
