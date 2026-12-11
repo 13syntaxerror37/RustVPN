@@ -11,6 +11,18 @@ const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Set when a request may have started or stopped a tunnel, so the service
+/// loop applies DNS at once instead of on its next poll.
+static CHANGED: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+pub(crate) fn notify_change() {
+    let (changed, wake) = &CHANGED;
+    if let Ok(mut changed) = changed.lock() { *changed = true; wake.notify_all(); }
+}
+fn wait_for_change(limit: Duration) {
+    let (changed, wake) = &CHANGED;
+    let Ok(guard) = changed.lock() else { thread::sleep(limit); return; };
+    if let Ok((mut guard, _)) = wake.wait_timeout_while(guard, limit, |changed| !*changed) { *guard = false; }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection { uuid: String, device: &'static str, mode: String }
 
@@ -210,7 +222,7 @@ static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn stop(_:i32) {STOP.store(true,Ordering::Relaxed);}
 /// Asks the service loop to finish, as SIGTERM does on Linux.
 #[cfg_attr(unix, allow(dead_code))]
-pub fn request_stop() { STOP.store(true,Ordering::Relaxed); }
+pub fn request_stop() { STOP.store(true,Ordering::Relaxed); notify_change(); }
 
 pub fn serve() -> Result<(),String> {
     crate::sys::install_stop_handler(stop)?;
@@ -269,7 +281,7 @@ pub fn serve() -> Result<(),String> {
                 if let Some(resolver) = &resolver { resolver.report_stats(&mut reported_queries); }
                 last_report=Instant::now();
             }
-            thread::sleep(Duration::from_millis(400));
+            wait_for_change(Duration::from_millis(400));
         }
         Ok::<(),String>(())
     })();

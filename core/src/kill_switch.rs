@@ -435,6 +435,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         result.unwrap_or_else(|error| error)
                     } else { "Invalid firewall request.".into() };
                     stream.reply(response.as_bytes());
+                    crate::routing_service::notify_change();
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 // A Windows pipe client can disconnect before its connection completes.
