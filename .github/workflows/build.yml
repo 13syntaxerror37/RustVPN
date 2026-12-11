@@ -365,7 +365,7 @@ jobs:
             return $run.ExitCode
           }
           $failed = @()
-          foreach ($transport in 'udp', 'obfs4') {
+          foreach ($transport in 'udp', 'tcp', 'obfs4') {
             $connected = (Request @('connect', 'riseup', "auto/$transport/default")) -eq 0
             if ($connected) {
               Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
