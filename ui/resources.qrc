@@ -2,8 +2,6 @@
   <qresource prefix="/mustela">
     <file>style.qss</file>
     <file>assets/mustela.png</file>
-    <file alias="rust-dependencies.toml">../core/Cargo.toml</file>
-    <file alias="go-dependencies.mod">../transport/go.mod</file>
     <file>assets/riseup.png</file>
     <file>assets/warp.png</file>
     <file>assets/proton.png</file>

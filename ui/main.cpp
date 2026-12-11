@@ -23,6 +23,8 @@
 #include <QPalette>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QStyleOption>
+#include "component_versions.h"
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -93,12 +95,61 @@ protected:
         QPainter p(this); p.setRenderHint(QPainter::Antialiasing);
         if (!isEnabled()) p.setOpacity(.5);
         p.setPen(Qt::NoPen);
-        p.setBrush(isChecked() ? QColor("#9ecfb0") : QColor("#40594c"));
+        p.setBrush(isChecked() ? QColor("#9ecfb0") : palette().color(QPalette::Mid));
         p.drawRoundedRect(QRectF(1,1,46,26),13,13);
-        p.setPen(Qt::NoPen); p.setBrush(isChecked() ? QColor("#142822") : QColor("#e3f0e7"));
+        p.setPen(Qt::NoPen); p.setBrush(isChecked() ? QColor("#142822") : palette().color(QPalette::Base));
         p.drawEllipse(QPointF(isChecked()?34:14,14),9,9);
     }
 };
+class PillTabs final : public QTabBar {
+public:
+    PillTabs(const QColor &fill, const QColor &ink, const QColor &muted)
+        : fill(fill), ink(ink), muted(muted) {
+        setExpanding(false);
+        setCursor(Qt::PointingHandCursor);
+        setAccessibleName(QStringLiteral("Mustela VPN pages"));
+    }
+protected:
+    QSize tabSizeHint(int index) const override {
+        return {fontMetrics().horizontalAdvance(tabText(index))+22, 30};
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        for (int index=0; index<count(); ++index) {
+            const auto bounds=tabRect(index);
+            const bool selected=index==currentIndex();
+            if (selected) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(fill);
+                painter.drawRoundedRect(QRectF(bounds).adjusted(1,0,-1,0),15,15);
+            }
+            painter.setPen(selected?ink:muted);
+            painter.drawText(bounds,Qt::AlignCenter,tabText(index));
+        }
+    }
+private:
+    QColor fill, ink, muted;
+};
+
+class RoundedCombo final : public QComboBox {
+protected:
+    void paintEvent(QPaintEvent *event) override {
+        QComboBox::paintEvent(event);
+        QStyleOptionComboBox option;
+        initStyleOption(&option);
+        const auto area=style()->subControlRect(QStyle::CC_ComboBox,&option,QStyle::SC_ComboBoxArrow,this);
+        const QPointF center=area.center();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(option.palette.color(QPalette::ButtonText),1.5,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        QPainterPath chevron(center+QPointF(-3,-1));
+        chevron.lineTo(center+QPointF(0,2));
+        chevron.lineTo(center+QPointF(3,-1));
+        painter.drawPath(chevron);
+    }
+};
+
 static QIcon brand(const char *name) {
     return QIcon(QStringLiteral(":/mustela/assets/")+QString::fromLatin1(name)+QStringLiteral(".png"));
 }
@@ -182,31 +233,17 @@ public:
         setWindowTitle(QStringLiteral("Mustela VPN"));
         setFixedSize(548,450); setWindowFlag(Qt::WindowMaximizeButtonHint,false);
         setAutoFillBackground(true);
-        QPalette colors = QApplication::palette();
-        colors.setColor(QPalette::Window, QColor("#182720"));
-        colors.setColor(QPalette::Base, QColor("#1d3027"));
-        colors.setColor(QPalette::AlternateBase, QColor("#23392e"));
-        colors.setColor(QPalette::Button, QColor("#2a4135"));
-        colors.setColor(QPalette::WindowText, QColor("#e5f2e9"));
-        colors.setColor(QPalette::ButtonText, QColor("#e5f2e9"));
-        colors.setColor(QPalette::Text, QColor("#e5f2e9"));
-        colors.setColor(QPalette::Link, QColor("#a9d8ba"));
-        colors.setColor(QPalette::Highlight, QColor("#9ecfb0"));
-        colors.setColor(QPalette::HighlightedText, QColor("#15271e"));
-        colors.setColor(QPalette::Disabled, QPalette::Text, QColor("#8ca397"));
-        colors.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#8ca397"));
-        colors.setColor(QPalette::Disabled, QPalette::WindowText, QColor("#8ca397"));
-        setPalette(colors);
+        const auto colors=palette();
         const auto foreground=colors.color(QPalette::WindowText);
         const auto background=colors.color(QPalette::Window);
-        accent=colors.color(QPalette::Highlight);
+        accent=QColor("#9ecfb0");
         setWindowIcon(brand("mustela"));
         const auto blend=[&](int weight){
             const auto mix=[weight](int a,int b){return (a*weight+b*(100-weight))/100;};
             return QColor(mix(foreground.red(),background.red()),
                 mix(foreground.green(),background.green()),mix(foreground.blue(),background.blue()));
         };
-        accentInk=colors.color(QPalette::HighlightedText);
+        accentInk=QColor("#15271e");
         cardBorder=blend(27);
         QFile stylesheet(QStringLiteral(":/mustela/style.qss"));
         if (stylesheet.open(QIODevice::ReadOnly)) {
@@ -225,11 +262,7 @@ public:
         header->addWidget(mark,0,Qt::AlignVCenter);
         header->addWidget(pageTitle);
         header->addStretch();
-        tabs=new QTabBar;
-        tabs->setObjectName(QStringLiteral("headerTabs"));
-        tabs->setAccessibleName(QStringLiteral("Mustela VPN pages"));
-        tabs->setExpanding(false);
-        tabs->setCursor(Qt::PointingHandCursor);
+        tabs=new PillTabs(accent,accentInk,blend(65));
         auto *navigation=panel("headerPill");
         navigation->setAttribute(Qt::WA_StyledBackground);
         auto *pill=new QHBoxLayout(navigation);
@@ -369,6 +402,16 @@ public:
                 }
             }
         }
+        const auto activeTab=tabs->tabRect(tabs->currentIndex());
+        const auto navigation=tabs->grab().toImage();
+        const auto dpr=navigation.devicePixelRatio();
+        const auto tabPixel=[&](int x,int y){
+            return navigation.pixelColor(qRound((activeTab.left()+x)*dpr),qRound((activeTab.top()+y)*dpr));
+        };
+        if (navigation.isNull() || tabPixel(5,activeTab.height()/2)!=accent || tabPixel(2,1)==accent) {
+            qCritical()<<"Selected navigation tab did not render as a pill";
+            return false;
+        }
         // The paint path must provide an outline even for an unselected DNS card.
         dnsChoices.value(QStringLiteral("quad9"))->choice->setChecked(true);
         for (const auto &id : {QStringLiteral("quad9"),QStringLiteral("adguard"),QStringLiteral("default")}) {
@@ -498,7 +541,7 @@ private:
             auto *row=new QHBoxLayout;
             row->addWidget(label(name,"settingsLabel"));
             row->addStretch();
-            auto *combo=new QComboBox;
+            auto *combo=new RoundedCombo;
             combo->setAccessibleName(name);
             combo->setFixedSize(180,32);
             row->addWidget(combo);
@@ -604,48 +647,22 @@ private:
             error(QStringLiteral("Could not update the Mustela VPN autostart entry."));
         });
         layout->addWidget(options);
-        auto *form=new QFormLayout;
-        form->setVerticalSpacing(6);
-        form->addRow(QStringLiteral("Mustela VPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
-        form->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " MUSTELA_GOTATUN_VERSION),"settingsLabel"));
-        form->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " MUSTELA_OPENVPN3_VERSION),"settingsLabel"));
-        form->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " MUSTELA_USQUE_VERSION),"settingsLabel"));
-        layout->addLayout(form);
+        auto *components=new QHBoxLayout;
+        auto *transport=new QFormLayout;
+        auto *setup=new QFormLayout;
+        components->addLayout(transport,1);
+        components->addLayout(setup,1);
+        transport->addRow(QStringLiteral("WireGuard"),label(QStringLiteral("GotaTun " MUSTELA_GOTATUN_VERSION),"settingsLabel"));
+        transport->addRow(QStringLiteral("OpenVPN"),label(QStringLiteral("OpenVPN 3 Core " MUSTELA_OPENVPN3_VERSION),"settingsLabel"));
+        transport->addRow(QStringLiteral("MASQUE"),label(QStringLiteral("usque " MUSTELA_USQUE_VERSION),"settingsLabel"));
+        setup->addRow(QStringLiteral("Mustela VPN"),label(QCoreApplication::applicationVersion(),"settingsLabel"));
+        setup->addRow(QStringLiteral("Arti"),label(QStringLiteral(MUSTELA_ARTI_VERSION),"settingsLabel"));
+        auto *lyrebird=label(QStringLiteral(MUSTELA_LYREBIRD_REVISION),"settingsLabel");
+        lyrebird->setToolTip(QStringLiteral(MUSTELA_LYREBIRD_VERSION));
+        setup->addRow(QStringLiteral("Lyrebird"),lyrebird);
+        layout->addLayout(components);
         auto *updates=new QPushButton(QStringLiteral("Check for updates"));
-        auto *updateActions=new QHBoxLayout;
-        updateActions->addWidget(updates);
-        auto *libraries=new QPushButton(QStringLiteral("Libraries"));
-        updateActions->addWidget(libraries);
-        updateActions->addStretch();
-        layout->addLayout(updateActions);
-        connect(libraries,&QPushButton::clicked,this,[this,libraries]{
-            QMenu menu(this);
-            const auto commands=[this,&menu](const QString &label, const QString &resource,
-                                             const QRegularExpression &declaration, const QString &option) {
-                auto *group=menu.addMenu(label);
-                QFile file(resource);
-                if (!file.open(QIODevice::ReadOnly)) return;
-                for (const auto &line : QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'))) {
-                    const auto match=declaration.match(line);
-                    if (!match.hasMatch()) continue;
-                    const auto name=match.captured(1);
-                    if (name==QStringLiteral("gotatun") || name==QStringLiteral("version")) continue;
-                    auto *action=group->addAction(name);
-                    connect(action,&QAction::triggered,this,[this,option,name]{
-                        copySourceUpdate(option,name);
-                    });
-                }
-            };
-            commands(QStringLiteral("Rust crates"),QStringLiteral(":/mustela/rust-dependencies.toml"),
-                QRegularExpression(QStringLiteral(R"(^([\w-]+)\s*=\s*(?:"[0-9]|\{\s*version\s*=))")),
-                QStringLiteral("--update-crate"));
-            commands(QStringLiteral("Go modules"),QStringLiteral(":/mustela/go-dependencies.mod"),
-                QRegularExpression(QStringLiteral(R"(^\s+([\w./-]+)\s+v[0-9])")),
-                QStringLiteral("--update-go-module"));
-            menu.addSeparator();
-            menu.addAction(QStringLiteral("Host libraries use your package manager"))->setEnabled(false);
-            menu.exec(libraries->mapToGlobal(QPoint(0,libraries->height())));
-        });
+        layout->addWidget(updates,0,Qt::AlignLeft);
         connect(updates,&QPushButton::clicked,this,[this,updates]{
             updates->setEnabled(false);
             updates->setText(QStringLiteral("Checking…"));
@@ -719,7 +736,7 @@ private:
         auto *row=new QHBoxLayout;
         row->addWidget(label(QStringLiteral("DNS protocol"),"settingsLabel"));
         row->addStretch();
-        dnsMode=new QComboBox;
+        dnsMode=new RoundedCombo;
         dnsMode->setFixedSize(180,32);
         dnsMode->setAccessibleName(QStringLiteral("Encrypted DNS protocol"));
         dnsMode->setToolTip(QStringLiteral("DoH3 uses HTTP/3 over QUIC. DoQ sends DNS directly over QUIC."));
