@@ -222,9 +222,6 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
             RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
                 option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
         }
-        "engine-openvpn3" => "https://api.github.com/repos/OpenVPN/openvpn3/git/ref/heads/released",
-        "engine-gotatun" => "https://api.github.com/repos/mullvad/gotatun/releases/latest",
-        "engine-usque" => "https://api.github.com/repos/Diniboy1123/usque/releases/latest",
         _ => return None,
     })
 }
@@ -478,7 +475,7 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        for target in ["https://example.com/", "riseup-cert/other", "engine-usque\nanything"] {
+        for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(control_url(target).is_none());
         }
     }

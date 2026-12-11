@@ -400,30 +400,20 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     }
     Ok(success("Kill switch enabled."))
 }
-fn check_updates<R: Runner + Sync>(r: &R) -> String {
-    let upstream = |resource: &str, branch: bool| -> String {
-        let url = kill_switch::control_url(resource).expect("known engine resource");
-        let response = if kill_switch::offline_armed() { kill_switch::fetch_https(resource) } else {
-            checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error",
-                "--proto", "=https", "--max-time", "8", url], 9)
-        };
-        let version = response.ok().and_then(|response| {
-            let result = json::parse(&response).ok()?;
-            let value = if branch { result.get("object")?.get("sha")? }
-                else { result.get("tag_name")? };
-            Some(value.text()?.to_owned())
-        }).filter(|value| value.len() <= 48 && value.bytes().all(|byte|
-            byte.is_ascii_alphanumeric() || b".-_".contains(&byte)));
-        quote(version.as_deref().unwrap_or(""))
+fn check_updates<R: Runner>(r: &R) -> String {
+    let resource = "release-mustela";
+    let url = kill_switch::control_url(resource).expect("known update resource");
+    let response = if kill_switch::offline_armed() {
+        kill_switch::fetch_https(resource)
+    } else {
+        checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+            "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
     };
-    thread::scope(|scope| {
-        let release = scope.spawn(|| upstream("release-mustela", false));
-        let openvpn = scope.spawn(|| upstream("engine-openvpn3", true));
-        let gotatun = scope.spawn(|| upstream("engine-gotatun", false));
-        let usque = upstream("engine-usque", false);
-        object(&[("ok", "true".into()), ("mustela", release.join().unwrap_or_else(|_| quote(""))), ("openvpn3", openvpn.join().unwrap_or_else(|_| quote(""))),
-            ("gotatun", gotatun.join().unwrap_or_else(|_| quote(""))), ("usque", usque)])
-    })
+    let release = response.ok().and_then(|text| {
+        let result = json::parse(&text).ok()?;
+        result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
+    }).unwrap_or_else(|| quote(""));
+    object(&[("ok", "true".into()), ("mustela", release)])
 }
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {

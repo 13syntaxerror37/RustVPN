@@ -7,11 +7,15 @@ case ${1-} in
         exit 0 ;;
 esac
 [ "$(id -u)" != 0 ] || { echo 'Run the installer as your desktop user.' >&2; exit 1; }
+gui_install=false
+is_appimage=false
 binary=build/mustela
 icon=ui/assets/mustela.png
 case ${1-} in
     --appimage)
-        [ "$#" = 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
+        [ "$#" -ge 2 ] && [ -f "$2" ] || { echo 'Missing AppImage file.' >&2; exit 1; }
+        [ "${3-}" != --install-gui ] || gui_install=true
+        is_appimage=true
         binary=$2
         icon=packaging/mustela.png
         ;;
@@ -44,7 +48,12 @@ case ${1-} in
         sh build.sh
         ;;
 esac
-sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/mustela.service "$(id -u)"
+if "$gui_install"; then
+    command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to set up the Mustela VPN service from the desktop.' >&2; exit 1; }
+    pkexec --disable-internal-agent /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" "$PWD/packaging/mustela.service" "$(id -u)"
+else
+    sudo /bin/sh packaging/dns-routing-install.sh "$binary" packaging/mustela.service "$(id -u)"
+fi
 shared_binary=/usr/local/mustela/mustela-service
 if [ ! -x "$shared_binary" ]; then
     printf 'Cannot execute %s as the desktop user. Check directory traversal permissions with namei -l.\n' "$shared_binary" >&2
@@ -61,11 +70,25 @@ entry=$(mktemp "$apps/.mustela.XXXXXXXX")
 trap 'rm -f -- "$tmp/mustela" "$entry"; rmdir -- "$tmp"' EXIT
 ln -s "$shared_binary" "$tmp/mustela"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
-MUSTELA_EXEC="$bindir/mustela" awk '
+MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$icons/mustela.png" MUSTELA_EXTRACT="$is_appimage" awk '
+/^Icon=/ {
+    path=ENVIRON["MUSTELA_ICON"]
+    if (path ~ /[[:cntrl:]]/) exit 1
+    printf "Icon="
+    for (i=1;i<=length(path);i++) {
+        c=substr(path,i,1)
+        if (c==sprintf("%c",92)) printf "%c",92
+        printf "%s",c
+    }
+    printf "\n"
+    next
+}
 /^Exec=/ {
     path=ENVIRON["MUSTELA_EXEC"]
     if (path ~ /[[:cntrl:]]/) exit 1
-    printf "Exec=%c", 34
+    printf "Exec="
+    if (ENVIRON["MUSTELA_EXTRACT"] == "true") printf "env APPIMAGE_EXTRACT_AND_RUN=1 "
+    printf "%c", 34
     for (i=1;i<=length(path);i++) {
         c=substr(path,i,1)
         if (c==sprintf("%c",92)) printf "%c%c%c",92,92,92
