@@ -1,4 +1,4 @@
-# Windows build: the Qt app and the Rust controller in one executable.
+# Windows build: the Qt desktop app and the service, as on Linux.
 #
 # Windows ships the WireGuard providers (Cloudflare WARP and Proton VPN) on
 # GotaTun with Wintun, WARP MASQUE and Riseup's obfs4 bridge in the Go
@@ -63,16 +63,22 @@ else()
 endif()
 # System libraries used by the Rust standard library, windows-sys and AWS-LC.
 # The Rust core checks Riseup credentials with the same OpenSSL libcrypto.
-target_link_libraries(mustela PRIVATE mustela_core mustela_openvpn3 OpenSSL::Crypto Qt6::Widgets
-    ws2_32 userenv bcrypt ntdll advapi32 iphlpapi fwpuclnt ole32 oleaut32 shell32 crypt32 secur32 ncrypt rpcrt4 synchronization)
+set(MUSTELA_WINDOWS_LIBRARIES ws2_32 userenv bcrypt ntdll advapi32 iphlpapi fwpuclnt ole32 oleaut32
+    shell32 crypt32 secur32 ncrypt rpcrt4 synchronization)
+target_link_libraries(mustela PRIVATE mustela_core OpenSSL::Crypto Qt6::Widgets ${MUSTELA_WINDOWS_LIBRARIES})
 
-# Installed layout: the desktop app and a copy that runs as the service.
-# The kill switch admits service connections by the service executable's
-# path, so the service must not share the desktop app's file name.
-add_dependencies(mustela masque_archive)
-install(TARGETS mustela RUNTIME DESTINATION .)
+# The service, from the same entry point as on Linux. It also runs the
+# OpenVPN 3 client and loads mustela-transport.dll from its own folder.
+# The kill switch admits service connections by this executable's path.
+add_executable(mustela-service ui/service_main.cpp)
+target_compile_definitions(mustela-service PRIVATE UNICODE _UNICODE NOMINMAX MUSTELA_VERSION="${PROJECT_VERSION}")
+if(MSVC)
+    target_compile_options(mustela-service PRIVATE /W3 /utf-8)
+endif()
+target_link_libraries(mustela-service PRIVATE mustela_core mustela_openvpn3 OpenSSL::Crypto ${MUSTELA_WINDOWS_LIBRARIES})
+add_dependencies(mustela-service masque_archive)
+install(TARGETS mustela mustela-service RUNTIME DESTINATION .)
 install(FILES "${MASQUE_LIBRARY}" DESTINATION .)
-install(PROGRAMS "$<TARGET_FILE:mustela>" DESTINATION . RENAME mustela-service.exe)
 # A clean Windows has no Visual C++ runtime, so install it next to the app.
 set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
 include(InstallRequiredSystemLibraries)

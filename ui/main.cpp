@@ -79,10 +79,6 @@ extern "C" {
 char *mustela_request(const char *, const char *, const char *);
 void mustela_free(char *);
 }
-#ifdef _WIN32
-extern "C" int mustela_headless();
-int mustelaOpenVpn3Client();
-#endif
 static QJsonObject invoke(const QString &action, const QString &a = {}, const QString &b = {}) {
     const auto aa=action.toUtf8(), ba=a.toUtf8(), ca=b.toUtf8();
     char *raw=mustela_request(aa.constData(),ba.constData(),ca.constData());
@@ -1488,8 +1484,6 @@ private:
 };
 int main(int argc,char **argv) {
 #ifdef _WIN32
-    // Windows ships one executable; the service runs it as mustela-service.exe.
-    if(argc==2 && !std::strcmp(argv[1],"--openvpn3-client")) return mustelaOpenVpn3Client();
     // Diagnostics and CI: run one controller request as this user and print its JSON reply.
     if(argc>2 && argc<6 && !std::strcmp(argv[1],"--request")) {
         char *raw=mustela_request(argv[2],argc>3?argv[3]:"",argc>4?argv[4]:"");
@@ -1498,8 +1492,6 @@ int main(int argc,char **argv) {
         mustela_free(raw);
         return ok?0:1;
     }
-    if(argc>1 && (!std::strcmp(argv[1],"--dns-router") || !std::strcmp(argv[1],"--restore-firewall") || !std::strcmp(argv[1],"--recover-network")
-        || !std::strcmp(argv[1],"--install-service") || !std::strcmp(argv[1],"--uninstall-service"))) return mustela_headless();
 #else
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
 #endif
