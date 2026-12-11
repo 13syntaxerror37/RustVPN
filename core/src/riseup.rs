@@ -341,7 +341,10 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
                 Err(error)=>{crate::diagnostic("WARN",&format!("Bridge {remote}: {error}"));last_error=error;}
             }
         }
-        selected.ok_or(last_error)?;
+        if selected.is_none() {
+            crate::diagnostic("WARN",&format!("No Riseup bridge connected: {last_error}"));
+            return Err("Could not connect: none of Riseup's obfs4 bridges accepted a connection. Try again later.".into());
+        }
         lease.0=true;
         let port=fs::read_to_string(crate::sys::path("/run/mustela-bridge")).map_err(|e| e.to_string())?
             .parse::<u16>().map_err(|_| "Invalid bridge port")?;
