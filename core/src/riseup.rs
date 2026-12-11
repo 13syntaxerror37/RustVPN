@@ -254,7 +254,7 @@ fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
 }
 
 pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
-    if !matches!(protocol,"udp"|"obfs4") { return Err("Unknown Riseup protocol.".into()); }
+    if !matches!(protocol,"udp"|"tcp"|"obfs4") { return Err("Unknown Riseup protocol.".into()); }
     let data = gateway_directory(r)?;
     let mut entries = gateways(&data,"auto",protocol)?;
     entries.sort_by(|a,b| a.label.cmp(&b.label).then(a.region.cmp(&b.region)));
@@ -369,7 +369,7 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
     let ca = encode(&ca)?;
     let client = encode(&pem)?;
     let mode = mode.unwrap_or("default");
-    let transport = if protocol == "obfs4" { "bridge" } else { "udp" };
+    let transport = match protocol { "obfs4" => "bridge", "tcp" => "tcp", _ => "udp" };
     if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {transport} {remotes} {ca} {client}")) {
         crate::kill_switch::after_disconnect()?;
         return Err(error);

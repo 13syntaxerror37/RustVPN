@@ -110,7 +110,7 @@ pub fn start(request: &str) -> Result<(), String> {
     let (Some(mode), Some(protocol), Some(remotes), Some(ca), Some(client)) =
         (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
         else { return Err("Incomplete OpenVPN request.".into()); };
-    if fields.next().is_some() || !matches!(protocol, "udp" | "bridge")
+    if fields.next().is_some() || !matches!(protocol, "udp" | "tcp" | "bridge")
         || (mode != "default" && !dns::valid_mode(mode)) {
         return Err("Invalid OpenVPN request.".into());
     }
