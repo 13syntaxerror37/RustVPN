@@ -2,6 +2,10 @@ name: Build and test
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+# A newer push to the same branch or pull request supersedes a running build.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -28,6 +32,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: linux
       - name: Test Rust controller
         id: rust-tests
         run: |
@@ -50,7 +57,7 @@ jobs:
         id: compile
         run: |
           set +e
-          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 2) 2>&1 | tee build-output.log
+          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache && cmake --build build --parallel 4) 2>&1 | tee build-output.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             printf 'error=%s\n' "$(awk '/error:|undefined reference|cannot use|^\.\/|CMake Error|^go:.*(error|requires|invalid)/ {print; exit}' build-output.log | cut -c1-150)" >> "$GITHUB_OUTPUT"
@@ -179,12 +186,18 @@ jobs:
       compiler-error: ${{ steps.compile.outputs.error }}
     steps:
       - name: Install current Arch build dependencies
-        run: pacman -Syu --noconfirm --needed git rust cmake pkgconf qt6-base curl openssl asio jsoncpp libnl
+        run: pacman -Syu --noconfirm --needed git rust cmake pkgconf qt6-base curl openssl asio jsoncpp libnl ccache
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.3'
           cache-dependency-path: transport/go.sum
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> build/cargo
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: arch
       - name: Build and link Mustela VPN on Arch
         id: compile
         shell: bash
@@ -198,8 +211,8 @@ jobs:
           set +e
           set -o pipefail
           openssl version
-          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &&
-            cmake --build build --parallel 2) 2>&1 | tee arch-build.log
+          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache &&
+            cmake --build build --parallel 4) 2>&1 | tee arch-build.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             printf 'error=%s\n' "$(awk '/^go: (downloading|added|upgraded|removed|downgraded)/ {next} /error|Error|undefined reference|not found|No such|^go:|fatal/ && !first {first=$0} {last=$0} END {print (first ? first : last)}' arch-build.log | cut -c1-220)" >> "$GITHUB_OUTPUT"
@@ -282,7 +295,7 @@ jobs:
         run: |
           cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
-          cmake --build build --config Release --parallel 2
+          cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Headless UI smoke test
         env:
