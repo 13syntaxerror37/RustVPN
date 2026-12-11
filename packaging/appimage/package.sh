@@ -56,8 +56,18 @@ done < "$tools/dependencies"
 
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
+# Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
+# from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
+repository=$(cat build/release-repository.txt)
+update="gh-releases-zsync|${repository%%/*}|${repository#*/}|latest|MustelaVPN-*-x86_64.AppImage.zsync"
+rm -f -- "dist/$image.zsync"
 export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64
-"$tools/appimagetool-x86_64.AppImage" --runtime-file "$tools/runtime-x86_64" "$appdir" "dist/$image"
+"$tools/appimagetool-x86_64.AppImage" --runtime-file "$tools/runtime-x86_64" \
+    --updateinformation "$update" "$appdir" "dist/$image"
+if [ -n "${CI-}" ] && [ ! -s "dist/$image.zsync" ]; then
+    echo 'Error: appimagetool did not create the zsync file. Install zsyncmake.' >&2
+    exit 1
+fi
 (cd dist && sha256sum "$image" > "$image.sha256")
 QT_QPA_PLATFORM=offscreen "dist/$image" --smoke-test
 "dist/$image" --uninstall --audit

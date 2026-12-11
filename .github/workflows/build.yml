@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Test Rust controller
         id: rust-tests
@@ -237,5 +237,7 @@ jobs:
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           sha256sum -c "$image.sha256"
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$tag" "$image" "$image.sha256" --repo "$GITHUB_REPOSITORY" \
+          assets=("$image" "$image.sha256")
+          if [[ -f $image.zsync ]]; then assets+=("$image.zsync"); fi
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "Mustela VPN $tag" --generate-notes
