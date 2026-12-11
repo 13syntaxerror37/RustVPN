@@ -246,7 +246,14 @@ pub fn serve() -> Result<(),String> {
             crate::openvpn::reap()?;
             let requested=selected(&r);
             if active!=requested {
-                cleanup()?;
+                if let Err(error) = cleanup() {
+                    if cfg!(unix) { return Err(error); }
+                    // Windows: stopping here would leave the app without its
+                    // service, so keep running and try again.
+                    if error!=previous_error {eprintln!("RustVPN DNS cleanup failed: {error}"); previous_error=error;}
+                    thread::sleep(Duration::from_millis(400));
+                    continue;
+                }
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
                 if let Some(choice)=requested {
@@ -262,7 +269,8 @@ pub fn serve() -> Result<(),String> {
                         }
                         Err(error) => {
                             fs::write(crate::sys::path("/run/rustvpn-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
-                            cleanup()?;
+                            // The next pass cleans up again before retrying.
+                            if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
                             if error!=previous_error {eprintln!("RustVPN DNS setup failed: {error}"); previous_error=error;}
                             thread::sleep(Duration::from_secs(2));
                         }

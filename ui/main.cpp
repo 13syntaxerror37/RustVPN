@@ -430,6 +430,7 @@ private:
         return key;
     }
     QString loginEntry() const { return QStringLiteral("RustVPN"); }
+    bool startsAtLogin() const { return runKey().contains(loginEntry()); }
     bool setStartAtLogin(bool enabled) {
         auto &key=runKey();
         if (!enabled) key.remove(loginEntry());
@@ -442,6 +443,7 @@ private:
         return QDir(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation))
             .filePath(QStringLiteral("autostart/rustvpn-login.desktop"));
     }
+    bool startsAtLogin() const { return QFileInfo::exists(loginEntry()); }
     bool setStartAtLogin(bool enabled) {
         const auto path=loginEntry();
         if (!enabled) return !QFileInfo::exists(path) || QFile::remove(path);
@@ -611,7 +613,7 @@ private:
             if (!enabled) autoConnectPending=false;
         });
         auto *autoStart=addToggle(QStringLiteral("Start at login"),
-            QStringLiteral("Start RustVPN in the system tray when you log in."),QFileInfo::exists(loginEntry()));
+            QStringLiteral("Start RustVPN in the system tray when you log in."),startsAtLogin());
         connect(autoStart,&QAbstractButton::clicked,this,[this,autoStart](bool enabled) {
             if (setStartAtLogin(enabled)) return;
             autoStart->setChecked(!enabled);
