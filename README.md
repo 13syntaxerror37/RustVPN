@@ -17,11 +17,11 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The AppImage installs the desktop launcher and keeps a user-owned copy of the app.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The desktop launcher points to the AppImage where you saved it. Keep the download in that location.
 
 ```sh
-chmod +x MustelaVPN-v0.9.11-x86_64.AppImage
-./MustelaVPN-v0.9.11-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.12-x86_64.AppImage
+./MustelaVPN-v0.9.12-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
@@ -41,11 +41,11 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ### Update or uninstall
 
-AppImages check for updates automatically by default. Updates wait until the VPN is disconnected and the kill switch is off, then ask for administrator approval. Use **Check for updates** in **Settings** to check manually, or turn off **Auto update** to use manual checks only. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
+AppImages check for updates automatically by default and replace the original AppImage at the same path. Updates wait until the VPN is disconnected and the kill switch is off, then ask for administrator approval. Use **Check for updates** in **Settings** to check manually, or turn off **Auto update** to use manual checks only. An app release updates the bundled components together. Source developers can still use `./install.sh` and its `--update-engine`, `--update-crate`, and `--update-go-module` options.
 
-Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. The installed AppImage and its extracted files are removed automatically. To also delete the download you launched, run it with `--uninstall --remove-appimage`.
+Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops its service, removes the active tunnel, restores system DNS and firewall state, and deletes saved settings and credentials. Add `--audit` to list installation paths. Mustela removes its desktop launcher, service, and any old extracted desktop files. To also delete the original AppImage, run it with `--uninstall --remove-appimage`.
 
-Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. The desktop AppImage is extracted once under the user data directory. The service is published as a separate asset and installs without Qt or an AppImage runtime.
+Settings, logs, and VPN profiles share `$XDG_DATA_HOME/mustela` (normally `~/.local/share/mustela`). The desktop menu and optional start-at-login use standard desktop entries. The desktop runs directly from the original AppImage. The service is published as a separate asset and installs without Qt or an AppImage runtime.
 
 ## DNS and traffic protection
 

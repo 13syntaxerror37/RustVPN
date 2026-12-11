@@ -10,14 +10,25 @@ esac
 gui_install=false
 binary=build/mustela-service
 desktop=build/mustela
+replacement=
 switch=keep
 icon=ui/assets/mustela.png
 case ${1-} in
     --appimage)
-        [ "$#" = 5 ] && [ -f "$2" ] && [ -f "$4" ] || { echo 'Missing AppImage or service package.' >&2; exit 1; }
+        [ "$#" = 6 ] && [ -f "$2" ] && [ -f "$4" ] || { echo 'Missing AppImage or service package.' >&2; exit 1; }
         [ "$3" != --install-gui ] || gui_install=true
-        desktop=$2
+        desktop=$(readlink -f -- "$2")
         binary=$4
+        replacement=$6
+        if [ -n "$replacement" ]; then
+            [ -f "$replacement" ] && [ ! -L "$replacement" ] && [ -O "$replacement" ] &&
+                [ -w "$(dirname -- "$replacement")" ] ||
+                { echo 'The desktop AppImage cannot be replaced in its current location.' >&2; exit 1; }
+            case "$desktop" in
+                "$(dirname -- "$replacement")"/.mustela-update.*/update.AppImage) ;;
+                *) echo 'The verified update is not staged beside the desktop AppImage.' >&2; exit 1;;
+            esac
+        fi
         [ "$5" != --disconnect ] || switch=disconnect
         icon=packaging/mustela.png
         ;;
@@ -59,15 +70,12 @@ install -d -m 0700 "$data"
 tmp=$(mktemp -d "$data/.install.XXXXXXXX")
 entry=$(mktemp "$apps/.mustela.XXXXXXXX")
 trap 'rm -f -- "$entry"; rm -rf -- "$tmp"' EXIT
-mkdir "$tmp/desktop"
 if [ "${1-}" = --appimage ]; then
-    install -m 0755 "$desktop" "$tmp/desktop/MustelaVPN.AppImage"
-    (cd "$tmp/desktop" && env -u APPIMAGE -u APPDIR -u TARGET_APPIMAGE -u APPIMAGE_EXTRACT_AND_RUN \
-        ./MustelaVPN.AppImage --appimage-extract >/dev/null)
-    mv -- "$tmp/desktop/squashfs-root" "$tmp/desktop/app"
-    install -m 0755 packaging/launch-installed "$tmp/desktop/launch"
+    [ -x "$desktop" ] || { echo 'The AppImage needs permission to execute.' >&2; exit 1; }
+    target=${replacement:-$desktop}
 else
-    install -m 0755 "$desktop" "$tmp/desktop/launch"
+    install -m 0755 "$desktop" "$tmp/mustela"
+    target=$data/mustela
 fi
 install -m 0644 "$icon" "$data/icon.png"
 helper=$PWD/packaging/dns-routing-install.sh
@@ -78,16 +86,16 @@ if "$gui_install"; then
 else
     sudo /bin/sh "$helper" "$binary" packaging/mustela.service "$(id -u)" "$switch"
 fi
-if [ -e "$data/desktop" ]; then mv -T -- "$data/desktop" "$tmp/previous-desktop"; fi
-if ! mv -T -- "$tmp/desktop" "$data/desktop"; then
-    if [ -e "$tmp/previous-desktop" ]; then mv -T -- "$tmp/previous-desktop" "$data/desktop"; fi
-    exit 1
+if [ -n "$replacement" ]; then
+    # The verified update is on the same filesystem, so the running image is
+    # replaced atomically at its existing path.
+    mv -fT -- "$desktop" "$replacement"
+elif [ "${1-}" != --appimage ]; then
+    mv -fT -- "$tmp/mustela" "$target"
 fi
-# Stage the launcher beside the destination, which can be on a different filesystem.
-launcher=$(mktemp "$bindir/.mustela.XXXXXXXX")
-trap 'rm -f -- "$entry" "$launcher"; rm -rf -- "$tmp"' EXIT
-rm -- "$launcher"
-ln -s "$data/desktop/launch" "$launcher"
+launcher_dir=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
+trap 'rm -f -- "$entry"; rm -rf -- "$tmp" "$launcher_dir"' EXIT
+ln -s -- "$target" "$launcher_dir/mustela"
 # Desktop entry Exec uses its own escaping and can launch outside the shell PATH.
 MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 /^Icon=/ {
@@ -119,7 +127,23 @@ MUSTELA_EXEC="$bindir/mustela" MUSTELA_ICON="$data/icon.png" awk '
 }
 {print}' packaging/mustela.desktop > "$entry"
 chmod 644 "$entry"
-mv -fT -- "$launcher" "$bindir/mustela"
+mv -fT -- "$launcher_dir/mustela" "$bindir/mustela"
+autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart/mustela-login.desktop"
+if [ -f "$autostart" ] && [ ! -L "$autostart" ] && grep -Fxq 'Name=Mustela VPN' "$autostart"; then
+    login_entry=$(mktemp "$(dirname -- "$autostart")/.mustela.XXXXXXXX")
+    if awk '/^Exec=/ {print $0 " --tray"; next} {print}' "$apps/mustela.desktop" > "$login_entry"; then
+        mv -fT -- "$login_entry" "$autostart"
+    else
+        rm -f -- "$login_entry"
+    fi
+fi
+# Retire only the AppImage cache created by older Mustela installers.
+legacy=$data/desktop
+if [ -d "$legacy" ] && [ ! -L "$legacy" ] && [ -f "$legacy/MustelaVPN.AppImage" ]; then
+    rm -rf -- "$legacy/app"
+    rm -f -- "$legacy/launch" "$legacy/MustelaVPN.AppImage"
+    rmdir -- "$legacy" 2>/dev/null || :
+fi
 mv -f -- "$entry" "$apps/mustela.desktop"
 rm -f -- "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/mustela.png"
 echo "Installed $bindir/mustela"

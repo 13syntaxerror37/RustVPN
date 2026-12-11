@@ -148,7 +148,7 @@ fi
 
 if [[ -L $launcher ]]; then
     case $(readlink -- "$launcher") in
-        "$binary"|"$data/mustela/desktop/launch") rm -- "$launcher";;
+        "$binary"|"$data/mustela/desktop/launch"|"$data/mustela/mustela"|*.AppImage|*.appimage) rm -- "$launcher";;
     esac
 fi
 rm -rf -- "${user_paths[@]}"
