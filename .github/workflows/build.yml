@@ -284,10 +284,13 @@ jobs:
           windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\mustela.exe
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
           if (-not (Test-Path stage\mustela-transport.dll)) { throw 'Missing Go transport library' }
+          if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }
       - name: Build the installer
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" packaging\windows\mustela.iss
+          $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
+          if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
       - name: Upload the unsigned installer
         uses: actions/upload-artifact@v4
         with:

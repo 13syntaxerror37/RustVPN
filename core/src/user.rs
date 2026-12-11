@@ -31,7 +31,8 @@ fn data_root() -> Result<PathBuf, String> {
     Ok(root)
 }
 pub fn data_dir() -> Result<PathBuf, String> {
-    Ok(data_root()?.join("mustela"))
+    // Windows keeps the desktop log in the same folder (ui/diagnostics.cpp).
+    Ok(data_root()?.join(if cfg!(windows) { "MustelaVPN" } else { "mustela" }))
 }
 pub fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
