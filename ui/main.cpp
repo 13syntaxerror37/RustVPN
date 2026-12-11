@@ -96,6 +96,13 @@ extern "C" void mustela_log_backend(const char *level, const char *message) noex
     try { if (level && message) diagnostics::append(level,message); }
     catch (...) {}
 }
+#ifndef _WIN32
+// Only the service runs the Go MASQUE transport. These definitions satisfy the
+// shared Rust core, so the desktop process carries no Go runtime.
+extern "C" char *mustela_masque_endpoint() { return nullptr; }
+extern "C" char *mustela_masque_start(int) { return strdup("MASQUE runs in the Mustela VPN service."); }
+extern "C" void mustela_masque_stop() {}
+#endif
 static QLabel *label(const QString &text, const char *name = "") {
     auto *widget=new QLabel(text); widget->setObjectName(QLatin1String(name));
     widget->setTextFormat(Qt::PlainText); return widget;
